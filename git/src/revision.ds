@@ -1,0 +1,770 @@
+// Names for objects, as people write them: `main`, `HEAD~2`, `v1.0^{tree}`, `main:src/lib.ds`, the
+// start of an id, and ranges such as `main..topic`.
+use error::{ GitError, fail }
+use object
+use object::{ Kind }
+use oid::{ Hash, Oid }
+use path
+use refs
+use refs::{ Ref }
+use refspec::{ Refspec }
+use regex::{ Regex }
+use repository::{ Repo }
+use store
+use store::{ Store }
+use text
+use tree
+use walk
+use walk::{ Route, Source }
+
+// Where a name that isn't whole is looked for, in order.
+pub let PLACES = [
+  ("", ""),
+  ("refs/", ""),
+  ("refs/tags/", ""),
+  ("refs/heads/", ""),
+  ("refs/remotes/", ""),
+  ("refs/remotes/", "/HEAD"),
+]
+
+// What's expected, for when the start of an id is that of several.
+pub enum Want { Any, Commit, Tree }
+
+// The object that `text` names.
+pub f resolve(repo: Repo, text: string, want: Want = Want::Any): Task<Result<Oid, GitError>> =
+  match find(repo, text, want).await? {
+    Option::Some(id) => id,
+    Option::None => Result::Err(GitError::NotFound { what: "a revision `${text}`" })?,
+  }
+
+// The commit it names, through a tag if it's one's.
+pub f resolve_commit(repo: Repo, text: string): Task<Result<Oid, GitError>> {
+  let id = resolve(repo, text, Want::Commit).await?
+  match peel(repo.store, id, Option::Some(Kind::Commit)).await? {
+    Option::Some(id) => id,
+    Option::None => Result::Err(GitError::Invalid { why: "`${text}` isn't a commit" })?,
+  }
+}
+
+// The same, but `None` if there's nothing of that name.
+pub f find(repo: Repo, text: string, want: Want = Want::Any): Task<Result<Option<Oid>, GitError>> =
+  match find_simple(repo, text, want).await? {
+    Option::Some(id) => Option::Some(id),
+    Option::None => {
+      let colon = colon_in(text)
+      if text.starts_with(":/") {
+        // From every ref. (Git looks from `HEAD` first, then from the last to the first.)
+        let ids = for one in repo.refs.list().await?.refs { one.id }
+        let head = match repo.refs.resolve("HEAD").await? {
+          Option::Some(one) => [one.id],
+          Option::None => [],
+        }
+        search(repo, head + ids.reverse(), text.slice(2)).await?
+      } else if colon == 0 {
+        fail(GitError::Unsupported { what: "naming what's in the index (`${text}`)" })?
+        Option::None
+      } else if colon < 0 {
+        Option::None
+      } else {
+        match find_simple(repo, text.slice(0, colon), Want::Tree).await? {
+          Option::Some(id) => match peel(repo.store, id, Option::Some(Kind::Tree)).await? {
+            Option::Some(id) => match tree::at(
+              repo.store,
+              id,
+              path_from(repo, text.slice(colon + 1))?.to_bytes(),
+            ).await? {
+              Option::Some(entry) => Option::Some(entry.id),
+              Option::None => Option::None,
+            },
+            Option::None => Option::None,
+          },
+          Option::None => Option::None,
+        }
+      }
+    },
+  }
+
+// Where the path after a `:` starts: not one in `{}`. It's -1 if there's none.
+f colon_in(text: string): i32 =
+  (for char in text.chars() |{ at: 0i32, depth: 0i32, found: -1i32 }| |s| {
+    at: s.at + 1,
+    depth: if char == "{" {
+      s.depth + 1
+    } else if char == "}" && s.depth > 0 {
+      s.depth - 1
+    } else {
+      s.depth
+    },
+    found: if char == ":" && s.depth == 0 && s.found < 0 { s.at } else { s.found },
+  }).found
+
+// `path` in the tree. One that starts with `./` or `../` is from the folder we're in.
+f path_from(repo: Repo, other: string): Result<string, GitError> = if !other.starts_with("./")
+  && !other.starts_with("../") {
+  other
+} else {
+  let whole = path::normalize(repo.prefix + other)
+  if whole == ".." || whole.starts_with("../") {
+    fail(GitError::Invalid { why: "`${other}` is outside the repository" })?
+  }
+  if whole == "." { "" } else { whole }
+}
+
+// One without a path.
+f find_simple(repo: Repo, text: string, want: Want): Task<Result<Option<Oid>, GitError>> {
+  let digits = count_at_end(text, is_digit)
+  let mark = text.slice(text.length() - digits - 1, text.length() - digits)
+  if digits < text.length() && (mark == "^" || mark == "~") {
+    let count = if digits == 0 {
+      Option::Some(1)
+    } else if digits > 9 {
+      Option::None
+    } else {
+      text.slice(text.length() - digits).to_number()
+    }
+    match (
+      find_simple(repo, text.slice(0, text.length() - digits - 1), Want::Commit).await?,
+      count,
+    ) {
+      (Option::Some(id), Option::Some(count)) => match peel(
+        repo.store,
+        id,
+        Option::Some(Kind::Commit),
+      ).await? {
+        Option::Some(id) => if mark == "^" {
+          parent(repo, id, count as i32).await?
+        } else {
+          ancestor(repo, id, count as i32).await?
+        },
+        Option::None => Option::None,
+      },
+      _ => Option::None,
+    }
+  } else {
+    match peeled(repo, text).await? {
+      Option::Some(id) => Option::Some(id),
+      Option::None => match find_ref(repo, text).await? {
+        Option::Some(one) => Option::Some(one.id),
+        Option::None => find_id(repo, text, want).await?,
+      },
+    }
+  }
+}
+
+f is_digit(char: string): boolean = char >= "0" && char <= "9"
+
+f is_hex(char: string): boolean =
+  is_digit(char) || char >= "a" && char <= "f" || char >= "A" && char <= "F"
+
+// How many of the last characters of `text` are ones that `is` takes.
+f count_at_end(text: string, is_one: f(string): boolean): i32 {
+  let length = text.length()
+  while n < length && is_one(text.slice(length - n - 1, length - n)) |0i32| |n| n + 1
+}
+
+// The `count`th parent of the commit `id`. It's its own 0th.
+f parent(repo: Repo, id: Oid, count: i32): Task<Result<Option<Oid>, GitError>> {
+  if count == 0 {
+    Option::Some(id)
+  } else {
+    let parents = parents_of(repo, id).await?
+    if count > parents.length() { Option::None } else { Option::Some(parents[count - 1]) }
+  }
+}
+
+f parents_of(repo: Repo, id: Oid): Task<Result<[Oid], GitError>> = if repo.shallow.has(id) {
+  []
+} else {
+  object::read_links(repo.store.read_kind(id, Kind::Commit).await?, repo.hash)?.parents
+}
+
+f ancestor(repo: Repo, id: Oid, count: i32): Task<Result<Option<Oid>, GitError>> = (while (
+  s.left > 0 && s.at is Option::Some
+) |{ at: Option::Some(id), left: count }| |s| match s.at {
+  Option::Some(id) => { at: parent(repo, id, 1).await?, left: s.left - 1 },
+  Option::None => s,
+}).at
+
+// What the tag `id` is of, through any others, down to one of `kind`, or to what isn't a tag. A commit
+// leads to its tree. It's `None` if there's none of that kind.
+pub f peel(store: Store, id: Oid, kind: Option<Kind>): Task<Result<Option<Oid>, GitError>> {
+  let Option::Some(about) = store.about(id).await? else { Result::Err(store::missing(id))? }
+  let own = Option::Some(about.kind)
+  if own == kind || kind is Option::None && about.kind != Kind::Tag {
+    Option::Some(id)
+  } else {
+    match about.kind {
+      Kind::Tag => peel(
+        store,
+        object::read_tag(store.read_kind(id, Kind::Tag).await?, store.hash)?.target,
+        kind,
+      ).await?,
+      Kind::Commit => if kind == Option::Some(Kind::Tree) {
+        Option::Some(object::read_links(store.read_kind(id, Kind::Commit).await?, store.hash)?.tree)
+      } else {
+        Option::None
+      },
+      _ => Option::None,
+    }
+  }
+}
+
+// `name^{kind}`, `name^{}` or `name^{/text}`.
+f peeled(repo: Repo, text: string): Task<Result<Option<Oid>, GitError>> {
+  let open = text.last_index_of("^{")
+  if open < 0 || !text.ends_with("}") {
+    Option::None
+  } else {
+    let inside = text.slice(open + 2, text.length() - 1)
+    let (is_known, kind) = match inside {
+      "commit" => (true, Option::Some(Kind::Commit)),
+      "tree" => (true, Option::Some(Kind::Tree)),
+      "blob" => (true, Option::Some(Kind::Blob)),
+      "tag" => (true, Option::Some(Kind::Tag)),
+      "" | "object" => (true, Option::None),
+      _ => (inside.starts_with("/"), Option::Some(Kind::Commit)),
+    }
+    let want = match inside {
+      "tree" => Want::Tree,
+      "blob" | "tag" | "object" => Want::Any,
+      _ => Want::Commit,
+    }
+    if !is_known {
+      Option::None
+    } else {
+      match find_simple(repo, text.slice(0, open), want).await? {
+        Option::Some(id) => if inside == "object" {
+          Option::Some(id)
+        } else {
+          match peel(repo.store, id, kind).await? {
+            Option::Some(id) => if inside.starts_with("/") {
+              search(repo, [id], inside.slice(1)).await?
+            } else {
+              Option::Some(id)
+            },
+            Option::None => Option::None,
+          }
+        },
+        Option::None => Option::None,
+      }
+    }
+  }
+}
+
+// The latest commit, of those that `from` lead to, whose message has `pattern` in it. (`!-` before
+// that is for one that hasn't, and `!!` is for a `!`.)
+f search(repo: Repo, from: [Oid], pattern: string): Task<Result<Option<Oid>, GitError>> {
+  let is_not = pattern.starts_with("!-")
+  if pattern.starts_with("!") && !is_not && !pattern.starts_with("!!") {
+    fail(GitError::Invalid { why: "a search that starts with `!` has to go on with `!` or `-`" })?
+  }
+  let own = if is_not {
+    pattern.slice(2)
+  } else if pattern.starts_with("!!") {
+    pattern.slice(1)
+  } else {
+    pattern
+  }
+  // (Here, `.` is any character, even the end of a line.)
+  let wanted = match Regex::compile("(?s)" + own) {
+    Result::Ok(regex) => regex,
+    Result::Err(error) =>
+      Result::Err(GitError::Invalid { why: "`${own}` isn't a pattern: ${error.message()}" })?,
+  }
+  let commits = for id in from |[]| |all| match peel(
+    repo.store,
+    id,
+    Option::Some(Kind::Commit),
+  ).await? {
+    Option::Some(id) => all.push(id),
+    Option::None => all,
+  }
+  let begun = walk::start(source_of(repo), Route { from: commits }).await?
+  let start = { walk: begun, found: Option::None, is_done: false }
+  (while !s.is_done |start| |s| {
+    let on = s.walk.next().await?
+    match on.step {
+      Option::Some(step) => {
+        let commit =
+          object::read_commit(repo.store.read_kind(step.id, Kind::Commit).await?, repo.hash)?
+        let is_it = wanted.is_match(commit.message.to_text_lossy()) != is_not
+        {
+          walk: on.walk,
+          found: if is_it { Option::Some(step.id) } else { Option::None },
+          is_done: is_it,
+        }
+      },
+      Option::None => { ...s, is_done: true },
+    }
+  }).found
+}
+
+pub f source_of(repo: Repo): Source = Source { store: repo.store, shallow: repo.shallow }
+
+// The ref that `text` is short for, or what it once held. Its name is whole, and it's "" for
+// something it held before.
+pub f find_ref(repo: Repo, text: string): Task<Result<Option<Ref>, GitError>> {
+  let open = text.last_index_of("@{")
+  if open < 0 || !text.ends_with("}") {
+    short_ref(repo, if text == "@" { "HEAD" } else { text }).await?
+  } else {
+    let before = text.slice(0, open)
+    let inside = text.slice(open + 2, text.length() - 1)
+    let number = if inside.length() < 10 { inside.to_number() } else { Option::None }
+    if inside.starts_with("-") {
+      if before != "" {
+        Option::None
+      } else {
+        match prior(repo, text).await? {
+          Option::Some(name) => branch_or_id(repo, name).await?,
+          Option::None => Option::None,
+        }
+      }
+    } else if inside.to_lowercase() == "u" || inside.to_lowercase() == "upstream" {
+      let branch = branch_of(repo, before).await?
+      match upstream(repo, branch) {
+        Option::Some(name) => repo.refs.resolve(name).await?,
+        Option::None =>
+          Result::Err(GitError::NotFound { what: "an upstream for the branch `${branch}`" })?,
+      }
+    } else {
+      match number {
+        Option::Some(number) => once(repo, before, number as i32).await?,
+        Option::None => {
+          fail(GitError::Unsupported { what: "`@{${inside}}`" })?
+          Option::None
+        },
+      }
+    }
+  }
+}
+
+f short_ref(repo: Repo, text: string): Task<Result<Option<Ref>, GitError>> {
+  let none: Option<Ref> = Option::None
+  for (before, after) in PLACES |none| |found| match found {
+    Option::Some(_) => found,
+    Option::None => repo.refs.resolve(before + text + after).await?,
+  }
+}
+
+f branch_or_id(repo: Repo, name: string): Task<Result<Option<Ref>, GitError>> =
+  match repo.refs.resolve("refs/heads/" + name).await? {
+    Option::Some(one) => Option::Some(one),
+    Option::None => match find_id(repo, name, Want::Commit).await? {
+      Option::Some(id) => Option::Some(Ref { name: "", id }),
+      Option::None => Option::None,
+    },
+  }
+
+// What the ref `text` (or the branch we're on, if it's "") held `count` changes ago.
+f once(repo: Repo, text: string, count: i32): Task<Result<Option<Ref>, GitError>> {
+  let found = if text == "" {
+    repo.refs.resolve("HEAD").await?
+  } else {
+    find_ref(repo, text).await?
+  }
+  let Option::Some(one) = found else { Option::None }
+  // `HEAD` has its own log, of what it's been on. Without a name, it's the branch's that counts.
+  let own = if text == "" && one.leads_to != "" { one.leads_to } else { one.name }
+  let first = repo.refs.log(own).await?
+  let log = if first.length() == 0 && one.leads_to != "" {
+    repo.refs.log(one.leads_to).await?
+  } else {
+    first
+  }
+  if count == 0 {
+    Option::Some(Ref { ...one, name: "" })
+  } else {
+    if count > log.length() || log[count - 1].from.is_zero() {
+      fail(GitError::NotFound {
+        what: "`${text}@{${count}}`, as its log has only ${log.length()} entries,",
+      })?
+    }
+    Option::Some(Ref { name: "", id: log[count - 1].from })
+  }
+}
+
+// The branch, or the id, that `HEAD` was on before: `@{-1}` is the last.
+f prior(repo: Repo, text: string): Task<Result<Option<string>, GitError>> {
+  let count = match text.slice(3, text.length() - 1).to_number() {
+    Option::Some(count) => count as i32,
+    Option::None => 0i32,
+  }
+  let start = "checkout: moving from "
+  let from = for one in repo.refs.log("HEAD").await? where one.why.starts_with(start.to_bytes()) {
+    let why = one.why.to_text_lossy().slice(start.length())
+    let to = why.index_of(" to ")
+    if to < 0 { why } else { why.slice(0, to) }
+  }
+  if count < 1 || count > from.length() { Option::None } else { Option::Some(from[count - 1]) }
+}
+
+// The branch that `text` names, without `refs/heads/`: the one we're on, for "" or `HEAD`.
+f branch_of(repo: Repo, text: string): Task<Result<string, GitError>> = if text == ""
+  || text == "@"
+  || text == "HEAD" {
+  match repo.refs.read("HEAD").await? {
+    Option::Some(refs::Target::Name(name)) => if name.starts_with("refs/heads/") {
+      name.slice(11)
+    } else {
+      name
+    },
+    _ => Result::Err(GitError::Invalid { why: "HEAD isn't on a branch" })?,
+  }
+} else if text.starts_with("@{-") {
+  match prior(repo, text).await? { Option::Some(name) => name, Option::None => text }
+} else {
+  text
+}
+
+// The ref here that has what `branch` follows, if it does.
+pub f upstream(repo: Repo, branch: string): Option<string> {
+  let Option::Some(remote) = repo.config.get("branch.${branch}.remote") else { Option::None }
+  let Option::Some(theirs) = repo.config.get("branch.${branch}.merge") else { Option::None }
+  let none: Option<string> = Option::None
+  if remote == "." {
+    Option::Some(theirs)
+  } else {
+    for spec in repo.config.values("remote.${remote}.fetch") |none| |found| match found {
+      Option::Some(_) => found,
+      Option::None => Refspec::parse(spec).map(theirs),
+    }
+  }
+}
+
+// An id, the start of one, or what `git describe` makes, which ends in `-g` and the start of one.
+f find_id(repo: Repo, text: string, want: Want): Task<Result<Option<Oid>, GitError>> {
+  let digits = count_at_end(text, is_hex)
+  let start = text.slice(text.length() - digits)
+  if digits == text.length() || text.slice(0, text.length() - digits).ends_with("-g") {
+    if digits == repo.hash.width() * 2 {
+      Oid::parse(start, repo.hash)
+    } else if digits < 4 || digits > repo.hash.width() * 2 {
+      Option::None
+    } else {
+      let ids = repo.store.matching(start.to_lowercase()).await?
+      let kept = if ids.length() < 2 || want == Want::Any {
+        ids
+      } else {
+        let none: [Oid] = []
+        let kind = Option::Some(if want == Want::Tree { Kind::Tree } else { Kind::Commit })
+        for id in ids |none| |kept| if peel(repo.store, id, kind).await? is Option::Some {
+          kept.push(id)
+        } else {
+          kept
+        }
+      }
+      if kept.length() == 1 {
+        Option::Some(kept[0])
+      } else {
+        if ids.length() > 0 {
+          fail(GitError::Ambiguous { text: start, ids: for id in ids { id.hex() } })?
+        }
+        Option::None
+      }
+    }
+  } else {
+    Option::None
+  }
+}
+
+// One end of a range: an object whose history is wanted, or isn't.
+pub struct Point { id: Oid, wanted: boolean }
+
+// What `text` asks for: `a` or `^a`, everything that `b` has and `a` hasn't (`a..b`), what only one of
+// them has (`a...b`), a commit without its parents (`a^!`), or only those (`a^@`).
+pub f points(repo: Repo, text: string): Task<Result<[Point], GitError>> {
+  let dots = text.index_of("..")
+  let is_both = dots >= 0 && text.slice(dots).starts_with("...")
+  let (left, right) = if dots < 0 {
+    ("", "")
+  } else {
+    (text.slice(0, dots), text.slice(dots + (if is_both { 3 } else { 2 })))
+  }
+  let range = if dots < 0 || text == ".." {
+    Option::None
+  } else {
+    let a = find(repo, if left == "" { "HEAD" } else { left }, Want::Commit).await?
+    let b = find(repo, if right == "" { "HEAD" } else { right }, Want::Commit).await?
+    match (a, b) { (Option::Some(a), Option::Some(b)) => Option::Some((a, b)), _ => Option::None }
+  }
+  match range {
+    Option::Some((a, b)) => if !is_both {
+      [Point { id: a, wanted: false }, Point { id: b, wanted: true }]
+    } else {
+      let bases = walk::merge_bases(source_of(repo), commit_at(repo, a).await?, [
+        commit_at(repo, b).await?,
+      ]).await?
+      [Point { id: a, wanted: true }, Point { id: b, wanted: true }]
+        + for id in bases { Point { id, wanted: false } }
+    },
+    Option::None => {
+      let wanted = !text.starts_with("^")
+      let own = if wanted { text } else { text.slice(1) }
+      if own.ends_with("^@") {
+        let id = resolve_commit(repo, own.slice(0, own.length() - 2)).await?
+        for id in parents_of(repo, id).await? { Point { id, wanted } }
+      } else if own.ends_with("^!") {
+        let id = resolve_commit(repo, own.slice(0, own.length() - 2)).await?
+        (for id in parents_of(repo, id).await? { Point { id, wanted: !wanted } }).push(Point {
+          id,
+          wanted,
+        })
+      } else {
+        [Point { id: resolve(repo, own, Want::Commit).await?, wanted }]
+      }
+    },
+  }
+}
+
+f commit_at(repo: Repo, id: Oid): Task<Result<Oid, GitError>> =
+  match peel(repo.store, id, Option::Some(Kind::Commit)).await? {
+    Option::Some(id) => id,
+    Option::None => Result::Err(GitError::Invalid { why: "${id} isn't a commit" })?,
+  }
+
+use config::{ Config }
+use fixture
+use fixture::{ Fixture }
+use repository
+
+// What `rev-parse` prints for `text`: "" if it fails.
+f asked(made: Fixture, text: string): Task<string> = match made.git([
+  "-C",
+  "src",
+  "rev-parse",
+  "--verify",
+  "-q",
+  text,
+]).await {
+  Result::Ok(said) => said.trim(),
+  Result::Err(_) => "",
+}
+
+f found(repo: Repo, text: string): Task<string> = match resolve(repo, text).await {
+  Result::Ok(id) => id.hex(),
+  Result::Err(_) => "",
+}
+
+test "names lead to what they do in git" {
+  for hash in [Hash::Sha1, Hash::Sha256] {
+    with let made = fixture::history(hash).await? {
+      let head = asked(made, "HEAD").await
+      let tree = asked(made, "HEAD^{tree}").await
+      made.git(["config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"]).await?
+      made.git(["config", "branch.main.remote", "origin"]).await?
+      made.git(["config", "branch.main.merge", "refs/heads/next"]).await?
+      made.git(["config", "branch.side.remote", "."]).await?
+      made.git(["config", "branch.side.merge", "refs/heads/main"]).await?
+      made.git(["update-ref", "refs/remotes/origin/next", "main~3"]).await?
+      made.git(["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/next"]).await?
+      // A tag and a branch of the same name, a tag of a tag, and tags of a tree and a file.
+      made.git(["branch", "both", "main~1"]).await?
+      made.git(["tag", "both", "main~2"]).await?
+      made.git(["tag", "-a", "-m", "again", "nested", "v1.0"]).await?
+      made.git(["tag", "-a", "-m", "tree", "of-tree", "main^{tree}"]).await?
+      made.git(["tag", "of-file", "main:README"]).await?
+      for step in 0..2 {
+        // The second time, `HEAD` isn't on a branch, after having been on others.
+        if step == 1 {
+          for name in ["side", "main", "topic/one", "main~4"] {
+            made.git(["checkout", "-q", name]).await?
+          }
+          made.git(["pack-refs", "--all"]).await?
+        }
+        let repo = repository::find(made.path + "/src", Config { all: [] }).await?
+        let missed = for text in [
+          "HEAD",
+          "@",
+          "main",
+          "heads/main",
+          "refs/heads/main",
+          "side",
+          "topic/one",
+          "topic",
+          "none",
+          "",
+          "light",
+          "v1.0",
+          "both",
+          "heads/both",
+          "tags/both",
+          "nested",
+          "origin",
+          "origin/next",
+          "of-tree",
+          "of-file",
+          "refs/none",
+          "../main",
+          "HEAD^",
+          "HEAD~",
+          "HEAD^0",
+          "HEAD~0",
+          "HEAD~5",
+          "HEAD^^^",
+          "HEAD~2^1",
+          "HEAD^2",
+          "HEAD~8^2",
+          "HEAD~8^2~1",
+          "HEAD~8^3",
+          "HEAD~400",
+          "HEAD~99999999999",
+          "v1.0^",
+          "v1.0~1",
+          "nested^",
+          "of-tree^",
+          "of-file~1",
+          "^",
+          "~1",
+          "@^",
+          "@~3",
+          "v1.0^{}",
+          "v1.0^{commit}",
+          "v1.0^{tree}",
+          "v1.0^{tag}",
+          "v1.0^{blob}",
+          "v1.0^{object}",
+          "v1.0^{none}",
+          "nested^{}",
+          "nested^{tag}",
+          "HEAD^{tag}",
+          "HEAD^{}",
+          "HEAD^{tree}",
+          "of-tree^{}",
+          "of-tree^{tree}",
+          "of-tree^{commit}",
+          "of-file^{blob}",
+          "HEAD^{tree}^{tree}",
+          "HEAD~2^{tree}",
+          "HEAD^{commit}~2",
+          "HEAD^{/Subject 2}",
+          "HEAD^{/Change [57]}",
+          "HEAD^{/!-Subject}",
+          "HEAD^{/none}",
+          "HEAD^{/}",
+          ":/Change",
+          ":/Out of",
+          ":/^Same time$",
+          ":/On the side",
+          ":/none",
+          "HEAD^{/a.*b.*of}",
+          "HEAD:",
+          "HEAD:README",
+          "HEAD:src",
+          "HEAD:src/",
+          "HEAD:src/numbers.txt",
+          "HEAD:none",
+          "HEAD:/src",
+          "HEAD:src/deep/er/file.txt",
+          "HEAD:./numbers.txt",
+          "HEAD:../README",
+          "HEAD:./",
+          "HEAD:..",
+          "HEAD:./none",
+          "HEAD~3:src/numbers.txt",
+          "v1.0:src",
+          "HEAD:src^{tree}",
+          "of-tree:README",
+          "of-file:x",
+          "HEAD^{/Change 5}:src",
+          "HEAD^{tree}:src",
+          head,
+          head.to_uppercase(),
+          head.slice(0, 7),
+          head.slice(0, 12),
+          head.slice(0, 3),
+          head.slice(0, 39),
+          head + "0",
+          head.slice(0, 8) + "^",
+          tree.slice(0, 9),
+          "v1.0-3-g" + head.slice(0, 8),
+          "x-g" + head.slice(0, 3),
+          "g" + head.slice(0, 8),
+          "00000",
+          "zzzz",
+          "@{u}",
+          "@{upstream}",
+          "main@{u}",
+          "side@{U}",
+          "side@{u}~2",
+          "main@{u}:src",
+          "@{0}",
+          "HEAD@{0}",
+          "HEAD@{1}",
+          "@{1}",
+          "main@{0}",
+          "main@{1}",
+          "HEAD@{2}",
+          "HEAD@{3}",
+          "HEAD@{4}",
+          "HEAD@{9}",
+          "side@{0}",
+          "@{-1}",
+          "@{-2}",
+          "@{-3}",
+          "@{-4}",
+          "@{-9}",
+          "@{-1}~1",
+          "@{-1}^{tree}",
+          "@{-0}",
+        ] |""| |missed| {
+          let (ours, theirs) = (found(repo, text).await, asked(made, text).await)
+          if ours == theirs { missed } else { missed + "`${text}` is ${ours}, not ${theirs}\n" }
+        }
+        assert(missed == "", "${hash.name()}, ${step}")
+      }
+    }
+  }
+}
+
+test "ranges are what git takes them for" {
+  with let made = fixture::history(Hash::Sha1).await? {
+    let repo = repository::find(made.path, Config { all: [] }).await?
+    for text in [
+      "main..side",
+      "side..main",
+      "..side",
+      "side..",
+      "main...topic/one",
+      "topic/one...",
+      "...side",
+      "main^@",
+      "main~8^@",
+      "main~8^!",
+      "main^!",
+      "^main",
+      "main",
+      "main^",
+      "v1.0..main",
+      "none..main",
+      "main..none",
+      "..",
+      "HEAD~23^!",
+      "HEAD~23^@",
+      "^none",
+      "main:x..y",
+    ] {
+      let theirs = match made.git(["rev-parse", "-q", "--revs-only", text]).await {
+        Result::Ok(said) => said,
+        Result::Err(_) => "",
+      }
+      let expected = text::lines(theirs.to_bytes()).to_set()
+      let ours = match points(repo, text).await {
+        Result::Ok(points) => for point in points {
+          ((if point.wanted { "" } else { "^" }) + point.id.hex()).to_bytes()
+        },
+        Result::Err(_) => [],
+      }
+      assert(
+        ours.to_set() == expected && ours.length() == expected.length(),
+        "`${text}`: ${theirs}",
+      )
+    }
+    // (`rev-list` takes this, and `rev-parse` doesn't.)
+    let parents = points(repo, "main~8^@").await?
+    assert(
+      points(repo, "^main~8^@").await?
+        == for point in parents { Point { ...point, wanted: false } },
+    )
+  }
+}

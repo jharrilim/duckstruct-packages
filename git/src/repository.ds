@@ -18,6 +18,7 @@ use text
 pub struct Repo {
   folder: string, // `.git`, or the repository itself if it's bare
   work_tree: Option<string>,
+  prefix: string, // where in the working tree it was looked for from: "", or `src/`, say
   hash: Hash,
   config: Config,
   store: Store,
@@ -30,9 +31,21 @@ pub f find(path: string, own: Config): Task<Result<Repo, GitError>> {
   let start = io(os::absolute(path))?
   let found = found_from(start).await?
   match found {
-    Option::Some(place) => at(place.folder, place.work_tree, own).await?,
+    Option::Some(place) => {
+      let repo = at(place.folder, place.work_tree, own).await?
+      Repo { ...repo, prefix: prefix_in(repo.work_tree, start) }
+    },
     Option::None => Result::Err(GitError::NoRepository { path: start })?,
   }
+}
+
+// Where `path` is in the working tree. It's "" if it isn't.
+f prefix_in(work_tree: Option<string>, path: string): string = match work_tree {
+  Option::Some(top) => {
+    let top = if top.ends_with("/") { top } else { top + "/" }
+    if path.starts_with(top) { path.slice(top.length()) + "/" } else { "" }
+  },
+  Option::None => "",
 }
 
 struct Place { folder: string, work_tree: Option<string> }
@@ -102,6 +115,7 @@ pub f at(folder: string, work_tree: Option<string>, own: Config): Task<Result<Re
   Repo {
     folder,
     work_tree: work_tree_of(folder, work_tree, its),
+    prefix: "",
     hash,
     config: own.with(its),
     store: store::open(folder + "/objects", hash).await?,
@@ -221,6 +235,7 @@ test "finds the repository a folder is in" {
       let repo = find(made.path + start, NOBODY).await?
       assert(repo.folder == made.path + "/.git" && repo.hash == Hash::Sha256)
       assert((repo.work_tree is Option::None) == (start == "/.git/objects"))
+      assert(repo.prefix == (if start == "/src/deep/er" { "src/deep/er/" } else { "" }))
     }
     assert(find("/", NOBODY).await == Result::Err(GitError::NoRepository { path: "/" }))
     file::write(made.path + "/bin/.git", "gitdir: ../.git\n").await?

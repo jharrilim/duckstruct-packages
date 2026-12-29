@@ -11,3 +11,7 @@ use config
 use refs
 use queue
 use repository
+use refspec
+use revision
+use tree
+use walk

@@ -1,0 +1,79 @@
+// Finding things in trees, by their paths.
+use error::{ GitError }
+use object
+use object::{ Kind, TreeEntry }
+use oid::{ Hash, Oid }
+use store::{ Store }
+use text
+
+pub struct Found { path: bytes, entry: TreeEntry }
+
+// What's at `path` in the tree `id`: `src/lib.ds`, say. "" is the tree itself.
+pub f at(store: Store, id: Oid, path: bytes): Task<Result<Option<TreeEntry>, GitError>> {
+  let slash = text::find(path, 47u8, 0)
+  let name = if slash < 0 { path } else { path.slice(0, slash) }
+  if path.length() == 0 {
+    Option::Some(TreeEntry { mode: object::FOLDER, name: b"", id })
+  } else {
+    let entries = object::read_tree(store.read_kind(id, Kind::Tree).await?, store.hash)?
+    match entries.find(f(entry) = entry.name == name) {
+      Option::Some(entry) => if slash < 0 {
+        Option::Some(entry)
+      } else if !entry.is_folder() {
+        Option::None
+      } else if slash + 1 == path.length() {
+        Option::Some(entry)
+      } else {
+        at(store, entry.id, path.slice(slash + 1)).await?
+      },
+      Option::None => Option::None,
+    }
+  }
+}
+
+// Everything in the tree `id`, whose own path is `path` (which ends in `/`, unless it's ""). What's in
+// the folders in it comes after each, for those that `opens` says to look in.
+pub f list(
+  store: Store,
+  id: Oid,
+  path: bytes,
+  opens: f(Found): boolean,
+): Task<Result<[Found], GitError>> {
+  let none: [Found] = []
+  let entries = object::read_tree(store.read_kind(id, Kind::Tree).await?, store.hash)?
+  for entry in entries |none| |all| {
+    let found = Found { path: path + entry.name, entry }
+    if entry.is_folder() && opens(found) {
+      all.push(found) + list(store, entry.id, found.path + b"/", opens).await?
+    } else {
+      all.push(found)
+    }
+  }
+}
+
+use fixture
+use store
+
+test "finds what's at a path, and lists what git does" {
+  with let made = fixture::history(Hash::Sha256).await? {
+    let store = store::open(made.path + "/.git/objects", Hash::Sha256).await?
+    let root_id = made.git(["rev-parse", "HEAD^{tree}"]).await?.trim()
+    let id = match Oid::parse(root_id, Hash::Sha256) {
+      Option::Some(id) => id,
+      Option::None => Hash::Sha256.zero(),
+    }
+    let all = list(store, id, b"", f(_) = true).await?
+    let shown = for one in all {
+      "${object::octal(one.entry.mode).pad_start(6, "0")} ${one.entry.kind().name()} ${one.entry.id}\t".to_bytes()
+        + one.path
+        + b"\0"
+    }
+    let expected = made.git(["ls-tree", "-r", "-t", "-z", "HEAD"]).await?
+    assert((for line in shown |b""| |text| text + line) == expected.to_bytes())
+    for one in all { assert(at(store, id, one.path).await? == Option::Some(one.entry)) }
+    for path in [b"none", b"src/none", b"README/x", b"README/", b"/src", b"src//deep"] {
+      assert(at(store, id, path).await? == Option::None)
+    }
+    assert(at(store, id, b"src/deep/").await? == at(store, id, b"src/deep").await?)
+  }
+}
