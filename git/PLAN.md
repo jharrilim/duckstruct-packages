@@ -71,19 +71,26 @@ Each of these could have stopped the project, so each was tried in a small progr
 7. **Its own reading of arguments.** `flags` doesn't say where `--` was, which
    `checkout -- file` needs, and can't take `-3` or `--color[=when]`.
 
-### Gaps in Duckstruct
+### Added to Duckstruct first
 
-Each has a way round, so none is in the way. Each would also be better in the standard library, where
-other programs would have it, and then our way round can go.
+These are missing from Duckstruct, and would be useful to more than this package. So they're being added
+to it first, and milestone 1 starts once they are.
 
-| Missing | Way round, until then |
+| Missing | If it isn't added, we'd |
 |---|---|
-| `crypto::sha1` | `sha1.ds` |
-| A `Zlib::decompress` that takes data with more after it, and says how much it used | `inflate.ds` |
-| In `file`: `lstat`, symlinks, and names that aren't UTF-8 | C calls, in `fs.ds` |
-| In `os`: bytes to stdout, and whether *stdout* is a terminal (`is_tty` is about stdin) | C calls, in `fs.ds` |
-| In `http`: proxies (`HTTPS_PROXY` is ignored) | None. Behind a proxy, only SSH would work |
-| In `http`: a request's body sent in parts | None. A push holds its whole pack in memory, up to 2 GB |
+| Comparing and sorting `bytes`, which every path and id needs | sort by hex, or by our own function |
+| `crypto`: SHA-1, and hashing in parts | write `sha1.ds`. (One was tried: see above) |
+| `compress`: reading a zlib stream that has more after it, and how much of it was used | write `inflate.ds`. (Also tried) |
+| `file`: `lstat`, symlinks, and names that aren't UTF-8 | call C, in `fs.ds`. (Also tried) |
+| `os`: bytes to stdout, and whether stdout is a terminal (`is_tty` is about stdin) | call C, in `fs.ds`. (Also tried) |
+| `http`: proxies (`HTTPS_PROXY` is ignored) | have only SSH behind a proxy |
+| `http`: a request's body sent in parts | hold a push's whole pack in memory, up to 2 GB |
+| `flags`: which arguments came after `--`, and `--color` with or without a value | read arguments ourselves |
+| `os`: the umask, for making executable files as git does | call C, in `fs.ds` |
+
+What's added decides some of the rest of this plan: decisions 3, 4 and 7, and whether `sha1.ds` and
+`inflate.ds` are needed at all. Those parts say what we'd do without it, and are to be gone over again
+before milestone 1.
 
 ## Layout
 
