@@ -12,8 +12,13 @@ library rather than an HTTP server. It's for native programs, so it needs a `ds`
 ## Add it
 
 ```bash
-ds add vector_db --git https://github.com/jharrilim/duckstruct-packages.git --dir vector-db
+GIT_DEFAULT_HASH=sha256 ds add vector_db --git https://github.com/jharrilim/duckstruct-packages.git --dir vector-db
 ```
+
+This repository uses SHA-256 git hashes, and `ds` fetches into a SHA-1 repository unless git is
+told otherwise. So set `GIT_DEFAULT_HASH=sha256` for any `ds` command that fetches it, such as
+the first `ds run` or `ds update`. A project that also has git dependencies from SHA-1
+repositories may not be able to fetch both in one command.
 
 ## Use it
 
