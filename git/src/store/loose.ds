@@ -1,0 +1,102 @@
+// Objects in files of their own. `objects/ab/cdef...` holds the object whose id is `abcdef...`,
+// header and all, compressed.
+use compress::{ Zlib }
+use root::src::error::{ GitError, damaged, io, io_if_there, need }
+use file
+use root::src::fs
+use root::src::object
+use root::src::object::{ Kind, Object }
+use root::src::oid::{ Hash, Oid }
+use root::src::text
+
+f folder_of(objects: string, id: string): string = "${objects}/${id.slice(0, 2)}"
+
+pub f path_of(objects: string, id: Oid): string {
+  let hex = id.hex()
+  "${folder_of(objects, hex)}/${hex.slice(2)}"
+}
+
+// The object `id`, if it's in the folder `objects`.
+pub f read(objects: string, id: Oid): Task<Result<Option<Object>, GitError>> =
+  match io_if_there(file::read_bytes(path_of(objects, id)).await)? {
+    Option::Some(packed) => Option::Some(unpacked(packed, id)?),
+    Option::None => Option::None,
+  }
+
+f unpacked(packed: bytes, id: Oid): Result<Object, GitError> {
+  let what = "the object ${id}"
+  let all = match Zlib::decompress(packed) {
+    Result::Ok(value) => value,
+    Result::Err(error) => Result::Err(GitError::Damaged { what, why: error.message() })?,
+  }
+  // A header is at most a kind, a space and a number, so this looks no further.
+  let start = all.slice(0, 40)
+  let (space, end) = (text::find(start, text::SPACE, 0), text::find(start, 0u8, 0))
+  if space < 0 || end < space { damaged(what, "it has no header")? }
+  let kind = need(
+    Kind::named(start.slice(0, space)),
+    GitError::Damaged { what, why: "it's of a kind there isn't" },
+  )?
+  let data = all.slice(end + 1)
+  if text::decimal(start.slice(space + 1, end)) != Option::Some(data.length() as i64) {
+    damaged(what, "it isn't the size it says")?
+  }
+  Object { kind, data }
+}
+
+pub f has(objects: string, id: Oid): Task<boolean> = file::exists(path_of(objects, id)).await
+
+// Writes an object that isn't there. Nothing changes it later, so nobody may write to its file.
+pub f write(objects: string, id: Oid, kind: Kind, data: bytes): Task<Result<boolean, GitError>> {
+  io(file::make_folder(folder_of(objects, id.hex())).await)?
+  // (Level 1, as git's: a pack compresses it better soon enough.)
+  let packed = Zlib::compress(object::header(kind, data.length()) + data, level=1)
+  fs::place(path_of(objects, id), packed, mode="444").await?
+}
+
+// The ids that start with `prefix`, which is in hex: all of them, if it's "".
+pub f matching(objects: string, prefix: string, hash: Hash): Task<Result<[Oid], GitError>> {
+  let folders = match io_if_there(file::list(objects).await)? {
+    Option::Some(names) => for name in names where name.length() == 2
+      && name.starts_with(prefix.slice(0, 2)) { name },
+    Option::None => [],
+  }
+  let none: [Oid] = []
+  for folder in folders |none| |found| {
+    let names = match io_if_there(file::list("${objects}/${folder}").await)? {
+      Option::Some(names) => names,
+      Option::None => [],
+    }
+    for name in names where (folder + name).starts_with(prefix) |found| |found|
+      match Oid::parse(folder + name, hash) {
+        Option::Some(id) => found.push(id),
+        Option::None => found, // something else that's in the folder
+      }
+  }
+}
+
+test "an object is read back as it was written" {
+  with let folder = file::temp_folder("git-").await? {
+    let (hash, data) = (Hash::Sha256, b"quack\0\xff".to_array().to_bytes())
+    let id = object::id_of(hash, Kind::Blob, data)
+    assert(read(folder.path, id).await? == Option::None && !has(folder.path, id).await)
+    write(folder.path, id, Kind::Blob, data).await?
+    assert(read(folder.path, id).await? == Option::Some(Object { kind: Kind::Blob, data }))
+    assert(has(folder.path, id).await && file::info(path_of(folder.path, id)).await?.mode == "444")
+    for prefix in ["", id.hex().slice(0, 1), id.hex().slice(0, 9)] {
+      assert(matching(folder.path, prefix, hash).await? == [id])
+    }
+    assert(matching(folder.path, "zz", hash).await? == [])
+    assert(matching(folder.path + "/none", "", hash).await? == [])
+  }
+}
+
+test "a damaged object is an error" {
+  let id = object::id_of(Hash::Sha1, Kind::Blob, b"abc")
+  let good = Zlib::compress(b"blob 3\0abc")
+  assert(unpacked(good, id)?.data == b"abc")
+  for all in [b"blob 4\0abc", b"duck 3\0abc", b"blob 3abc", b"blob3\0abc", b""] {
+    assert(unpacked(Zlib::compress(all), id) is Result::Err)
+  }
+  for cut in 0..good.length() { assert(unpacked(good.slice(0, cut), id) is Result::Err) }
+}

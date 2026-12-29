@@ -1,0 +1,101 @@
+// Deltas: an object written as pieces of another, its base, and what's between them. Packs are small
+// because most objects in them are kept this way.
+//
+// A delta starts with how many bytes its base has, and how many it makes. Then each step starts with
+// a byte. From 128 up, it copies a piece of the base, and the byte's other bits say which bytes of
+// the piece's place and length follow. Below that, it's how many bytes to add, which follow. 0 isn't
+// used.
+use root::src::error::{ GitError, damaged }
+
+// How many bytes the delta's base has, how many it makes, and where its steps start.
+pub struct Sizes { base: i64, made: i64, steps: i32 }
+
+pub f sizes(delta: bytes): Result<Sizes, GitError> {
+  let base = size_at(delta, 0)?
+  let made = size_at(delta, base.end)?
+  Sizes { base: base.size, made: made.size, steps: made.end }
+}
+
+// A size is written 7 bits to a byte, the lowest first. All but the last byte have the top bit set.
+f size_at(delta: bytes, at: i32): Result<{ size: i64, end: i32 }, GitError> {
+  let length = delta.length()
+  let read = while s.more |{ size: 0i64, at, shift: 0, more: true }| |s| {
+    if s.at >= length || s.shift > 56 { damaged("a delta", "its sizes don't end")? }
+    let byte = delta[s.at] as i64
+    {
+      size: s.size | ((byte & 127i64) << s.shift),
+      at: s.at + 1,
+      shift: s.shift + 7,
+      more: byte >= 128i64,
+    }
+  }
+  { size: read.size, end: read.at }
+}
+
+// What `delta` makes of `base`.
+pub f apply(base: bytes, delta: bytes): Result<bytes, GitError> {
+  let { base: expected, made, steps } = sizes(delta)?
+  if expected != (base.length() as i64) { damaged("a delta", "its base has another size")? }
+  let length = delta.length()
+  let done = while s.at < length |{ at: steps, out: b"" }| |s| {
+    let step = delta[s.at] as i32
+    if step >= 128 {
+      let from = part_at(delta, s.at + 1, step, 4)?
+      let size = part_at(delta, from.end, step >> 4, 3)?
+      let size = { ...size, value: if size.value == 0i64 { 65536i64 } else { size.value } }
+      if from.value + size.value > (base.length() as i64) {
+        damaged("a delta", "it copies past the end of its base")?
+      }
+      { at: size.end, out: s.out + base.slice(from.value as i32, (from.value + size.value) as i32) }
+    } else {
+      let end = s.at + 1 + step
+      if step == 0 || end > length { damaged("a delta", "it has a step that makes no sense")? }
+      { at: end, out: s.out + delta.slice(s.at + 1, end) }
+    }
+  }
+  if (done.out.length() as i64) != made {
+    damaged("a delta", "it makes the wrong number of bytes")?
+  }
+  done.out
+}
+
+// A number whose bytes are there only if their bits in `step` are set, the lowest first.
+f part_at(
+  delta: bytes,
+  at: i32,
+  step: i32,
+  count: i32,
+): Result<{ value: i64, end: i32 }, GitError> {
+  for i in 0..count |{ value: 0i64, end: at }| |s| {
+    if (step >> i) & 1 == 0 {
+      s
+    } else {
+      if s.end >= delta.length() { damaged("a delta", "it ends partway through a step")? }
+      { value: s.value | ((delta[s.end] as i64) << (i * 8)), end: s.end + 1 }
+    }
+  }
+}
+
+test "makes an object from its base" {
+  let base = b"the quick brown fox"
+  // Copies "the ", adds "slow", then copies " brown fox".
+  let delta = b"\x13\x12" + b"\x90\x04" + b"\x04slow" + b"\x91\x09\x0a"
+  assert(apply(base, delta)? == b"the slow brown fox")
+  assert(sizes(delta)? == Sizes { base: 19i64, made: 18i64, steps: 2 })
+}
+
+test "a copy of no length is of 65536 bytes" {
+  let base = (for i in 0..70000 { (i % 251) as u8 }).to_bytes()
+  let delta = b"\xf0\xa2\x04" + b"\x80\x80\x04" + b"\x81\x02"
+  assert(apply(base, delta)? == base.slice(2, 65538))
+}
+
+test "a damaged delta is an error" {
+  let base = b"the quick brown fox"
+  let delta = b"\x13\x12" + b"\x90\x04" + b"\x04slow" + b"\x91\x09\x0a"
+  for cut in 0..delta.length() { assert(apply(base, delta.slice(0, cut)) is Result::Err) }
+  assert(apply(b"another", delta) is Result::Err)
+  assert(apply(base, b"\x13\x01\x91\x13\x01") is Result::Err)
+  assert(apply(base, b"\x13\x00\x00") is Result::Err)
+  assert(apply(base, b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff") is Result::Err)
+}

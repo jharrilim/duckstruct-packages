@@ -1,0 +1,53 @@
+// What can go wrong. It's always a value: nothing a repository holds, or that's asked of one, stops
+// the program.
+use file
+
+pub enum GitError {
+  NoRepository { path: string }, // none at `path`, or in a folder it's in
+  NotFound { what: string }, // an object, a branch or a file that isn't there
+  Ambiguous { text: string, ids: [string] }, // the start of an id, and all it could be
+  Invalid { why: string }, // what was asked for makes no sense
+  Damaged { what: string, why: string }, // what's in the repository isn't as git writes it
+  Unsupported { what: string }, // something git has, and this doesn't
+  File { error: FileError },
+}
+
+impl Error for GitError {
+  f message(self) = match self {
+    GitError::NoRepository { path } => "not a git repository, or in one: ${path}",
+    GitError::NotFound { what } => "${what} isn't there",
+    GitError::Ambiguous { text, ids } => "${text} could be any of ${ids.join(", ")}",
+    GitError::Invalid { why } => why,
+    GitError::Damaged { what, why } => "${what} is damaged: ${why}",
+    GitError::Unsupported { what } => "${what} isn't supported",
+    GitError::File { error } => error.message(),
+  }
+}
+
+// To stop a function with an error: `fail(...)?`.
+pub f fail(error: GitError): Result<boolean, GitError> = Result::Err(error)
+
+pub f damaged(what: string, why: string): Result<boolean, GitError> =
+  Result::Err(GitError::Damaged { what, why })
+
+// What a call to `file` gave, with its error as one of ours.
+pub f io<T>(result: Result<T, FileError>): Result<T, GitError> = match result {
+  Result::Ok(value) => Result::Ok(value),
+  Result::Err(error) => Result::Err(GitError::File { error }),
+}
+
+// The same, but `None` when nothing's there.
+pub f io_if_there<T>(result: Result<T, FileError>): Result<Option<T>, GitError> = match result {
+  Result::Ok(value) => Result::Ok(Option::Some(value)),
+  Result::Err(error) => if error is FileError::NotFound || error is FileError::NotFolder {
+    Result::Ok(Option::None)
+  } else {
+    Result::Err(GitError::File { error })
+  },
+}
+
+// What's in `option`, or else `error`.
+pub f need<T>(option: Option<T>, error: GitError): Result<T, GitError> = match option {
+  Option::Some(value) => Result::Ok(value),
+  Option::None => Result::Err(error),
+}

@@ -1,0 +1,106 @@
+// Reading and writing the text in git's files. It's bytes, as nothing says it's UTF-8.
+
+pub let NEWLINE = 10u8
+pub let SPACE = 32u8
+
+// Where the first `byte` is, from `at` on: -1 if there's none.
+pub f find(data: bytes, byte: u8, at: i32): i32 {
+  let length = data.length()
+  let end = while i < length && data[i] != byte |at| |i| i + 1
+  if end < length { end } else { -1 }
+}
+
+// Where the line from `at` ends: at its newline, or the end of `data`.
+pub f line_end(data: bytes, at: i32): i32 {
+  let end = find(data, NEWLINE, at)
+  if end < 0 { data.length() } else { end }
+}
+
+// The lines, without their newlines. The last needn't have one.
+pub f lines(data: bytes): [bytes] {
+  let all = data.split(b"\n")
+  if all.length() > 0 && all[all.length() - 1].length() == 0 {
+    all.slice(0, all.length() - 1)
+  } else {
+    all
+  }
+}
+
+pub f is_space(byte: u8): boolean = byte == SPACE || byte >= 9u8 && byte <= 13u8
+
+pub f is_digit(byte: u8): boolean = byte >= 48u8 && byte <= 57u8
+
+// `data` without the spaces and newlines around it.
+pub f trimmed(data: bytes): bytes {
+  let length = data.length()
+  let start = while i < length && is_space(data[i]) |0| |i| i + 1
+  let end = while i > start && is_space(data[i - 1]) |length| |i| i - 1
+  data.slice(start, end)
+}
+
+// The number written in `base` (at most 10): `None` for anything else, and for one of over 18 digits.
+pub f number_in(data: bytes, base: i64): Option<i64> = if data.length() == 0 || data.length() > 18 {
+  Option::None
+} else {
+  for byte in data |Option::Some(0i64)| |sum| match sum {
+    Option::Some(value) => if is_digit(byte) && (byte as i64) - 48i64 < base {
+      Option::Some(value * base + (byte as i64) - 48i64)
+    } else {
+      break Option::None
+    },
+    Option::None => Option::None,
+  }
+}
+
+pub f decimal(data: bytes): Option<i64> = number_in(data, 10i64)
+
+// A path as git prints it: in quotes, with what isn't plain ASCII escaped, if any of it needs that.
+pub f quoted(path: bytes): bytes = if path.to_array().all(is_plain) {
+  path
+} else {
+  let inside = for byte in path |b""| |out| out + escaped(byte)
+  b"\"" + inside + b"\""
+}
+
+f is_plain(byte: u8): boolean = byte >= 32u8 && byte < 127u8 && byte != 34u8 && byte != 92u8
+
+f escaped(byte: u8): bytes = match byte {
+  7u8 => b"\\a",
+  8u8 => b"\\b",
+  9u8 => b"\\t",
+  10u8 => b"\\n",
+  11u8 => b"\\v",
+  12u8 => b"\\f",
+  13u8 => b"\\r",
+  34u8 => b"\\\"",
+  92u8 => b"\\\\",
+  _ => if is_plain(byte) {
+    [byte].to_bytes()
+  } else {
+    [92u8, 48u8 + (byte >> 6), 48u8 + ((byte >> 3) & 7u8), 48u8 + (byte & 7u8)].to_bytes()
+  },
+}
+
+test "finds lines and numbers" {
+  assert(find(b"abcabc", 98u8, 2) == 4 && find(b"abc", 98u8, 2) == -1 && line_end(b"ab\nc", 3) == 4)
+  assert(
+    lines(b"a\n\nb\n") == [b"a", b"", b"b"] && lines(b"a\nb") == [b"a", b"b"] && lines(b"") == [],
+  )
+  assert(trimmed(b" \t a b\n") == b"a b" && trimmed(b" \n") == b"")
+  assert(
+    decimal(b"1234") == Option::Some(1234i64)
+      && number_in(b"100644", 8i64) == Option::Some(33188i64),
+  )
+  assert(
+    decimal(b"") == Option::None
+      && decimal(b"1x") == Option::None
+      && decimal(b"-1") == Option::None,
+  )
+  assert(number_in(b"8", 8i64) == Option::None && decimal(b"1234567890123456789") == Option::None)
+}
+
+test "quotes only the paths that need it" {
+  assert(quoted(b"a b/c.txt") == b"a b/c.txt")
+  assert(quoted(b"caf\xc3\xa9") == b"\"caf\\303\\251\"")
+  assert(quoted(b"a\"b\\c\nd\x01") == b"\"a\\\"b\\\\c\\nd\\001\"")
+}

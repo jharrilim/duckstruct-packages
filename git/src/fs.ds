@@ -1,0 +1,29 @@
+// Writing files so that nobody ever sees half of one.
+use error::{ GitError, io }
+use file
+use file::{ OpenMode }
+use path
+use random
+
+// Writes `data` to a new file and moves it to `to`, in place of what's there. The file has `mode`,
+// less the umask.
+pub f place(to: string, data: bytes, mode: string = "666"): Task<Result<boolean, GitError>> {
+  let beside = path::join(path::parent(to), "tmp_${random::uuid()}")
+  let written = write_new(beside, data, file::default_mode(mode).await).await
+  let moved = match written {
+    Result::Ok(_) => file::rename(beside, to).await,
+    Result::Err(error) => Result::Err(error),
+  }
+  // (If it failed, what was written so far is of no use. There may be none, so this may fail.)
+  if moved is Result::Err {
+    let _ = file::remove(beside).await
+  }
+  io(moved)?
+}
+
+f write_new(path: string, data: bytes, mode: string): Task<Result<boolean, FileError>> =
+  with let out = file::open(path, OpenMode::New, permissions=mode).await? {
+    out.write(data).await?
+    // (Otherwise a power cut could leave the file's new name without what's in it.)
+    out.sync_to_disk().await?
+  }

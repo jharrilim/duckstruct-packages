@@ -1,0 +1,9 @@
+entrypoint = "src/lib.ds"
+name = "git"
+
+[target]
+backend = "llvm"
+kind = "modules"
+
+[workspace]
+members = ["cli"]
