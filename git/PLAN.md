@@ -38,7 +38,7 @@ needed. We never guess, as guessing is how repositories get damaged.
 ## What was tried first
 
 Each of these could have stopped the project, so each was tried in a small program, with `ds`
-0.1.0 on Linux x86-64. Times are of release builds, on one 4-processor machine.
+0.1.0 on Linux x86-64, before anything was added to Duckstruct for it. Times are of release builds, on one 4-processor machine.
 
 | Question | Answer |
 |---|---|
@@ -55,42 +55,46 @@ Each of these could have stopped the project, so each was tried in a small progr
 1. **Both hashes from the start.** This repository uses SHA-256, and nearly every other uses SHA-1.
    An `Oid` holds its bytes, and the repository knows which hash it uses. Nothing else may assume 20
    bytes.
-2. **Paths are `bytes`, not `string`.** Git's are, and a `string` is always UTF-8. `file::list`
-   already turns `caf\xe9` into `caf�`, which would lose the file.
-3. **Everything about the file system goes through one module**, `fs.ds`. It's the only one with an
-   `extern "c"` block. It calls the C library directly, so there's no C to compile. `struct stat` is
-   laid out differently on each system: it declares one for each and picks with `os::arch()` and
-   `os::platform()`.
-4. **Two ways to inflate.** `Zlib` where we know how long the compressed data is: loose objects, and
-   packs that have an index. Ours only where we can't, which is a pack that has just arrived.
+2. **Paths are `bytes`, not `string`.** Git's are, and a `string` is always UTF-8. `file` takes either.
+3. **No calls to C.** All that needed them is now in the standard library. `fs.ds` is left with lock files,
+   and writing beside a file and moving it into place.
+4. **Objects from elsewhere are checked for SHA-1 collision attacks**, with `Hasher::sha1_checked`, as git
+   does. Ones we make ourselves use the quicker `sha1`.
 5. **A `Repository` is a handle**, unlike a `VectorDb`: what's on disk changes. What it reads are
    values, which don't. Its caches are in a `Shared`, so threads can use one repository.
 6. **Errors are values.** `GitError` is an enum: not found, damaged, unsupported, locked, conflict and
    so on. Data from disk or a server never stops the program, so everything checks a length before it
    reads, as `vector-db/src/disk.ds` does.
-7. **Its own reading of arguments.** `flags` doesn't say where `--` was, which
-   `checkout -- file` needs, and can't take `-3` or `--color[=when]`.
+7. **`flags` reads the arguments**, with `after_dashes` for `checkout -- file`. Only git's `-3` is ours to
+   read.
 
 ### Added to Duckstruct first
 
-These are missing from Duckstruct, and would be useful to more than this package. So they're being added
-to it first, and milestone 1 starts once they are.
+These were missing from Duckstruct, and are useful to more than this package, so they were added to it
+first. They're on its branch `claude/std-for-git`, and aren't in a release yet. This package needs a `ds`
+that has them.
 
-| Missing | If it isn't added, we'd |
+| Added | For |
 |---|---|
-| Comparing and sorting `bytes`, which every path and id needs | sort by hex, or by our own function |
-| `crypto`: SHA-1, and hashing in parts | write `sha1.ds`. (One was tried: see above) |
-| `compress`: reading a zlib stream that has more after it, and how much of it was used | write `inflate.ds`. (Also tried) |
-| `file`: `lstat`, symlinks, and names that aren't UTF-8 | call C, in `fs.ds`. (Also tried) |
-| `os`: bytes to stdout, and whether stdout is a terminal (`is_tty` is about stdin) | call C, in `fs.ds`. (Also tried) |
-| `http`: proxies (`HTTPS_PROXY` is ignored) | have only SSH behind a proxy |
-| `http`: a request's body sent in parts | hold a push's whole pack in memory, up to 2 GB |
-| `flags`: which arguments came after `--`, and `--color` with or without a value | read arguments ourselves |
-| `os`: the umask, for making executable files as git does | call C, in `fs.ds` |
+| `<`, `sort` and `sort_by` on `bytes` | the order of paths and ids |
+| `Zlib::decompress_at`, which says how much it used | packs |
+| `sha1`, and `Hasher` for hashing in parts | ids, and packs too large to hold |
+| `Hasher::sha1_checked` | refusing collision attacks |
+| `file`: `infos`, `make_link`, `read_link_bytes`, `list_bytes`, and more in `Info` | the index and the working tree |
+| `file::default_mode` | making executable files as git does |
+| `Writer.write_bytes` and `Writer.is_tty` | `cat-file`, and when to use colors and a pager |
+| `Client`'s `proxy`, and `Client.upload` | fetching behind a proxy, and pushing without holding the pack |
+| `flags`: `optional` and `after_dashes` | the program's arguments |
 
-What's added decides some of the rest of this plan: decisions 3, 4 and 7, and whether `sha1.ds` and
-`inflate.ds` are needed at all. Those parts say what we'd do without it, and are to be gone over again
-before milestone 1.
+They were tried on real data before milestone 1:
+
+- A program of 80 lines read whole packs without their indexes: found where each object ends, applied the
+  deltas, and hashed and sorted the objects. It gave the same as `git cat-file --batch-all-objects` for a
+  SHA-1 and a SHA-256 repository of 204 objects.
+- On the 12,000 objects of a clone of Duckstruct, a 12 MB pack, it took 0.68 s. `git index-pack` on one
+  thread took 0.75 s, and also wrote an index.
+- `Info` agreed with `stat` to the nanosecond, for a link and for a name that isn't UTF-8.
+- `upload` asked GitHub for this repository's branches, and got the right answer.
 
 ## Layout
 
@@ -100,10 +104,8 @@ git/
   README.md
   src/
     lib.ds               Repository, and what programs use
-    fs.ds                files, links and locks: the only calls to C
+    fs.ds                lock files, and replacing a file in one step
     oid.ds               ids, short ids, and which hash
-    sha1.ds
-    inflate.ds
     object.ds            blobs, trees, commits and tags, to and from bytes
     store.ds             finds an object, wherever it is
     store/loose.ds
@@ -221,12 +223,7 @@ Merging with renames, conflicts in the index and in files, and what's built on i
 - **Repositories made to attack.** A tree can have a file named `.git/hooks/post-checkout`, or `../x`, or
   one below a symlink. Checking out refuses all of them, and names that macOS takes for `.git`. Hooks and
   commands in a config run only if the repository is the user's own, as with git's `safe.directory`.
-- **SHA-1 collisions.** Git notices the known way of making two files with one SHA-1 and refuses them. A
-  plain SHA-1 doesn't. We need that check before `dgit` fetches from people who aren't trusted: it's part of
-  milestone 3.
-- **Speed of what arrives.** Our inflate takes 4 to 5 times as long as zlib, which matters most in a large
-  first clone. Threads help, and so would `Zlib` saying how much it used.
-- **macOS and ARM.** Everything above was tried only on Linux x86-64. `fs.ds` needs a layout for each of the
-  others, and a machine to test it on.
+- **macOS and ARM.** Everything above was tried only on Linux x86-64, and so were the additions to
+  Duckstruct. They need trying on the others before `dgit` is said to work there.
 - **The size of git.** Its commands have thousands of flags. A flag we don't have is an error that says so,
   and never ignored.
