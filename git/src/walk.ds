@@ -1,0 +1,437 @@
+// Walking through history: from some commits to those before them, in the orders git does.
+use error::{ GitError, need }
+use object
+use object::{ Kind, Links }
+use oid::{ Hash, Oid }
+use queue
+use queue::{ Queue }
+use store
+use store::{ Store }
+
+pub enum Order {
+  Time, // the latest first, as they're met
+  Topological, // none before all that come after it, with lines of history kept together
+  Dated, // none before all that come after it, and otherwise the latest first
+}
+
+// Which commits to give: those that `from` lead to, and that `without` don't.
+pub struct Route {
+  from: [Oid],
+  without: [Oid] = [],
+  order: Order = Order::Time,
+  first_parent: boolean = false, // whether to follow only the first parent of a merge
+  since: Option<i64> = Option::None, // not those before this, or what they lead to
+  until: Option<i64> = Option::None, // not those after this
+}
+
+// Where commits are read from. The parents of those in `shallow` aren't there.
+pub struct Source { store: Store, shallow: Map<Oid, boolean> }
+
+pub struct Step { id: Oid, links: Links }
+
+// A walk, and where it's got to. `next` gives a step, and the walk after it.
+pub struct Walk {
+  source: Source,
+  route: Route,
+  waiting: Queue<Step>,
+  met: Map<Oid, boolean>,
+  // Often, what comes first is only known at the end. Then every step is worked out at the start.
+  ready: [Step],
+  at: i32,
+}
+
+impl Walk {
+  // The next commit, if there is one, and the walk from there.
+  f next(self): Task<Result<{ step: Option<Step>, walk: Walk }, GitError>> = if self.at
+    < self.ready.length() {
+    { step: Option::Some(self.ready[self.at]), walk: Walk { ...self, at: self.at + 1 } }
+  } else {
+    let start = { step: Option::None, walk: self }
+    while s.step is Option::None && s.walk.waiting.count > 0 |start| |s| {
+      let step = s.walk.waiting.items[0].item
+      let left = Walk { ...s.walk, waiting: queue::without_first(s.walk.waiting) }
+      if is_before(step, self.route.since) {
+        { step: Option::None, walk: left }
+      } else {
+        let walk = for id in followed(step, self.route) |left| |walk| walk.meet(id).await?
+        {
+          step: if is_after(step, self.route.until) { Option::None } else { Option::Some(step) },
+          walk,
+        }
+      }
+    }
+  }
+
+  // The walk, with the commit `id` waiting unless it's been met.
+  f meet(self, id: Oid): Task<Result<Walk, GitError>> = if self.met.has(id) {
+    self
+  } else {
+    let step = step_at(self.source, id).await?
+    Walk {
+      ...self,
+      waiting: queue::with(self.waiting, step.links.time, step),
+      met: self.met.set(id, true),
+    }
+  }
+}
+
+pub f start(source: Source, route: Route): Task<Result<Walk, GitError>> {
+  let nothing = Walk { source, route, waiting: Queue {}, met: [:], ready: [], at: 0 }
+  if route.without.length() == 0 && route.order == Order::Time {
+    for id in route.from |nothing| |walk| walk.meet(id).await?
+  } else {
+    let found = limited(source, route).await?
+    let sorted = match route.order {
+      Order::Time => found.steps,
+      Order::Topological => in_order(found.steps, false),
+      Order::Dated => in_order(found.steps, true),
+    }
+    Walk { ...nothing, ready: for step in sorted where !found.unwanted.has(step.id) { step } }
+  }
+}
+
+f is_before(step: Step, time: Option<i64>): boolean =
+  match time { Option::Some(time) => step.links.time < time, Option::None => false }
+
+f is_after(step: Step, time: Option<i64>): boolean =
+  match time { Option::Some(time) => step.links.time > time, Option::None => false }
+
+// The parents to go on to from a commit that's wanted.
+f followed(step: Step, route: Route): [Oid] =
+  if route.first_parent { step.links.parents.slice(0, 1) } else { step.links.parents }
+
+f step_at(source: Source, id: Oid): Task<Result<Step, GitError>> {
+  let links =
+    object::read_links(source.store.read_kind(id, Kind::Commit).await?, source.store.hash)?
+  Step { id, links: if source.shallow.has(id) { Links { ...links, parents: [] } } else { links } }
+}
+
+// How many more unwanted commits to go through once all that are waiting are unwanted, in case one
+// has a time earlier than those before it. (Git goes through as many.)
+let EXTRA = 5
+
+struct Limiting {
+  waiting: Queue<Step>,
+  known: Map<Oid, [Oid]>, // every commit met, and its parents
+  unwanted: Map<Oid, boolean>, // those that `without` lead to, met or not
+  wanted: Option<Oid>, // one that was waiting and wanted, when last we looked
+  steps: [Step],
+  extra: i32,
+}
+
+// Every commit on the route, the latest first, among some that turned out to be unwanted.
+f limited(
+  source: Source,
+  route: Route,
+): Task<Result<{ steps: [Step], unwanted: Map<Oid, boolean> }, GitError>> {
+  let nothing = Limiting {
+    waiting: Queue {},
+    known: [:],
+    unwanted: [:],
+    wanted: Option::None,
+    steps: [],
+    extra: EXTRA,
+  }
+  let begun = for id in route.from + route.without |nothing| |s| met(source, s, id).await?
+  let start = for id in route.without |begun| |s| mark(s, [id])
+  let done = while s.waiting.count > 0 && s.extra > 0 |start| |s| {
+    let step = s.waiting.items[0].item
+    let taken = Limiting { ...s, waiting: queue::without_first(s.waiting) }
+    if is_before(step, route.since) || taken.unwanted.has(step.id) {
+      let marked = mark(mark(taken, [step.id]), step.links.parents)
+      let on = for id in step.links.parents |marked| |s| met(source, s, id).await?
+      closing(on)
+    } else {
+      let on = for id in followed(step, route) |taken| |s| met(source, s, id).await?
+      if is_after(step, route.until) { on } else { Limiting { ...on, steps: on.steps.push(step) } }
+    }
+  }
+  { steps: done.steps, unwanted: done.unwanted }
+}
+
+// `s` with the commit `id` waiting, unless it's been met. If it was unwanted before it was met, so is
+// what's before it.
+f met(source: Source, s: Limiting, id: Oid): Task<Result<Limiting, GitError>> = if s.known.has(id) {
+  s
+} else {
+  let step = step_at(source, id).await?
+  let on = Limiting {
+    ...s,
+    waiting: queue::with(s.waiting, step.links.time, step),
+    known: s.known.set(id, step.links.parents),
+  }
+  if on.unwanted.has(id) { mark(on, step.links.parents) } else { on }
+}
+
+// `s` with `ids` unwanted, and all that's known to come before them.
+f mark(s: Limiting, ids: [Oid]): Limiting {
+  let marked = while m.left.length() > 0 |{ left: ids, unwanted: s.unwanted }| |m| {
+    let id = m.left[m.left.length() - 1]
+    let left = m.left.slice(0, m.left.length() - 1)
+    if m.unwanted.has(id) {
+      { left, unwanted: m.unwanted }
+    } else {
+      let parents = match s.known.get(id) { Option::Some(parents) => parents, Option::None => [] }
+      { left: left + parents, unwanted: m.unwanted.set(id, true) }
+    }
+  }
+  Limiting { ...s, unwanted: marked.unwanted }
+}
+
+// `s`, after an unwanted commit, with how many more to go through.
+f closing(s: Limiting): Limiting = if s.waiting.count == 0 {
+  s
+} else {
+  let last = s.steps.length() - 1
+  if last >= 0 && s.steps[last].links.time <= s.waiting.items[0].time {
+    Limiting { ...s, extra: EXTRA }
+  } else {
+    let wanted = match s.wanted {
+      Option::Some(id) => if s.unwanted.has(id) || !is_waiting(s, id) {
+        first_wanted(s)
+      } else {
+        s.wanted
+      },
+      Option::None => first_wanted(s),
+    }
+    Limiting { ...s, wanted, extra: if wanted is Option::Some { EXTRA } else { s.extra - 1 } }
+  }
+}
+
+f is_waiting(s: Limiting, id: Oid): boolean =
+  s.waiting.items.slice(0, s.waiting.count).any(f(one) = one.item.id == id)
+
+f first_wanted(s: Limiting): Option<Oid> {
+  let found = s.waiting.items.slice(0, s.waiting.count).find(f(one) = !s.unwanted.has(one.item.id))
+  match found { Option::Some(one) => Option::Some(one.item.id), Option::None => Option::None }
+}
+
+struct Sorting { children: [i32], stack: [i32], waiting: Queue<i32>, sorted: [Step] }
+
+// `steps`, with none before all of those it's a parent of. If `dated`, the latest that can be is
+// next each time. Otherwise it's a parent of the last one, if that can be.
+f in_order(steps: [Step], dated: boolean): [Step] {
+  let places = for at in 0..steps.length() |[:]| |places| places.set(steps[at].id, at)
+  // How many of its children are still to come.
+  let none = for _ in steps { 0i32 }
+  let children = for step in steps |none| |counts| for id in step.links.parents |counts| |counts| match places.get(
+    id,
+  ) { Option::Some(at) => counts.set(at, counts[at] + 1), Option::None => counts }
+  let tips = for at in 0..steps.length() where children[at] == 0 { at }
+  let start = Sorting {
+    children,
+    stack: if dated { [] } else { tips.reverse() },
+    waiting: if dated {
+      for at in tips |Queue {}| |all| queue::with(all, steps[at].links.time, at)
+    } else {
+      Queue {}
+    },
+    sorted: [],
+  }
+  let done = while s.stack.length() > 0 || s.waiting.count > 0 |start| |s| {
+    let last = s.stack.length() - 1
+    let step = steps[if dated { s.waiting.items[0].item } else { s.stack[last] }]
+    let taken = if dated {
+      Sorting { ...s, waiting: queue::without_first(s.waiting) }
+    } else {
+      Sorting { ...s, stack: s.stack.slice(0, last) }
+    }
+    let on = for id in step.links.parents |taken| |s| match places.get(id) {
+      Option::Some(at) => {
+        let counted = Sorting { ...s, children: s.children.set(at, s.children[at] - 1) }
+        if s.children[at] != 1 {
+          counted
+        } else if dated {
+          Sorting { ...counted, waiting: queue::with(s.waiting, steps[at].links.time, at) }
+        } else {
+          Sorting { ...counted, stack: s.stack.push(at) }
+        }
+      },
+      Option::None => s,
+    }
+    Sorting { ...on, sorted: on.sorted.push(step) }
+  }
+  done.sorted
+}
+
+// What a commit is before: `ONE`, any of the `many`, or `STALE`, one that's a base already.
+let ONE = 1i32
+let MANY = 2i32
+let STALE = 4i32
+
+struct Painting { waiting: Queue<Step>, paint: Map<Oid, i32>, found: [Step] }
+
+// The best commits that are before both `one` and one of `many`, or are them: those that aren't
+// before another such. They're the latest first.
+pub f merge_bases(source: Source, one: Oid, many: [Oid]): Task<Result<[Oid], GitError>> =
+  if many.contains(one) {
+    [one]
+  } else {
+    let first = painted(source, one, many).await?
+    let found = for step in first.found where !is_painted(first, step.id, STALE) { step.id }
+    if found.length() < 2 {
+      found
+    } else {
+      // Clocks that were wrong can leave one that's before another.
+      let none: [Oid] = []
+      for id in found |none| |best| {
+        let others = for other in found where other != id { other }
+        let again = painted(source, id, others).await?
+        if is_painted(again, id, MANY) { best } else { best.push(id) }
+      }
+    }
+  }
+
+// Whether the commit `id` is before `other`, or is it.
+pub f is_ancestor(source: Source, id: Oid, other: Oid): Task<Result<boolean, GitError>> =
+  id == other || is_painted(painted(source, id, [other]).await?, id, MANY)
+
+f is_painted(s: Painting, id: Oid, colour: i32): boolean =
+  match s.paint.get(id) { Option::Some(paint) => (paint & colour) != 0, Option::None => false }
+
+f painted(source: Source, one: Oid, many: [Oid]): Task<Result<Painting, GitError>> {
+  let nothing = Painting { waiting: Queue {}, paint: [:], found: [] }
+  let first = painted_over(source, nothing, one, ONE).await?
+  let start = for id in many |first| |s| painted_over(source, s, id, MANY).await?
+  while is_fresh(s) |start| |s| {
+    let step = s.waiting.items[0].item
+    let own = match s.paint.get(step.id) { Option::Some(paint) => paint, Option::None => 0i32 }
+    let is_base = own == (ONE | MANY)
+    let is_new = is_base && !s.found.any(f(other) = other.id == step.id)
+    let left = Painting {
+      ...s,
+      waiting: queue::without_first(s.waiting),
+      found: if is_new { with_dated(s.found, step) } else { s.found },
+    }
+    let paint = if is_base { own | STALE } else { own }
+    for id in step.links.parents |left| |s| painted_over(source, s, id, paint).await?
+  }
+}
+
+// `s` with `paint` on the commit `id`, which waits again if that's more than was on it.
+f painted_over(source: Source, s: Painting, id: Oid, paint: i32): Task<Result<Painting, GitError>> {
+  let own = match s.paint.get(id) { Option::Some(own) => own, Option::None => 0i32 }
+  if (own & paint) == paint {
+    s
+  } else {
+    let step = step_at(source, id).await?
+    Painting {
+      ...s,
+      waiting: queue::with(s.waiting, step.links.time, step),
+      paint: s.paint.set(id, own | paint),
+    }
+  }
+}
+
+// Whether any that's waiting could still lead to a base that isn't before another.
+f is_fresh(s: Painting): boolean =
+  s.waiting.items.slice(0, s.waiting.count).any(f(one) = !is_painted(s, one.item.id, STALE))
+
+// `steps`, the latest first, with `step` after any others of its time.
+f with_dated(steps: [Step], step: Step): [Step] {
+  let before = for one in steps where one.links.time >= step.links.time { one }
+  before.push(step) + steps.slice(before.length())
+}
+
+use fixture
+use fixture::{ Dice, Fixture, GitFailed }
+use text
+
+f source_of(made: Fixture): Task<Result<Source, GitError>> =
+  Source { store: store::open(made.path + "/.git/objects", Hash::Sha1).await?, shallow: [:] }
+
+f ids_of(made: Fixture, names: [string]): Task<Result<[Oid], GitFailed | ProcessError | GitError>> {
+  let none: [Oid] = []
+  for line in text::lines(made.git(["rev-parse"] + names).await?.to_bytes()) |none| |all| all.push(
+    need(Oid::parse(line.to_text_lossy(), Hash::Sha1), GitError::NotFound { what: "an id" })?,
+  )
+}
+
+// The ids on a route, each on a line, as `git rev-list` prints them.
+f walked(source: Source, route: Route): Task<Result<string, GitError>> {
+  let begun = start(source, route).await?.next().await?
+  let done = while (s.on.step is Option::Some) |{ text: "", on: begun }| |s| match s.on.step {
+    Option::Some(step) => { text: "${s.text}${step.id}\n", on: s.on.walk.next().await? },
+    Option::None => s,
+  }
+  done.text
+}
+
+test "walks as git does, even through a tangle" {
+  let count = 40
+  for seed in 1..=8 {
+    with let made = fixture::tangled(count, seed).await? {
+      let source = source_of(made).await?
+      let ids = ids_of(made, for i in 1..=count { "refs/heads/${i}" }).await?
+      for _ in 0..40 |Dice { seed: (seed * 1000) as i64 }| |dice| {
+        let (a, dice) = dice.throw(12)
+        let (b, dice) = dice.throw(count)
+        let (c, dice) = dice.throw(count)
+        let (kind, dice) = dice.throw(24)
+        let from = [ids[count - 1 - a], ids[b]]
+        let without = if kind % 3 == 0 {
+          []
+        } else if kind % 3 == 1 {
+          [ids[c]]
+        } else {
+          [ids[c], ids[b / 2]]
+        }
+        let order = if kind % 4 == 0 {
+          Order::Topological
+        } else if kind % 4 == 1 {
+          Order::Dated
+        } else {
+          Order::Time
+        }
+        let first_parent = kind % 5 == 0
+        let time = 1700000000i64 + ((c / 5 * 60) as i64)
+        let since = if kind % 7 == 0 { Option::Some(time) } else { Option::None }
+        let until = if kind % 7 == 1 { Option::Some(time) } else { Option::None }
+        let args = ["rev-list"]
+          + (for id in from { id.hex() })
+          + (for id in without { "^${id}" })
+          + (match order {
+            Order::Time => [],
+            Order::Topological => ["--topo-order"],
+            Order::Dated => ["--date-order"],
+          })
+          + (if first_parent { ["--first-parent"] } else { [] })
+          + (match since { Option::Some(time) => ["--since=${time}"], Option::None => [] })
+          + (match until { Option::Some(time) => ["--until=${time}"], Option::None => [] })
+        let expected = made.git(args).await?
+        let got = walked(source, Route { from, without, order, first_parent, since, until }).await?
+        assert(got == expected, "seed ${seed}: ${args.join(" ")}")
+        dice
+      }
+    }
+  }
+}
+
+test "finds the best commits two have in common" {
+  let count = 40
+  for seed in 11..=16 {
+    with let made = fixture::tangled(count, seed).await? {
+      let source = source_of(made).await?
+      for b in 2..=count |Dice { seed: seed as i64 }| |dice| {
+        let (back, dice) = dice.throw(b)
+        let (third, dice) = dice.throw(count)
+        let names = for i in [b, b - back, third + 1] { "refs/heads/${i}" }
+        let ids = ids_of(made, names).await?
+        // (Git fails when there are none.)
+        let expected = match made.git(["merge-base", "--all"] + names).await {
+          Result::Ok(text) => text,
+          Result::Err(_) => "",
+        }
+        let got = merge_bases(source, ids[0], ids.slice(1)).await?
+        assert(
+          (for id in got { "${id}\n" }).join("") == expected,
+          "seed ${seed}: ${names.join(" ")}",
+        )
+        let is_before =
+          made.git(["merge-base", "--is-ancestor"] + [names[1], names[0]]).await is Result::Ok
+        assert(is_ancestor(source, ids[1], ids[0]).await? == is_before)
+        dice
+      }
+    }
+  }
+}

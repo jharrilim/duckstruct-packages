@@ -128,3 +128,46 @@ f inline(mode: string, name: string, content: string): string =
   "M ${mode} inline ${name}\n${data(content)}"
 
 f numbers(count: i32): string = (for i in 0..count { "${i} is a number\n" }).join("")
+
+// Numbers that look random, and are the same for the same `seed`.
+pub struct Dice { seed: i64 }
+
+impl Dice {
+  // One below `sides`, and the dice to throw next.
+  f throw(self, sides: i32): (i32, Dice) {
+    let next = (self.seed * 1103515245i64 + 12345i64) % 2147483648i64
+    (((next / 65536i64) % (sides as i64)) as i32, Dice { seed: next })
+  }
+}
+
+// One with `count` commits whose parents are any before them, on the branches `0`, `1` and so on: the
+// last is on the last. Several are at the same time, and some at the wrong one.
+pub f tangled(count: i32, seed: i32): Task<Result<Fixture, GitFailed | ProcessError | FileError>> {
+  let made = empty(Hash::Sha1).await?
+  let input = for i in 1..=count |{ text: "", dice: Dice { seed: seed as i64 } }| |s| {
+    let (kind, dice) = s.dice.throw(20)
+    let parents = if i == 1 || kind == 0 {
+      0
+    } else if kind < 12 {
+      1
+    } else if kind < 19 {
+      2
+    } else {
+      3
+    }
+    let start = "reset refs/heads/${i}\n"
+    let chosen = for n in 0..parents |{ text: "", dice }| |s| {
+      let (back, dice) = s.dice.throw(6)
+      let parent = if back + 1 < i { i - back - 1 } else { 1 }
+      { text: s.text + (if n == 0 { "from" } else { "merge" }) + " :${parent}\n", dice }
+    }
+    let (late, dice) = chosen.dice.throw(30)
+    let minute = if late == 0 { i + 25 } else if late == 1 { 0 } else { i / 3 }
+    let time = 1700000000 + minute * 60
+    let own =
+      "commit refs/heads/${i}\nmark :${i}\ncommitter A Goose <goose@example.com> ${time} +0000\n"
+    { text: s.text + start + own + data("Commit ${i}") + chosen.text + "\n", dice }
+  }
+  made.git(["fast-import", "--quiet"], input=(input.text + "done\n").to_bytes()).await?
+  made
+}
