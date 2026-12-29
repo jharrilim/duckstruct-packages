@@ -44,6 +44,8 @@ A `VectorDb` never changes: `put`, `remove` and `compact` give a new one.
 | `db.search(vector, k, tags, candidates, exact)` | `Ok` of the `k` most like `vector`, the best first |
 | `db.get(id)` | The id, vector (scaled to length 1) and tags, if it's there |
 | `db.contains(id)` | Whether it's there |
+| `db.ids()` | Every id, in the order they were added |
+| `db.entries()` | Every vector as `get` gives it, in that order |
 | `db.length()`, `db.dimensions()` | How many vectors, and how many numbers each has |
 | `db.compact()` | One with the room of removed vectors taken back |
 | `db.save(path).await` | Writes it compacted, and gives how many bytes that took |
@@ -52,6 +54,11 @@ A `VectorDb` never changes: `put`, `remove` and `compact` give a new one.
 unless said otherwise. With more `candidates` fewer of the nearest are missed, and a search takes
 longer; with `exact`, none are missed. A `put` or `search` with a vector of the wrong length, or
 all zeros, is an `Err` of `VectorError`.
+
+A vector has from 1 to 65536 numbers. `load` is an `Err` for a file that ends too early or whose
+parts don't fit together. A save that fails removes the temporary file it was writing. A program
+that's killed during one may leave it behind, named `<path>.<uuid>.new`, which is safe to delete
+once nothing is saving.
 
 A removed or replaced vector keeps its room until `compact`, which only acts once over a quarter
 are like that. A program that removes a lot and never saves should call it now and then.
@@ -67,7 +74,7 @@ let db = SharedVectorDb::new(VectorDb::new(384))
 
 A `SharedVectorDb` changes in place: `put` says whether the id was there, `remove` whether it
 removed one. It also has `get`, `search`, `length` and `compact`. `snapshot()` gives the
-`VectorDb` as it is now, which can be saved while others go on changing the shared one.
+`VectorDb` as it is now, which can be listed or saved while others go on changing the shared one.
 
 ## Tests
 

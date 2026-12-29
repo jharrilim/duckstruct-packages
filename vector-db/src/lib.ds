@@ -10,14 +10,17 @@
 // - disk.ds     the file
 use disk
 use index
-use index::{ Index, Wanted, Found, Kept, VectorError, fitting }
+use index::{ Index, Wanted, Found, Kept, VectorError, fitting, MOST_DIMENSIONS }
 
 pub opaque struct VectorDb { index: Index }
 
 impl VectorDb {
   // An empty database of vectors that each have `dimensions` numbers.
   f new(dimensions: i32): VectorDb {
-    assert(dimensions >= 1, "a vector needs at least 1 number")
+    assert(
+      dimensions >= 1 && dimensions <= MOST_DIMENSIONS,
+      "a vector has from 1 to ${MOST_DIMENSIONS} numbers",
+    )
     VectorDb { index: index::empty(dimensions) }
   }
 
@@ -47,6 +50,19 @@ impl VectorDb {
   f get(self, id: string): Option<Kept> = index::get(self.index, id)
 
   f contains(self, id: string): boolean = self.index.places.has(id)
+
+  // The ids of the vectors there are, in the order they were added. One that was replaced counts
+  // as added when it was.
+  f ids(self): [string] = index::ids_of(self.index)
+
+  // Every vector as `get` gives it, in the order of `ids`.
+  f entries(self): [Kept] = for id in index::ids_of(self.index) {
+    Kept {
+      id,
+      vector: self.index.vectors.row(self.index.places[id]),
+      tags: self.index.tags[self.index.places[id]],
+    }
+  }
 
   // How many vectors there are.
   f length(self): i32 = index::count(self.index)
@@ -112,6 +128,17 @@ test "vectors are added, found and removed" {
   assert(!without.contains("east") && without.length() == 2)
   // The one it was made from is as it was.
   assert(db.contains("east") && db.length() == 3)
+}
+
+test "lists what there is, in the order it was added" {
+  let db = three()?
+  assert(db.ids() == ["east", "north", "west"])
+  let db = db.put("east", [1f32, 1f32])?.remove("north")
+  assert(db.ids() == ["west", "east"])
+  let entries = db.entries()
+  assert(entries.length() == 2)
+  for one in entries { assert(db.get(one.id) == Option::Some(one)) }
+  assert(VectorDb::new(2).ids() == [] && VectorDb::new(2).entries() == [])
 }
 
 test "says what's wrong" {

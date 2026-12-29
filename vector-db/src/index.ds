@@ -36,6 +36,9 @@ pub struct Found { id: string, score: f32, tags: Map<string, string> }
 // A vector as it's kept.
 pub struct Kept { id: string, vector: [f32], tags: Map<string, string> }
 
+// The most numbers a vector may have.
+pub let MOST_DIMENSIONS = 65536
+
 pub f empty(dimensions: i32): Index = Index { dimensions, vectors: Rows::new(dimensions) }
 
 pub f count(index: Index): i32 = index.places.length()
@@ -94,6 +97,10 @@ pub f get(index: Index, id: string): Option<Kept> = match index.places.get(id) {
     Option::Some(Kept { id, vector: index.vectors.row(place), tags: index.tags[place] }),
   Option::None => Option::None,
 }
+
+// The ids of the vectors there are, in the order they were added.
+pub f ids_of(index: Index): [string] =
+  for place in 0..index.ids.length() where !index.removed[place] { index.ids[place] }
 
 // What's `wanted`, the best first.
 pub f search(index: Index, wanted: Wanted): [Found] {

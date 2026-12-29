@@ -16,7 +16,7 @@ use file
 use file::{ File, OpenMode }
 use graph::{ Graph }
 use index
-use index::{ Index }
+use index::{ Index, MOST_DIMENSIONS }
 use math::{ Math }
 use random
 use rows::{ Rows }
@@ -27,6 +27,9 @@ let FORMAT = b"DUCKVEC1"
 // How many vectors are read and written at a time.
 let AT_A_TIME = 1000
 
+// A graph has no more layers than this: see `graph.top_layer`.
+let MOST_LAYERS = 8
+
 // The longest list there can be: one of 2 GB.
 let MOST_AT_ONCE = 500000000
 
@@ -35,13 +38,18 @@ let MOST_AT_ONCE = 500000000
 pub f save(index: Index, path: string): Task<Result<number, string>> {
   // (A name of its own, so that two saves at once don't write one file.)
   let beside = "${path}.${random::uuid()}.new"
-  match written(index, beside).await {
+  let saved = match written(index, beside).await {
     Result::Err(error) => Result::Err(error.message()),
     Result::Ok(size) => match file::rename(beside, path).await {
       Result::Err(error) => Result::Err(error.message()),
       _ => Result::Ok(size),
     },
   }
+  // (If it failed, what was written so far is of no use. There may be none, so this may fail.)
+  if saved is Result::Err {
+    let _ = file::remove(beside).await
+  }
+  saved
 }
 
 f written(index: Index, path: string): Task<Result<number, FileError>> =
@@ -107,16 +115,34 @@ f read(from: File): Task<Result<Index, string>> {
   let sizes = numbers_at(from, FORMAT.length()).await?
   if sizes.value.length() != 4 { wrong("is damaged")? }
   let (dimensions, count) = (sizes.value[0], sizes.value[1])
-  if dimensions < 1 { wrong("is damaged")? }
+  let (layers, entry) = (sizes.value[2], sizes.value[3])
+  // What doesn't fit together would stop the program later, so it's all looked at here.
+  if dimensions < 1 || dimensions > MOST_DIMENSIONS || count < 0 { wrong("is damaged")? }
+  if layers < 0 || layers > MOST_LAYERS || (layers == 0) != (count == 0) { wrong("is damaged")? }
+  if entry < 0 || entry >= count.max(1) { wrong("is damaged")? }
   let ids = texts_at(from, sizes.end).await?
+  if ids.value.length() != count { wrong("is damaged")? }
   let removed = numbers_at(from, ids.end).await?
   let tag_counts = numbers_at(from, removed.end).await?
+  if removed.value.length() != count || tag_counts.value.length() != count { wrong("is damaged")? }
+  if !removed.value.all(f(mark) = mark == 0 || mark == 1) { wrong("is damaged")? }
   let names = texts_at(from, tag_counts.end).await?
   let values = texts_at(from, names.end).await?
+  let tag_total = names.value.length()
+  if values.value.length() != tag_total || !adds_up(tag_counts.value, tag_total) {
+    wrong("is damaged")?
+  }
   let same = numbers_at(from, values.end).await?
-  let graph = for _ in 0..sizes.value[2] |{ layers: [], end: same.end }| |so_far| {
+  if same.value.length() != count || !same.value.all(f(place) = place >= -1 && place < count) {
+    wrong("is damaged")?
+  }
+  let graph = for _ in 0..layers |{ layers: [], end: same.end }| |so_far| {
     let counts = numbers_at(from, so_far.end).await?
     let links = numbers_at(from, counts.end).await?
+    if counts.value.length() != count || !adds_up(counts.value, links.value.length()) {
+      wrong("is damaged")?
+    }
+    if !links.value.all(f(place) = place >= 0 && place < count) { wrong("is damaged")? }
     { layers: so_far.layers.push(parts(links.value, counts.value)), end: links.end }
   }
   let size = dimensions * 4
@@ -127,6 +153,10 @@ f read(from: File): Task<Result<Index, string>> {
     vectors.push_all(data.read_f32s_le(0, many * dimensions))
   }
   let is_removed = for mark in removed.value { mark == 1 }
+  let places = for id in ids.value |[:]| |places, place|
+    if is_removed[place] { places } else { places.set(id, place) }
+  // Two that are kept can't have one id.
+  if places.length() != is_removed.count(f(it) = !it) { wrong("is damaged")? }
   Index {
     dimensions,
     ids: ids.value,
@@ -136,22 +166,33 @@ f read(from: File): Task<Result<Index, string>> {
     },
     removed: is_removed,
     removed_count: is_removed.count(f(it) = it),
-    places: for id in ids.value |[:]| |places, place|
-      if is_removed[place] { places } else { places.set(id, place) },
-    graph: Graph { layers: graph.layers, entry: sizes.value[3], same: same.value },
+    places,
+    graph: Graph { layers: graph.layers, entry, same: same.value },
   }
 }
+
+// Whether `counts` are none below 0, and add up to `total`.
+f adds_up(counts: [i32], total: i32): boolean =
+  counts.all(f(n) = n >= 0) && (for n in counts |0f64| |sum| sum + (n as f64)) == (total as f64)
 
 f wrong(error: string): Result<boolean, string> = Result::Err(error)
 
 // `size` bytes from the one at `at`.
+// Nothing is read, or made room for, past the end of the file.
 f bytes_at(from: File, at: number, size: i32): Task<Result<bytes, string>> =
-  match from.read_at(at, size).await {
+  match from.size().await {
     Result::Err(error) => Result::Err("can't be read: ${error.message()}"),
-    Result::Ok(value) => if value.length() == size {
-      Result::Ok(value)
-    } else {
+    Result::Ok(length) => if (at as f64) + (size as f64) > length {
       Result::Err("ends too early")
+    } else {
+      match from.read_at(at, size).await {
+        Result::Err(error) => Result::Err("can't be read: ${error.message()}"),
+        Result::Ok(value) => if value.length() == size {
+          Result::Ok(value)
+        } else {
+          Result::Err("ends too early")
+        },
+      }
     },
   }
 
@@ -166,7 +207,11 @@ f numbers_at(from: File, at: number): Task<Result<Read<[i32]>, string>> {
 // The list of texts at `at`.
 f texts_at(from: File, at: number): Task<Result<Read<[string]>, string>> {
   let sizes = numbers_at(from, at).await?
-  let all = bytes_at(from, sizes.end, for size in sizes.value |0| |sum| sum + size).await?
+  let total = for size in sizes.value |0f64| |sum| sum + (size as f64)
+  if !sizes.value.all(f(size) = size >= 0) || total > (MOST_AT_ONCE as f64) * 4.0 {
+    wrong("is damaged")?
+  }
+  let all = bytes_at(from, sizes.end, total as i32).await?
   let read = for size in sizes.value |{ texts: [], end: 0 }| |so_far| {
     let end = so_far.end + size
     { texts: so_far.texts.push(all.slice(so_far.end, end).to_text_lossy()), end }
@@ -229,4 +274,43 @@ test "says what's wrong with a file" {
   }
   assert(file::remove(path).await is Result::Ok)
   assert(save(index::empty(3), "/tmp/no-such-folder/x").await is Result::Err)
+}
+
+test "a damaged file is an error, or loads as something that can be searched" {
+  let path = in_a_new_file()
+  let made = sample::Sample { seed: 4, dimensions: 3, clusters: 3, spread: 0.5f32 }
+  let index = for i in 0..40 |index::empty(3)| |index|
+    index::put(index, "v${i}", sample::vector(made, i % 30), ["n": "${i}"])
+  let index = index::remove(index, "v3")
+  assert(save(index, path).await is Result::Ok)
+  let all = match file::read_bytes(path).await {
+    Result::Ok(value) => value,
+    Result::Err(_) => b"",
+  }
+  // Each number of the file in turn, made one that doesn't fit.
+  for at in 0..all.length() - 3 where at % 4 == 0 {
+    for wrong in [-7i32, 1000000i32, 41i32] {
+      let damaged = all.slice(0, at) + [wrong].to_le_bytes() + all.slice(at + 4, all.length())
+      assert(file::write_bytes(path, damaged).await is Result::Ok)
+      match load(path).await {
+        Result::Ok(Option::Some(loaded)) => {
+          let query = [1f32, 0f32, 0f32]
+          index::search(loaded, index::Wanted { query })
+          index::put(loaded, "more", query, [:])
+          true
+        },
+        _ => true,
+      }
+    }
+  }
+  assert(file::remove(path).await is Result::Ok)
+}
+
+test "a save that fails leaves no file behind" {
+  let folder = in_a_new_file()
+  assert(file::make_folder("${folder}/taken").await is Result::Ok)
+  // A folder is where the file would go, so what's written can't take its place.
+  assert(save(index::empty(3), "${folder}/taken").await is Result::Err)
+  assert(file::list(folder).await == Result::Ok(["taken"]))
+  assert(file::remove_all(folder).await is Result::Ok)
 }
