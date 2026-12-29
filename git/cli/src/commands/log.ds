@@ -1,0 +1,163 @@
+use file
+use flags::{ FlagError, Flags, Parsed }
+use git::date
+use git::error::{ GitError, io_if_there }
+use git::format
+use git::format::{ Manner }
+use git::history
+use git::history::{ History }
+use git::mailmap
+use git::mailmap::{ Mailmap }
+use git::object
+use git::object::{ Kind }
+use git::repository::{ Repo }
+use git::revision
+use git::walk
+use os
+use root::src::args
+use root::src::args::{ Usage }
+use root::src::asked
+use root::src::out
+use root::src::setup::{ Setup }
+
+// (An empty format is one too, that shows nothing.)
+let NOT_GIVEN = "\0"
+
+pub f flags(): Flags = asked::with_flags(Flags::new("dgit log", "Shows commits, the latest first."))
+  .switch("oneline", "", "Each on a line: a short id and its subject")
+  .optional(
+    "format",
+    "",
+    NOT_GIVEN,
+    "medium",
+    "How to show each: oneline, short, medium, full, fuller, raw, reference, or a format such as `%h %s`",
+  )
+  .optional("pretty", "", NOT_GIVEN, "medium", "The same as --format")
+  .switch("abbrev-commit", "", "Short ids")
+  .switch("no-abbrev-commit", "", "Whole ids")
+  .optional("decorate", "", "", "short", "The refs that lead to each: short, full, auto or no")
+  .switch("no-decorate", "", "No refs")
+  .option(
+    "date",
+    "",
+    "",
+    "How to show dates: default, iso, iso-strict, rfc, short, relative, raw, unix, local or format:%Y-%m-%d",
+  )
+  .optional("color", "", "", "always", "When to use colors: always, never or auto")
+  .switch("no-color", "", "No colors")
+  .switch("no-mailmap", "", "People as their commits have them, whatever `.mailmap` says")
+
+pub f run(
+  setup: Setup,
+  args: [string],
+): Task<Result<i32, GitError | FlagError | ProcessError | Usage>> {
+  let given = match flags().parse(args::prepared(args)) {
+    Result::Ok(given) => given,
+    Result::Err(error) => match error {
+      FlagError::Unknown { flag } =>
+        Result::Err(GitError::Invalid { why: "unrecognized argument: ${flag}" })?,
+      _ => Result::Err(error)?,
+    },
+  }
+  let repo = setup.open().await?
+  let request = asked::read(repo, given, "HEAD").await?
+  let manner = manner_of(repo, given).await?
+  let begun = History {
+    walk: walk::start(revision::source_of(repo), request.route).await?,
+    choice: request.choice,
+  }
+  let done = while !s.history.is_done |{ history: begun, out: out::NOTHING, is_first: true }| |s| {
+    let part = history::more(s.history).await?
+    let shown = for step in part.steps |{ out: s.out, is_first: s.is_first }| |to| {
+      let commit =
+        object::read_commit(repo.store.read_kind(step.id, Kind::Commit).await?, repo.hash)?
+      let text = format::write(repo, manner, step.id, commit).await?
+      { out: to.out.put(format::placed(manner.format, text, to.is_first))?, is_first: false }
+    }
+    { history: part.history, out: shown.out, is_first: shown.is_first }
+  }
+  done.out.flush()?
+  0
+}
+
+// How to show them: as the flags say, or else as the settings do.
+f manner_of(repo: Repo, given: Parsed): Task<Result<Manner, GitError>> {
+  let config = repo.config
+  let setting = f(name: string, otherwise: string) = match config.get(name) {
+    Option::Some(value) => value,
+    Option::None => otherwise,
+  }
+  let first = f(values: [string]) = match values.find(f(value) = value != "") {
+    Option::Some(value) => value,
+    Option::None => "",
+  }
+  let is_tty = os::stdout().is_tty()
+  let name = if given.on("oneline") {
+    "oneline"
+  } else {
+    match [given.get("format"), given.get("pretty"), setting("format.pretty", NOT_GIVEN)].find(
+      f(name) = name != NOT_GIVEN,
+    ) {
+      Option::Some(name) => name,
+      Option::None => "medium",
+    }
+  }
+  let color = if given.on("no-color") {
+    "never"
+  } else {
+    first([given.get("color"), setting("color.diff", ""), setting("color.ui", ""), "auto"])
+  }
+  let decorate = if given.on("no-decorate") {
+    "no"
+  } else {
+    first([given.get("decorate"), setting("log.decorate", ""), "auto"])
+  }
+  let whole = decorate == "full"
+  let is_shown = match decorate {
+    "auto" => is_tty,
+    "short" | "full" => true,
+    "no" => false,
+    _ => config::is_true(decorate),
+  }
+  let format = format::parse(name, config)?
+  Manner {
+    format,
+    look: date::named(first([given.get("date"), setting("log.date", ""), "default"]))?,
+    color: match color {
+      "auto" => is_tty,
+      "always" => true,
+      "never" => false,
+      _ => config::is_true(color) && is_tty,
+    },
+    short: !given.on("no-abbrev-commit")
+      && (
+        given.on("oneline") || given.on("abbrev-commit") || config.is_on("log.abbrevcommit", false)
+      ),
+    now: date::now(),
+    // A format that asks for them has them, whether or not they'd be shown otherwise.
+    names: if is_shown || format::asks_for_names(format) {
+      format::names(repo, whole).await?
+    } else {
+      format::NO_NAMES
+    },
+    people: if given.on("no-mailmap") || !config.is_on("log.mailmap", true) {
+      mailmap::NONE
+    } else {
+      people(repo).await?
+    },
+  }
+}
+
+use git::config
+
+f people(repo: Repo): Task<Result<Mailmap, GitError>> = match repo.work_tree {
+  Option::Some(top) => match io_if_there(file::read_bytes(top + "/.mailmap").await)? {
+    Option::Some(data) => mailmap::parse(data),
+    Option::None => mailmap::NONE,
+  },
+  // Without a working tree, it's the one that was committed last.
+  Option::None => match revision::find(repo, "HEAD:.mailmap").await? {
+    Option::Some(id) => mailmap::parse(repo.store.read_kind(id, Kind::Blob).await?),
+    Option::None => mailmap::NONE,
+  },
+}

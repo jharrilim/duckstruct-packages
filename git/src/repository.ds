@@ -27,6 +27,17 @@ pub struct Repo {
   shallow: Map<Oid, boolean>, // commits whose parents were left out when it was fetched
 }
 
+impl Repo {
+  // Whether the folder `path`, which is whole, is in the working tree, and not in `.git`.
+  f is_in_work_tree(self, path: string): boolean = match self.work_tree {
+    Option::Some(top) => is_within(path, top) && !is_within(path, self.folder),
+    Option::None => false,
+  }
+}
+
+f is_within(path: string, folder: string): boolean =
+  path == folder || path.starts_with(folder + "/")
+
 // The repository that `path` is in: its own `.git`, or that of a folder it's in.
 pub f find(path: string, own: Config): Task<Result<Repo, GitError>> {
   let start = io(os::absolute(path))?
@@ -170,6 +181,12 @@ f checked(its: Config): Result<Hash, GitError> {
     },
     Option::None => Hash::Sha1,
   }
+}
+
+// With `settings`, which count over the repository's own.
+pub f with_settings(repo: Repo, settings: Config): Task<Result<Repo, GitError>> {
+  let config = repo.config.with(settings)
+  Repo { ...repo, config, digits: digits_in(config, repo.store).await? }
 }
 
 f digits_in(config: Config, store: Store): Task<Result<i32, GitError>> {

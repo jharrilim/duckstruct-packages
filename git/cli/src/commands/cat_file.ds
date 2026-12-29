@@ -1,0 +1,177 @@
+use flags::{ FlagError, Flags }
+use git::error::{ GitError }
+use git::object
+use git::object::{ Kind }
+use git::oid::{ Oid }
+use git::repository::{ Repo }
+use git::revision
+use git::text
+use os
+use root::src::out
+use root::src::out::{ Out }
+use root::src::setup::{ Setup }
+
+let NORMAL = "%(objectname) %(objecttype) %(objectsize)"
+
+pub f flags(): Flags = Flags::new("dgit cat-file", "Shows an object, or what it is.")
+  .switch("type", "t", "Its type")
+  .switch("size", "s", "How many bytes it has")
+  .switch("exists", "e", "End with 0 if it's there, and say nothing")
+  .switch("print", "p", "What's in it, to be read")
+  .optional("batch", "", "", NORMAL, "Each object named on stdin: what it is, and what's in it")
+  .optional("batch-check", "", "", NORMAL, "Each object named on stdin: only what it is")
+  .switch("batch-all-objects", "", "Every object there is, not those on stdin")
+  .switch("unordered", "", "Those in any order")
+  .switch("buffer", "", "Answer when there's a lot to say, and not each at once")
+  .positional("object", "Its name, after its type if none of the flags above are given")
+
+pub f run(setup: Setup, args: [string]): Task<Result<i32, GitError | FlagError | ProcessError>> {
+  let given = flags().parse(args)?
+  let repo = setup.open().await?
+  let rest = given.rest()
+  let (batch, check) = (given.get("batch"), given.get("batch-check"))
+  if batch != "" || check != "" {
+    if rest.length() > 0 { Result::Err(FlagError::Unexpected { arg: rest[0] })? }
+    let format = parts(if batch != "" { batch } else { check })?
+    if given.on("batch-all-objects") {
+      let done = for id in repo.store.matching("").await? |out::NOTHING| |out|
+        shown(repo, out, format, id, "", batch != "").await?
+      done.flush()?
+    } else {
+      answer(repo, format, batch != "", given.on("buffer")).await?
+    }
+    0
+  } else if given.on("type") || given.on("size") || given.on("exists") || given.on("print") {
+    if rest.length() != 1 { Result::Err(FlagError::Missing { flag: "<object>" })? }
+    let id = named(repo, rest[0]).await?
+    let about = match repo.store.about(id).await? {
+      Option::Some(about) => about,
+      Option::None => Result::Err(GitError::Invalid { why: "Not a valid object name ${rest[0]}" })?,
+    }
+    if given.on("type") { out::NOTHING.line(about.kind.name())?.flush()? }
+    else if given.on("size") { out::NOTHING.line("${about.size}")?.flush()? }
+    else if given.on("print") {
+      let data = repo.store.read(id).await?.data
+      (if about.kind != Kind::Tree {
+        out::NOTHING.put(data)?
+      } else {
+        for entry in object::read_tree(data, repo.hash)? |out::NOTHING| |out| {
+          let mode = object::octal(entry.mode).pad_start(6, "0")
+          out.put(
+            "${mode} ${entry.kind().name()} ${entry.id}\t".to_bytes()
+              + text::quoted(entry.name)
+              + b"\n",
+          )?
+        }
+      }).flush()?
+    }
+    0
+  } else {
+    if rest.length() != 2 { Result::Err(FlagError::Missing { flag: "<type> <object>" })? }
+    let kind = match Kind::named(rest[0].to_bytes()) {
+      Option::Some(kind) => kind,
+      Option::None => Result::Err(GitError::Invalid { why: "invalid object type \"${rest[0]}\"" })?,
+    }
+    let id = named(repo, rest[1]).await?
+    match revision::peel(repo.store, id, Option::Some(kind)).await? {
+      Option::Some(id) => out::NOTHING.put(repo.store.read(id).await?.data)?.flush()?,
+      Option::None => Result::Err(GitError::Invalid { why: "${rest[1]} isn't a ${kind.name()}" })?,
+    }
+    0
+  }
+}
+
+f named(repo: Repo, name: string): Task<Result<Oid, GitError>> = match revision::find(
+  repo,
+  name,
+).await? {
+  Option::Some(id) => id,
+  Option::None => Result::Err(GitError::Invalid { why: "Not a valid object name ${name}" })?,
+}
+
+enum Part { Text(string), Name, Kind, Size, Rest }
+
+// `%(objectname) is a %(objecttype)`, say, in parts.
+f parts(format: string): Result<[Part], GitError> {
+  let pieces = format.split("%(")
+  let start = if pieces[0] == "" { [] } else { [Part::Text(pieces[0])] }
+  for piece in pieces.slice(1) |start| |all| {
+    let close = piece.index_of(")")
+    let name = piece.slice(0, if close < 0 { 0 } else { close })
+    let part = match name {
+      "objectname" => Part::Name,
+      "objecttype" => Part::Kind,
+      "objectsize" => Part::Size,
+      "rest" => Part::Rest,
+      _ => Result::Err(GitError::Unsupported { what: "`%(${name})`" })?,
+    }
+    let after = piece.slice(close + 1)
+    if after == "" { all.push(part) } else { all.push(part).push(Part::Text(after)) }
+  }
+}
+
+f shown(
+  repo: Repo,
+  out: Out,
+  format: [Part],
+  id: Oid,
+  rest: string,
+  whole: boolean,
+): Task<Result<Out, GitError | ProcessError>> {
+  let line = f(kind: Kind, size: i64) = (for part in format {
+    match part {
+      Part::Text(text) => text,
+      Part::Name => id.hex(),
+      Part::Kind => kind.name(),
+      Part::Size => "${size}",
+      Part::Rest => rest,
+    }
+  }).join("")
+  if whole {
+    match repo.store.read_if_there(id).await? {
+      Option::Some(object) =>
+        out.line(line(object.kind, object.data.length() as i64))?.put(object.data)?.put(b"\n")?,
+      Option::None => out.line("${id} missing")?,
+    }
+  } else {
+    match repo.store.about(id).await? {
+      Option::Some(about) => out.line(line(about.kind, about.size))?,
+      Option::None => out.line("${id} missing")?,
+    }
+  }
+}
+
+f answer(
+  repo: Repo,
+  format: [Part],
+  whole: boolean,
+  buffer: boolean,
+): Task<Result<boolean, GitError | ProcessError>> {
+  let takes_rest = format.any(f(part) = part == Part::Rest)
+  let input = os::stdin()
+  let first = { out: out::NOTHING, line: input.read_line().await? }
+  let done = while (s.line is Option::Some) |first| |s| match s.line {
+    Option::Some(line) => {
+      let space = if takes_rest {
+        match re"[ \t]+".find(line) {
+          Option::Some(found) => (found.start, found.end),
+          Option::None => (line.length(), line.length()),
+        }
+      } else {
+        (line.length(), line.length())
+      }
+      let name = line.slice(0, space.0)
+      let out = match revision::find(repo, name).await {
+        Result::Ok(Option::Some(id)) =>
+          shown(repo, s.out, format, id, line.slice(space.1), whole).await?,
+        Result::Ok(Option::None) => s.out.line("${name} missing")?,
+        Result::Err(GitError::Ambiguous) => s.out.line("${name} ambiguous")?,
+        Result::Err(error) => Result::Err(error)?,
+      }
+      { out: if buffer { out } else { out.flush()? }, line: input.read_line().await? }
+    },
+    Option::None => s,
+  }
+  done.out.flush()?
+  true
+}

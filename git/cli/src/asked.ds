@@ -1,0 +1,239 @@
+// Which commits `log` and `rev-list` are asked for: the flags they share, and their revisions.
+use args::{ Usage }
+use file
+use flags::{ FlagError, Flags, Parsed }
+use git::date
+use git::error::{ GitError, io }
+use git::glob
+use git::history::{ Choice }
+use git::object::{ Kind }
+use git::objects::{ Asked }
+use git::repository::{ Repo }
+use git::revision
+use git::walk::{ Order, Point, Route }
+use os
+
+pub let HOW = "Use '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'"
+
+pub f with_flags(flags: Flags): Flags = flags
+  .number("max-count", "n", -1, "How many to show at most. `-3` is the same as `-n 3`")
+  .number("skip", "", 0, "How many to leave out first")
+  .option("since", "", "", "None before this date")
+  .option("after", "", "", "The same as --since")
+  .option("until", "", "", "None after this date")
+  .option("before", "", "", "The same as --until")
+  .number("max-age", "", -1, "None before this many seconds after 1970")
+  .number("min-age", "", -1, "None after this many")
+  .switch("reverse", "", "The last first")
+  .switch(
+    "topo-order",
+    "",
+    "None before all that come after it, with lines of history kept together",
+  )
+  .switch("date-order", "", "None before all that come after it, and otherwise the latest first")
+  .switch("first-parent", "", "Follow only the first parent of a merge")
+  .switch("merges", "", "Only merges")
+  .switch("no-merges", "", "No merges")
+  .number("min-parents", "", 0, "Only those with at least this many parents")
+  .number("max-parents", "", -1, "Only those with at most this many")
+  .positional(
+    "revisions",
+    "Where to start: `main`, `^v1.0`, `main..topic`, --all, --branches, --tags, --remotes, --glob=<pattern>. After --not, what to leave out",
+  )
+
+// What was asked for: commits, and anything else, which only `rev-list --objects` lists.
+pub struct Request { route: Route, choice: Choice, others: [Asked], is_empty: boolean }
+
+pub f read(
+  repo: Repo,
+  given: Parsed,
+  otherwise: string,
+): Task<Result<Request, GitError | FlagError | Usage>> {
+  match given.after_dashes() {
+    Option::Some(paths) => if paths.length() > 0 {
+      Result::Err(GitError::Unsupported { what: "history of only some paths" })?
+    },
+    Option::None => {},
+  }
+  let none: [Named] = []
+  let words = given.rest()
+  let named = (for word in words |{ all: none, flip: false }| |s| {
+    if word == "\0--not" { { ...s, flip: !s.flip } }
+    else {
+      let own = if word.starts_with("\0") {
+        from_refs(repo, word.slice(1)).await?
+      } else {
+        for point in points(repo, word, given.after_dashes() is Option::Some).await? {
+          Named { point, name: word }
+        }
+      }
+      {
+        ...s,
+        all: s.all + for one in own {
+          Named { ...one, point: Point { ...one.point, wanted: one.point.wanted != s.flip } }
+        },
+      }
+    }
+  }).all
+  let is_empty = words.all(f(word) = word == "\0--not")
+  let all = if !is_empty || otherwise == "" {
+    named
+  } else {
+    for point in head(repo).await? { Named { point, name: otherwise } }
+  }
+  let start = { points: no_points(), others: no_others() }
+  let sorted = for one in all |start| |s| with_object(repo, s, one).await?
+  let now = date::now()
+  let time = f(names: [string], seconds: string) {
+    let text = match names.find(f(name) = given.get(name) != "") {
+      Option::Some(name) => given.get(name),
+      Option::None => "",
+    }
+    if text != "" { Option::Some(date::parse(text, now)?) }
+    else if given.number(seconds) >= 0 { Option::Some(given.number(seconds) as i64) }
+    else { Option::None }
+  }
+  let route = Route {
+    points: sorted.points,
+    order: if given.on("topo-order") {
+      Order::Topological
+    } else if given.on("date-order") {
+      Order::Dated
+    } else {
+      Order::Time
+    },
+    first_parent: given.on("first-parent"),
+    since: time(["since", "after"], "max-age")?,
+    until: time(["until", "before"], "min-age")?,
+  }
+  let choice = Choice {
+    most: given.number("max-count") as i32,
+    skip: given.number("skip") as i32,
+    fewest_parents: if given.on("merges") { 2 } else { given.number("min-parents") as i32 },
+    most_parents: if given.on("no-merges") { 1 } else { given.number("max-parents") as i32 },
+    reverse: given.on("reverse"),
+  }
+  Request { route, choice, others: sorted.others, is_empty }
+}
+
+struct Named { point: Point, name: string }
+
+f no_points(): [Point] = []
+
+f no_others(): [Asked] = []
+
+f with_object(
+  repo: Repo,
+  s: { points: [Point], others: [Asked] },
+  one: Named,
+): Task<Result<{ points: [Point], others: [Asked] }, GitError>> {
+  let { id, wanted } = one.point
+  let kind = match repo.store.about(id).await? {
+    Option::Some(about) => about.kind,
+    Option::None => Result::Err(GitError::NotFound { what: "the object ${id}" })?,
+  }
+  match kind {
+    Kind::Commit => { ...s, points: s.points.push(one.point) },
+    Kind::Tag => {
+      // A tag is an object too, and is listed by its own name.
+      let tag = git::object::read_tag(repo.store.read_kind(id, Kind::Tag).await?, repo.hash)?
+      let others = s.others.push(Asked { id, name: tag.name, wanted })
+      with_object(repo, { ...s, others }, Named {
+        point: Point { id: tag.target, wanted },
+        name: "",
+      }).await?
+    },
+    _ => {
+      let colon = one.name.index_of(":")
+      let name = if colon < 0 { "" } else { one.name.slice(colon + 1) }
+      { ...s, others: s.others.push(Asked { id, name: name.to_bytes(), wanted }) }
+    },
+  }
+}
+
+// What `main` or `a..b` says.
+f points(repo: Repo, word: string, is_surely: boolean): Task<Result<[Point], GitError | Usage>> {
+  let found = revision::points(repo, word).await
+  // (Outside a working tree, there are no files it could be.)
+  let is_file =
+    !is_surely && repo.is_in_work_tree(io(os::absolute("."))?) && file::exists(word).await
+  match found {
+    Result::Ok(points) => if is_file {
+      Result::Err(GitError::Invalid {
+        why: "ambiguous argument '${word}': both revision and filename\n" + HOW,
+      })?
+    } else {
+      points
+    },
+    Result::Err(error) => match error {
+      GitError::NotFound => if is_file {
+        Result::Err(GitError::Unsupported { what: "history of only some paths" })?
+      } else {
+        Result::Err(GitError::Invalid {
+          why: if is_surely {
+            "bad revision '${word}'"
+          } else {
+            "ambiguous argument '${word}': unknown revision or path not in the working tree.\n"
+              + HOW
+          },
+        })?
+      },
+      _ => Result::Err(error)?,
+    },
+  }
+}
+
+// Those `--all`, `--branches`, `--tags=v*` and the like stand for.
+f from_refs(repo: Repo, word: string): Task<Result<[Named], GitError>> {
+  for one in refs_for(repo, word, true).await? {
+    Named { point: Point { id: one.id, wanted: true }, name: one.name }
+  }
+}
+
+use git::refs::{ Ref }
+
+// The refs one of those stands for. `--all` has `HEAD` too, if `with_head`.
+pub f refs_for(repo: Repo, word: string, with_head: boolean): Task<Result<[Ref], GitError>> {
+  let equals = word.index_of("=")
+  let kind = if equals < 0 { word } else { word.slice(0, equals) }
+  let start = match kind {
+    "--all" => "refs/",
+    "--branches" => "refs/heads/",
+    "--tags" => "refs/tags/",
+    "--remotes" => "refs/remotes/",
+    "--glob" => if word.slice(equals + 1).starts_with("refs/") { "" } else { "refs/" },
+    _ => Result::Err(GitError::Unsupported { what: "`${kind}`" })?,
+  }
+  let own = start + (if equals < 0 { "" } else { word.slice(equals + 1) })
+  // Without a `*` or the like, it's a folder.
+  let pattern = if equals < 0 {
+    own + "*"
+  } else if glob::is_pattern(own) {
+    own
+  } else if own.ends_with("/") {
+    own + "*"
+  } else {
+    own + "/*"
+  }
+  let refs = for one in repo.refs.list().await?.refs where glob::matches(pattern, one.name) { one }
+  let head = if kind == "--all" && with_head {
+    repo.refs.resolve("HEAD").await?
+  } else {
+    Option::None
+  }
+  match head { Option::Some(head) => refs.push(head), Option::None => refs }
+}
+
+// Where we are now.
+f head(repo: Repo): Task<Result<[Point], GitError>> = match repo.refs.resolve("HEAD").await? {
+  Option::Some(head) => [Point { id: head.id, wanted: true }],
+  Option::None => {
+    let branch = match repo.refs.read("HEAD").await? {
+      Option::Some(git::refs::Target::Name(name)) => name.replace_first("refs/heads/", ""),
+      _ => "HEAD",
+    }
+    Result::Err(GitError::Invalid {
+      why: "your current branch '${branch}' does not have any commits yet",
+    })?
+  },
+}

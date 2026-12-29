@@ -1,0 +1,80 @@
+// What's said before a command's name, as in `dgit -C folder -c core.abbrev=10 log`, and in the
+// environment: where the repository is, and settings that count over its own.
+use git::config
+use git::config::{ Config }
+use git::error::{ GitError, io }
+use git::repository
+use git::repository::{ Repo }
+use os
+
+pub struct Setup {
+  repository: string = "",
+  work_tree: string = "",
+  settings: Config = Config { all: [] },
+}
+
+let NONE = Config { all: [] }
+
+// What the environment says that would have us use other objects or refs than those we would.
+let NOT_KNOWN = [
+  "GIT_OBJECT_DIRECTORY",
+  "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+  "GIT_COMMON_DIR",
+  "GIT_NAMESPACE",
+]
+
+pub f from_environment(): Result<Setup, GitError> {
+  let value = f(name: string) = match os::env(name) {
+    Option::Some(value) => value,
+    Option::None => "",
+  }
+  match NOT_KNOWN.find(f(name) = value(name) != "") {
+    Option::Some(name) => Result::Err(GitError::Unsupported { what: "`${name}`" })?,
+    Option::None => {},
+  }
+  let count = match value("GIT_CONFIG_COUNT").to_number() {
+    Option::Some(count) => count as i32,
+    Option::None => 0i32,
+  }
+  let settings = for i in 0..count |NONE| |all|
+    all.set(value("GIT_CONFIG_KEY_${i}"), Option::Some(value("GIT_CONFIG_VALUE_${i}")))
+  Setup { repository: value("GIT_DIR"), work_tree: value("GIT_WORK_TREE"), settings }
+}
+
+impl Setup {
+  // With a setting as `-c` takes it: `name=value`, or `name` alone.
+  f with_setting(self, text: string): Setup {
+    let equals = text.index_of("=")
+    let settings = if equals < 0 {
+      self.settings.set(text, Option::None)
+    } else {
+      self.settings.set(text.slice(0, equals), Option::Some(text.slice(equals + 1)))
+    }
+    Setup { ...self, settings }
+  }
+
+  // The settings that aren't a repository's.
+  f config(self): Task<Result<Config, GitError>> = config::of_user().await?.with(self.settings)
+
+  // The repository we're in, if we're in one.
+  f open_if_any(self): Task<Result<Option<Repo>, GitError>> = match self.open().await {
+    Result::Ok(repo) => Result::Ok(Option::Some(repo)),
+    Result::Err(error) => if error is GitError::NoRepository {
+      Result::Ok(Option::None)
+    } else {
+      Result::Err(error)
+    },
+  }
+
+  // The repository to work on.
+  f open(self): Task<Result<Repo, GitError>> {
+    let user = config::of_user().await?
+    let repo = if self.repository == "" {
+      repository::find(".", user).await?
+    } else {
+      let top = io(os::absolute(if self.work_tree == "" { "." } else { self.work_tree }))?
+      repository::at(self.repository, Option::Some(top), user).await?
+    }
+    repository::with_settings(repo, self.settings).await?
+  }
+}

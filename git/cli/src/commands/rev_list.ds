@@ -1,0 +1,85 @@
+use flags::{ FlagError, Flags }
+use git::error::{ GitError }
+use git::history
+use git::history::{ History }
+use git::objects
+use git::repository::{ Repo }
+use git::revision
+use git::walk
+use git::walk::{ Step }
+use root::src::args
+use root::src::args::{ Usage }
+use root::src::asked
+use root::src::out
+use root::src::out::{ Out }
+use root::src::setup::{ Setup }
+
+pub f flags(): Flags = asked::with_flags(Flags::new("dgit rev-list", "Lists the ids of commits."))
+  .switch("count", "", "Only how many")
+  .switch("parents", "", "Each one's parents after it")
+  .switch("timestamp", "", "Each one's time before it")
+  .switch("abbrev-commit", "", "Short ids")
+  .switch("objects", "", "Then the trees, files and tags they need")
+
+pub f run(
+  setup: Setup,
+  args: [string],
+): Task<Result<i32, GitError | FlagError | ProcessError | Usage>> {
+  let given = flags().parse(args::prepared(args))?
+  let repo = setup.open().await?
+  let request = asked::read(repo, given, "").await?
+  if request.is_empty && !given.on("objects") {
+    Result::Err(Usage { why: "rev-list needs a revision to start from" })?
+  }
+  let begun = History {
+    walk: walk::start(revision::source_of(repo), request.route).await?,
+    choice: request.choice,
+  }
+  let keeps = given.on("objects")
+  let (count, short, parents, time) = (
+    given.on("count"),
+    given.on("abbrev-commit"),
+    given.on("parents"),
+    given.on("timestamp"),
+  )
+  let nothing: [Step] = []
+  let done = while !s.history.is_done |{
+    history: begun,
+    out: out::NOTHING,
+    count: 0i32,
+    steps: nothing,
+  }| |s| {
+    let part = history::more(s.history).await?
+    let out = if count {
+      s.out
+    } else {
+      for step in part.steps |s.out| |out| {
+        let id = if short { repo.store.short(step.id, repo.digits).await? } else { step.id.hex() }
+        let after = if parents {
+          (for parent in step.links.parents { " ${parent}" }).join("")
+        } else {
+          ""
+        }
+        out.line("${if time { "${step.links.time} " } else { "" }}${id}${after}")?
+      }
+    }
+    {
+      history: part.history,
+      out,
+      count: s.count + part.steps.length(),
+      steps: if keeps { s.steps + part.steps } else { nothing },
+    }
+  }
+  let others = if keeps {
+    objects::list(repo.store, done.steps, begun.walk.edge, request.others).await?
+  } else {
+    []
+  }
+  let out = if count {
+    done.out.line("${done.count + (others.length() as i32)}")?
+  } else {
+    for one in others |done.out| |out| out.put("${one.id} ".to_bytes() + one.path + b"\n")?
+  }
+  out.flush()?
+  0
+}

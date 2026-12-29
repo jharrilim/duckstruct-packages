@@ -1,0 +1,91 @@
+// Every object some commits need: what `git rev-list --objects` lists, and what a pack is made of.
+use error::{ GitError }
+use object
+use object::{ Kind }
+use oid::{ Oid }
+use store::{ Store }
+use walk::{ Step }
+
+// An object, and where it was found: its path in the tree, or the name it was asked for by.
+pub struct Listed { id: Oid, path: bytes }
+
+// An object asked for by itself, not as a commit.
+pub struct Asked { id: Oid, name: bytes, wanted: boolean }
+
+struct Listing { seen: Map<Oid, boolean>, all: [Listed] }
+
+// The trees and files of `steps`, then of `asked`, apart from what the commits in `edge` have. (What
+// others before those have is nearly always in them too, so looking at more isn't worth it.)
+pub f list(
+  store: Store,
+  steps: [Step],
+  edge: [Oid],
+  asked: [Asked],
+): Task<Result<[Listed], GitError>> {
+  let nothing: Map<Oid, boolean> = [:]
+  let first = for id in edge |nothing| |seen| {
+    let links = object::read_links(store.read_kind(id, Kind::Commit).await?, store.hash)?
+    without(store, seen, links.tree).await?
+  }
+  let seen = for one in asked where !one.wanted |first| |seen| match store.about(one.id).await? {
+    Option::Some(about) => if about.kind == Kind::Tree {
+      without(store, seen, one.id).await?
+    } else {
+      seen.set(one.id, true)
+    },
+    Option::None => seen,
+  }
+  let start = Listing { seen, all: [] }
+  let named = for one in asked where one.wanted |start| |s| {
+    let kind = match store.about(one.id).await? {
+      Option::Some(about) => about.kind,
+      Option::None => Kind::Blob,
+    }
+    if kind == Kind::Tree {
+      with_tree(store, s, one.id, one.name, b"").await?
+    } else {
+      with(s, one.id, one.name)
+    }
+  }
+  (for step in steps |named| |s| with_tree(store, s, step.links.tree, b"", b"").await?).all
+}
+
+// `seen` with the tree `id` and all that's in it.
+f without(
+  store: Store,
+  seen: Map<Oid, boolean>,
+  id: Oid,
+): Task<Result<Map<Oid, boolean>, GitError>> = if seen.has(id) {
+  seen
+} else {
+  let entries = object::read_tree(store.read_kind(id, Kind::Tree).await?, store.hash)?
+  for entry in entries where entry.mode != object::SUBMODULE |seen.set(id, true)| |seen|
+    if entry.is_folder() { without(store, seen, entry.id).await? } else { seen.set(entry.id, true) }
+}
+
+f with(s: Listing, id: Oid, path: bytes): Listing = if s.seen.has(id) {
+  s
+} else {
+  Listing { seen: s.seen.set(id, true), all: s.all.push(Listed { id, path }) }
+}
+
+// `s` with the tree `id`, shown as `name`, and what's in it, whose paths start with `path`.
+f with_tree(
+  store: Store,
+  s: Listing,
+  id: Oid,
+  name: bytes,
+  path: bytes,
+): Task<Result<Listing, GitError>> = if s.seen.has(id) {
+  s
+} else {
+  let entries = object::read_tree(store.read_kind(id, Kind::Tree).await?, store.hash)?
+  for entry in entries where entry.mode != object::SUBMODULE |with(s, id, name)| |s| {
+    let own = path + entry.name
+    if entry.is_folder() {
+      with_tree(store, s, entry.id, own, own + b"/").await?
+    } else {
+      with(s, entry.id, own)
+    }
+  }
+}

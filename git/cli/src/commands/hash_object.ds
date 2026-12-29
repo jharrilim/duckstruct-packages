@@ -1,0 +1,67 @@
+use file
+use flags::{ FlagError, Flags }
+use git::error::{ GitError, io }
+use git::object
+use git::object::{ Kind }
+use git::oid::{ Hash }
+use git::repository::{ Repo }
+use os
+use root::src::out
+use root::src::setup::{ Setup }
+
+pub f flags(): Flags =
+  Flags::new("dgit hash-object", "Gives the id a file has as an object, and can keep it.")
+    .option("type", "t", "blob", "What it is: blob, tree, commit or tag")
+    .switch("write", "w", "Keep it in the repository")
+    .switch("stdin", "", "Read stdin, before any files")
+    .switch("no-filters", "", "As it is, whatever `.gitattributes` says")
+    .positional("files", "The files")
+
+pub f run(setup: Setup, args: [string]): Task<Result<i32, GitError | FlagError | ProcessError>> {
+  let given = flags().parse(args)?
+  let kind = match Kind::named(given.get("type").to_bytes()) {
+    Option::Some(kind) => kind,
+    Option::None =>
+      Result::Err(GitError::Invalid { why: "invalid object type \"${given.get("type")}\"" })?,
+  }
+  // Only keeping it needs a repository.
+  let repo = if given.on("write") {
+    Option::Some(setup.open().await?)
+  } else {
+    setup.open_if_any().await?
+  }
+  let hash = match repo { Option::Some(repo) => repo.hash, Option::None => Hash::Sha1 }
+  let first = if given.on("stdin") { [os::stdin().read_to_end().await?] } else { [] }
+  let start = for data in first |out::NOTHING| |out|
+    out.line(one(repo, hash, kind, data, given.on("write")).await?)?
+  let done = for name in given.rest() |start| |out| {
+    let data = io(file::read_bytes(name).await)?
+    out.line(one(repo, hash, kind, data, given.on("write")).await?)?
+  }
+  done.flush()?
+  0
+}
+
+f one(
+  repo: Option<Repo>,
+  hash: Hash,
+  kind: Kind,
+  data: bytes,
+  keep: boolean,
+): Task<Result<string, GitError>> {
+  // One that isn't what it's said to be would be damage.
+  match kind {
+    Kind::Tree => { object::read_tree(data, hash)? },
+    Kind::Commit => { object::read_commit(data, hash)? },
+    Kind::Tag => { object::read_tag(data, hash)? },
+    Kind::Blob => {},
+  }
+  match repo {
+    Option::Some(repo) => if keep {
+      repo.store.write(kind, data).await?.hex()
+    } else {
+      object::id_of(hash, kind, data).hex()
+    },
+    Option::None => object::id_of(hash, kind, data).hex(),
+  }
+}

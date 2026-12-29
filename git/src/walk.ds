@@ -14,10 +14,13 @@ pub enum Order {
   Dated, // none before all that come after it, and otherwise the latest first
 }
 
-// Which commits to give: those that `from` lead to, and that `without` don't.
+// Where to start from: an object whose history is wanted, or isn't.
+pub struct Point { id: Oid, wanted: boolean }
+
+// Which commits to give: those that the wanted points lead to, and the others don't. (Of commits at the
+// same time, those from an earlier point come first.)
 pub struct Route {
-  from: [Oid],
-  without: [Oid] = [],
+  points: [Point],
   order: Order = Order::Time,
   first_parent: boolean = false, // whether to follow only the first parent of a merge
   since: Option<i64> = Option::None, // not those before this, or what they lead to
@@ -29,7 +32,7 @@ pub struct Source { store: Store, shallow: Map<Oid, boolean> }
 
 pub struct Step { id: Oid, links: Links }
 
-// A walk, and where it's got to. `next` gives a step, and the walk after it.
+// A walk, and where it's got to. `more` goes on with it.
 pub struct Walk {
   source: Source,
   route: Route,
@@ -37,48 +40,17 @@ pub struct Walk {
   met: Map<Oid, boolean>,
   // Often, what comes first is only known at the end. Then every step is worked out at the start.
   ready: [Step],
-  at: i32,
+  at: i32 = 0, // how many of those have been given
+  edge: [Oid], // the unwanted commits that are next to wanted ones
 }
 
-impl Walk {
-  // The next commit, if there is one, and the walk from there.
-  f next(self): Task<Result<{ step: Option<Step>, walk: Walk }, GitError>> = if self.at
-    < self.ready.length() {
-    { step: Option::Some(self.ready[self.at]), walk: Walk { ...self, at: self.at + 1 } }
-  } else {
-    let start = { step: Option::None, walk: self }
-    while s.step is Option::None && s.walk.waiting.count > 0 |start| |s| {
-      let step = s.walk.waiting.items[0].item
-      let left = Walk { ...s.walk, waiting: queue::without_first(s.walk.waiting) }
-      if is_before(step, self.route.since) {
-        { step: Option::None, walk: left }
-      } else {
-        let walk = for id in followed(step, self.route) |left| |walk| walk.meet(id).await?
-        {
-          step: if is_after(step, self.route.until) { Option::None } else { Option::Some(step) },
-          walk,
-        }
-      }
-    }
-  }
-
-  // The walk, with the commit `id` waiting unless it's been met.
-  f meet(self, id: Oid): Task<Result<Walk, GitError>> = if self.met.has(id) {
-    self
-  } else {
-    let step = step_at(self.source, id).await?
-    Walk {
-      ...self,
-      waiting: queue::with(self.waiting, step.links.time, step),
-      met: self.met.set(id, true),
-    }
-  }
-}
+// Some steps of a walk, and the walk after them.
+pub struct Part { walk: Walk, steps: [Step] }
 
 pub f start(source: Source, route: Route): Task<Result<Walk, GitError>> {
-  let nothing = Walk { source, route, waiting: Queue {}, met: [:], ready: [], at: 0 }
-  if route.without.length() == 0 && route.order == Order::Time {
-    for id in route.from |nothing| |walk| walk.meet(id).await?
+  let nothing = Walk { source, route, waiting: Queue {}, met: [:], ready: [], edge: [] }
+  if route.points.all(f(point) = point.wanted) && route.order == Order::Time {
+    for point in route.points |nothing| |walk| meet(walk, point.id).await?
   } else {
     let found = limited(source, route).await?
     let sorted = match route.order {
@@ -86,7 +58,52 @@ pub f start(source: Source, route: Route): Task<Result<Walk, GitError>> {
       Order::Topological => in_order(found.steps, false),
       Order::Dated => in_order(found.steps, true),
     }
-    Walk { ...nothing, ready: for step in sorted where !found.unwanted.has(step.id) { step } }
+    let edge = (for step in found.steps {
+      if found.unwanted.has(step.id) {
+        [step.id]
+      } else {
+        for id in step.links.parents where found.unwanted.has(id) { id }
+      }
+    }).flatten()
+    Walk { ...nothing, ready: for step in sorted where !found.unwanted.has(step.id) { step }, edge }
+  }
+}
+
+// `walk`, with the commit `id` waiting unless it's been met.
+f meet(walk: Walk, id: Oid): Task<Result<Walk, GitError>> = if walk.met.has(id) {
+  walk
+} else {
+  let step = step_at(walk.source, id).await?
+  Walk {
+    ...walk,
+    waiting: queue::with(walk.waiting, step.links.time, step),
+    met: walk.met.set(id, true),
+  }
+}
+
+// The next steps of `walk`, `count` of them, or fewer if it ends. (Not one at a time: whoever goes on
+// with a walk holds what's waiting and what's been met, so each call copies them. In the loop here
+// nothing else does, and they're changed in place.)
+pub f more(walk: Walk, count: i32): Task<Result<Part, GitError>> {
+  let end = if walk.ready.length() - walk.at < count {
+    walk.ready.length()
+  } else {
+    walk.at + count
+  }
+  let route = walk.route
+  let begun = Part { walk: Walk { ...walk, at: end }, steps: walk.ready.slice(walk.at, end) }
+  while part.steps.length() < count && part.walk.waiting.count > 0 |begun| |part| {
+    let step = part.walk.waiting.items[0].item
+    let left = Walk { ...part.walk, waiting: queue::without_first(part.walk.waiting) }
+    if is_before(step, route.since) {
+      Part { walk: left, steps: part.steps }
+    } else {
+      let on = for id in followed(step, route) |left| |walk| meet(walk, id).await?
+      Part {
+        walk: on,
+        steps: if is_after(step, route.until) { part.steps } else { part.steps.push(step) },
+      }
+    }
   }
 }
 
@@ -113,7 +130,7 @@ let EXTRA = 5
 struct Limiting {
   waiting: Queue<Step>,
   known: Map<Oid, [Oid]>, // every commit met, and its parents
-  unwanted: Map<Oid, boolean>, // those that `without` lead to, met or not
+  unwanted: Map<Oid, boolean>, // those that unwanted points lead to, met or not
   wanted: Option<Oid>, // one that was waiting and wanted, when last we looked
   steps: [Step],
   extra: i32,
@@ -132,14 +149,18 @@ f limited(
     steps: [],
     extra: EXTRA,
   }
-  let begun = for id in route.from + route.without |nothing| |s| met(source, s, id).await?
-  let start = for id in route.without |begun| |s| mark(s, [id])
+  let begun = for point in route.points |nothing| |s| met(source, s, point.id).await?
+  let start = for point in route.points where !point.wanted |begun| |s| mark(s, [point.id])
   let done = while s.waiting.count > 0 && s.extra > 0 |start| |s| {
     let step = s.waiting.items[0].item
-    let taken = Limiting { ...s, waiting: queue::without_first(s.waiting) }
+    let taken = Limiting {
+      ...s,
+      waiting: queue::without_first(s.waiting),
+      wanted: if s.wanted == Option::Some(step.id) { Option::None } else { s.wanted },
+    }
     if is_before(step, route.since) || taken.unwanted.has(step.id) {
       let marked = mark(mark(taken, [step.id]), step.links.parents)
-      let on = for id in step.links.parents |marked| |s| met(source, s, id).await?
+      let on = for id in step.links.parents |marked| |s| met_unwanted(source, s, id).await?
       closing(on)
     } else {
       let on = for id in followed(step, route) |taken| |s| met(source, s, id).await?
@@ -149,18 +170,23 @@ f limited(
   { steps: done.steps, unwanted: done.unwanted }
 }
 
-// `s` with the commit `id` waiting, unless it's been met. If it was unwanted before it was met, so is
-// what's before it.
+// `s` with the commit `id` waiting, unless it's been met.
 f met(source: Source, s: Limiting, id: Oid): Task<Result<Limiting, GitError>> = if s.known.has(id) {
   s
 } else {
   let step = step_at(source, id).await?
-  let on = Limiting {
+  Limiting {
     ...s,
     waiting: queue::with(s.waiting, step.links.time, step),
     known: s.known.set(id, step.links.parents),
   }
-  if on.unwanted.has(id) { mark(on, step.links.parents) } else { on }
+}
+
+// The same, for one that's unwanted: so are those before it. (One that's unwanted, but was met from a
+// commit that isn't, has to wait its turn for that, or we'd stop before git does.)
+f met_unwanted(source: Source, s: Limiting, id: Oid): Task<Result<Limiting, GitError>> {
+  let on = met(source, s, id).await?
+  match on.known.get(id) { Option::Some(parents) => mark(on, parents), Option::None => on }
 }
 
 // `s` with `ids` unwanted, and all that's known to come before them.
@@ -187,7 +213,7 @@ f closing(s: Limiting): Limiting = if s.waiting.count == 0 {
     Limiting { ...s, extra: EXTRA }
   } else {
     let wanted = match s.wanted {
-      Option::Some(id) => if s.unwanted.has(id) || !is_waiting(s, id) {
+      Option::Some(id) => if s.unwanted.has(id) {
         first_wanted(s)
       } else {
         s.wanted
@@ -197,9 +223,6 @@ f closing(s: Limiting): Limiting = if s.waiting.count == 0 {
     Limiting { ...s, wanted, extra: if wanted is Option::Some { EXTRA } else { s.extra - 1 } }
   }
 }
-
-f is_waiting(s: Limiting, id: Oid): boolean =
-  s.waiting.items.slice(0, s.waiting.count).any(f(one) = one.item.id == id)
 
 f first_wanted(s: Limiting): Option<Oid> {
   let found = s.waiting.items.slice(0, s.waiting.count).find(f(one) = !s.unwanted.has(one.item.id))
@@ -347,14 +370,19 @@ f ids_of(made: Fixture, names: [string]): Task<Result<[Oid], GitFailed | Process
   )
 }
 
-// The ids on a route, each on a line, as `git rev-list` prints them.
-f walked(source: Source, route: Route): Task<Result<string, GitError>> {
-  let begun = start(source, route).await?.next().await?
-  let done = while (s.on.step is Option::Some) |{ text: "", on: begun }| |s| match s.on.step {
-    Option::Some(step) => { text: "${s.text}${step.id}\n", on: s.on.walk.next().await? },
-    Option::None => s,
+// The ids on a route, each on a line, as `git rev-list` prints them. `size` is how many to ask for
+// at a time, which mustn't change them.
+f walked(source: Source, route: Route, size: i32 = 7): Task<Result<string, GitError>> {
+  let none: [Step] = []
+  let begun = { part: Part { walk: start(source, route).await?, steps: none }, is_done: false }
+  let all = while !s.is_done |begun| |s| {
+    let next = more(s.part.walk, size).await?
+    {
+      part: Part { walk: next.walk, steps: s.part.steps + next.steps },
+      is_done: next.steps.length() < size,
+    }
   }
-  done.text
+  for step in all.part.steps |""| |text| text + "${step.id}\n"
 }
 
 test "walks as git does, even through a tangle" {
@@ -399,7 +427,14 @@ test "walks as git does, even through a tangle" {
           + (match since { Option::Some(time) => ["--since=${time}"], Option::None => [] })
           + (match until { Option::Some(time) => ["--until=${time}"], Option::None => [] })
         let expected = made.git(args).await?
-        let got = walked(source, Route { from, without, order, first_parent, since, until }).await?
+        let got = walked(source, Route {
+          points: (for id in from { Point { id, wanted: true } })
+            + for id in without { Point { id, wanted: false } },
+          order,
+          first_parent,
+          since,
+          until,
+        }).await?
         assert(got == expected, "seed ${seed}: ${args.join(" ")}")
         dice
       }

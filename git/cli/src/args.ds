@@ -1,0 +1,38 @@
+// Reading arguments as git does, where `flags` alone doesn't.
+// What stops a command: one of these is a mistake in how it was called.
+pub struct Usage { why: string }
+impl Error for Usage { f message(self) = self.why }
+
+// `-3` is `--max-count=3`. Those that stand for revisions, such as `--all`, go among them, as it
+// matters what comes before what. (With a `\0` before, as no argument can have one.)
+pub f prepared(args: [string]): [string] {
+  let all: [string] = []
+  (for arg in args |{ all, done: false }| |s| {
+    let is_count =
+      arg.length() > 1
+        && arg.starts_with("-")
+        && arg.slice(1).chars().all(f(c) = c >= "0" && c <= "9")
+    if s.done || arg == "--" { { all: s.all.push(arg), done: true } }
+    else if is_count { { ...s, all: s.all.push("--max-count=" + arg.slice(1)) } }
+    else if stands_for_revisions(arg) { { ...s, all: s.all.push("\0" + arg) } }
+    else { { ...s, all: s.all.push(arg) } }
+  }).all
+}
+
+pub f stands_for_revisions(arg: string): boolean =
+  ["--all", "--branches", "--tags", "--remotes", "--not"].contains(arg)
+    || [
+      "--branches=",
+      "--tags=",
+      "--remotes=",
+      "--glob=",
+      "--exclude=",
+    ].any(f(start) = arg.starts_with(start))
+
+test "takes a count, and puts what stands for revisions among them" {
+  assert(
+    prepared(["-3", "main", "--not", "--all", "-x", "--", "-4", "--all"])
+      == ["--max-count=3", "main", "\0--not", "\0--all", "-x", "--", "-4", "--all"],
+  )
+  assert(prepared(["-", "-n", "3", "--tags=v*"]) == ["-", "-n", "3", "\0--tags=v*"])
+}

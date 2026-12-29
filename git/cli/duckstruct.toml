@@ -1,0 +1,9 @@
+entrypoint = "src/main.ds"
+name = "dgit"
+
+[target]
+backend = "llvm"
+link = true
+
+[dependencies]
+git = { path = ".." }

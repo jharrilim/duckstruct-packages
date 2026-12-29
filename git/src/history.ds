@@ -1,0 +1,139 @@
+// The commits of a repository that someone asks for: a walk, and which of its steps to give.
+use error::{ GitError, need }
+use fixture
+use fixture::{ Dice }
+use oid::{ Hash, Oid }
+use store
+use walk
+use walk::{ Point, Route, Source, Step, Walk }
+
+// Which steps to give. `most` is -1 for all, and so is `most_parents`.
+pub struct Choice {
+  most: i32 = -1,
+  skip: i32 = 0,
+  fewest_parents: i32 = 0,
+  most_parents: i32 = -1,
+  reverse: boolean = false, // the last first, of those that would have been given
+}
+
+pub struct History {
+  walk: Walk,
+  choice: Choice, // with what's left of `most` and `skip`
+  size: i32 = 16, // how many steps to ask for next
+  is_done: boolean = false,
+}
+
+// Some of the commits asked for, and the history after them.
+pub struct Part { history: History, steps: [Step] }
+
+let LARGEST: i32 = 1048576
+
+// The next commits, of which there are none only at the end. There are more each time, so it's quick
+// to get the first few, and also to get them all: see `walk::more`.
+pub f more(history: History): Task<Result<Part, GitError>> = if history.choice.reverse {
+  let last = rest(history).await?
+  Part { history: last.history, steps: last.steps.reverse() }
+} else {
+  let none: [Step] = []
+  while part.steps.length() == 0 && !part.history.is_done |Part { history, steps: none }| |part|
+    next(part.history).await?
+}
+
+// All of them.
+pub f all(history: History): Task<Result<[Step], GitError>> {
+  let steps = rest(history).await?.steps
+  if history.choice.reverse { steps.reverse() } else { steps }
+}
+
+// Every commit that's left, in the order they're walked in.
+f rest(history: History): Task<Result<Part, GitError>> {
+  let none: [Step] = []
+  while !part.history.is_done |Part { history, steps: none }| |part| {
+    let on = next(part.history).await?
+    Part { history: on.history, steps: part.steps + on.steps }
+  }
+}
+
+// The next steps that `history.size` steps of the walk lead to, if any.
+f next(history: History): Task<Result<Part, GitError>> {
+  let choice = history.choice
+  let none: [Step] = []
+  // With nothing left out, no more steps than are wanted: one further on could be missing.
+  let is_plain = choice.fewest_parents <= 0 && choice.most_parents < 0
+  let wanted = choice.skip + choice.most
+  let size = if is_plain && choice.most >= 0 && wanted < history.size {
+    wanted
+  } else {
+    history.size
+  }
+  if choice.most == 0 {
+    Part { history: History { ...history, is_done: true }, steps: none }
+  } else {
+    let part = walk::more(history.walk, size).await?
+    let fitting = for step in part.steps where fits(step, choice) { step }
+    let count = fitting.length()
+    let first = if choice.skip < count { choice.skip } else { count }
+    let end = if choice.most >= 0 && first + choice.most < count {
+      first + choice.most
+    } else {
+      count
+    }
+    let most = if choice.most < 0 { -1 } else { choice.most - (end - first) }
+    Part {
+      history: History {
+        walk: part.walk,
+        choice: Choice { ...choice, skip: choice.skip - first, most },
+        size: if history.size < LARGEST { history.size * 2 } else { LARGEST },
+        is_done: most == 0 || part.steps.length() < size,
+      },
+      steps: fitting.slice(first, end),
+    }
+  }
+}
+
+f fits(step: Step, choice: Choice): boolean {
+  let count = step.links.parents.length()
+  count >= choice.fewest_parents && (choice.most_parents < 0 || count <= choice.most_parents)
+}
+
+test "gives the commits git gives" {
+  let count = 60
+  with let made = fixture::tangled(count, 5).await? {
+    let source = Source {
+      store: store::open(made.path + "/.git/objects", Hash::Sha1).await?,
+      shallow: [:],
+    }
+    let last = made.git(["rev-parse", "refs/heads/${count}"]).await?.trim()
+    let point = Point {
+      id: need(Oid::parse(last, Hash::Sha1), GitError::NotFound { what: "an id" })?,
+      wanted: true,
+    }
+    for turn in 0..60 |Dice { seed: 9i64 }| |dice| {
+      let (most, dice) = dice.throw(24)
+      let (skip, dice) = dice.throw(20)
+      let (kind, dice) = dice.throw(3)
+      let choice = Choice {
+        most: if turn % 3 == 0 { -1 } else { most },
+        skip: if turn % 4 == 0 { 0 } else { skip },
+        fewest_parents: if kind == 1 { 2 } else { 0 },
+        most_parents: if kind == 2 { 1 } else { -1 },
+        reverse: turn % 5 == 0,
+      }
+      let args =
+        [
+          "rev-list",
+          last,
+          "--max-count=${choice.most}",
+          "--skip=${choice.skip}",
+          "--min-parents=${choice.fewest_parents}",
+          "--max-parents=${choice.most_parents}",
+        ]
+          + (if choice.reverse { ["--reverse"] } else { [] })
+      let begun = walk::start(source, Route { points: [point] }).await?
+      let steps = all(History { walk: begun, choice, size: 1 + turn % 9 }).await?
+      let got = for step in steps |""| |text| text + "${step.id}\n"
+      assert(got == made.git(args).await?, args.join(" "))
+      dice
+    }
+  }
+}

@@ -1,0 +1,80 @@
+// The program `dgit`: git's commands, over the library in the folder above.
+use args::{ Usage }
+use commands::cat_file
+use commands::hash_object
+use commands::init
+use commands::log
+use commands::ls_tree
+use commands::rev_list
+use commands::rev_parse
+use commands::show_ref
+use flags::{ FlagError }
+use git::error::{ GitError, io }
+use os
+use setup
+use setup::{ Setup }
+
+let HELP = "dgit - git, written in Duckstruct.
+
+Usage: dgit [-C <folder>] [-c <name>=<value>] [--git-dir=<folder>] [--work-tree=<folder>] <command>
+
+  init          Makes a repository
+  hash-object   Gives the id a file has as an object, and can keep it
+  cat-file      Shows an object, or what it is
+  ls-tree       Lists what's in a tree
+  show-ref      Lists refs, and what they lead to
+  rev-parse     Gives the ids that revisions name, and says where things are
+  rev-list      Lists the ids of commits
+  log           Shows commits, the latest first
+
+`dgit <command> --help` says what each takes."
+
+f run(
+  args: [string],
+  setup: Setup,
+): Task<Result<i32, GitError | FlagError | ProcessError | Usage>> {
+  let first = if args.length() == 0 { "" } else { args[0] }
+  let rest = args.slice(1)
+  let next = if rest.length() == 0 { "" } else { rest[0] }
+  match first {
+    "" | "-h" | "--help" | "help" => { print(HELP); if first == "" { 1 } else { 0 } },
+    "--version" | "version" => { print("dgit version 0.1.0"); 0 },
+    "-C" => { io(os::chdir(next))?; run(rest.slice(1), setup).await? },
+    "-c" => run(rest.slice(1), setup.with_setting(next)).await?,
+    "--git-dir" => run(rest.slice(1), Setup { ...setup, repository: next }).await?,
+    "--work-tree" => run(rest.slice(1), Setup { ...setup, work_tree: next }).await?,
+    "--no-pager" | "-P" | "--no-optional-locks" | "--no-replace-objects" => run(rest, setup).await?,
+    "init" => init::run(setup, rest).await?,
+    "hash-object" => hash_object::run(setup, rest).await?,
+    "cat-file" => cat_file::run(setup, rest).await?,
+    "ls-tree" => ls_tree::run(setup, rest).await?,
+    "show-ref" => show_ref::run(setup, rest).await?,
+    "rev-parse" => rev_parse::run(setup, rest).await?,
+    "rev-list" => rev_list::run(setup, rest).await?,
+    "log" => log::run(setup, rest).await?,
+    _ => if first.starts_with("--git-dir=") {
+      run(rest, Setup { ...setup, repository: first.slice(10) }).await?
+    } else if first.starts_with("--work-tree=") {
+      run(rest, Setup { ...setup, work_tree: first.slice(12) }).await?
+    } else if first.starts_with("-") {
+      Result::Err(Usage { why: "unknown option: ${first}" })?
+    } else {
+      Result::Err(Usage {
+        why: "`${first}` isn't a dgit command, or isn't one yet. See `dgit --help`.",
+      })?
+    },
+  }
+}
+
+f started(): Task<Result<i32, GitError | FlagError | ProcessError | Usage>> =
+  run(os::args(), setup::from_environment()?).await?
+
+os::exit(match started().await {
+  Result::Ok(status) => status,
+  Result::Err(error) => match error {
+    FlagError::Help { text } => { print(text); 0 },
+    FlagError => { os::eprint("error: ${error.message()}"); 129 },
+    Usage => { os::eprint("error: ${error.message()}"); 129 },
+    _ => { os::eprint("fatal: ${error.message()}"); 128 },
+  },
+})

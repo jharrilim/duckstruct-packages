@@ -15,7 +15,9 @@ use store::{ Store }
 use text
 use tree
 use walk
-use walk::{ Route, Source }
+use history
+use history::{ Choice, History }
+use walk::{ Point, Route, Source }
 
 // Where a name that isn't whole is looked for, in order.
 pub let PLACES = [
@@ -251,6 +253,9 @@ f peeled(repo: Repo, text: string): Task<Result<Option<Oid>, GitError>> {
   }
 }
 
+// How far a search has got, and what it's found: one id, or none yet.
+struct Found { history: History, ids: [Oid] }
+
 // The latest commit, of those that `from` lead to, whose message has `pattern` in it. (`!-` before
 // that is for one that hasn't, and `!!` is for a `!`.)
 f search(repo: Repo, from: [Oid], pattern: string): Task<Result<Option<Oid>, GitError>> {
@@ -279,24 +284,24 @@ f search(repo: Repo, from: [Oid], pattern: string): Task<Result<Option<Oid>, Git
     Option::Some(id) => all.push(id),
     Option::None => all,
   }
-  let begun = walk::start(source_of(repo), Route { from: commits }).await?
-  let start = { walk: begun, found: Option::None, is_done: false }
-  (while !s.is_done |start| |s| {
-    let on = s.walk.next().await?
-    match on.step {
-      Option::Some(step) => {
-        let commit =
-          object::read_commit(repo.store.read_kind(step.id, Kind::Commit).await?, repo.hash)?
-        let is_it = wanted.is_match(commit.message.to_text_lossy()) != is_not
-        {
-          walk: on.walk,
-          found: if is_it { Option::Some(step.id) } else { Option::None },
-          is_done: is_it,
-        }
-      },
-      Option::None => { ...s, is_done: true },
+  let route = Route { points: for id in commits { Point { id, wanted: true } } }
+  let begun = Found {
+    history: History { walk: walk::start(source_of(repo), route).await?, choice: Choice {} },
+    ids: [],
+  }
+  let last = while s.ids.length() == 0 && !s.history.is_done |begun| |s| {
+    let part = history::more(s.history).await?
+    let nothing: [Oid] = []
+    let ids = for step in part.steps |nothing| |ids| if ids.length() > 0 {
+      break ids
+    } else {
+      let commit =
+        object::read_commit(repo.store.read_kind(step.id, Kind::Commit).await?, repo.hash)?
+      if wanted.is_match(commit.message.to_text_lossy()) != is_not { [step.id] } else { nothing }
     }
-  }).found
+    Found { history: part.history, ids }
+  }
+  last.ids.get(0)
 }
 
 pub f source_of(repo: Repo): Source = Source { store: repo.store, shallow: repo.shallow }
@@ -325,7 +330,7 @@ pub f find_ref(repo: Repo, text: string): Task<Result<Option<Ref>, GitError>> {
       match upstream(repo, branch) {
         Option::Some(name) => repo.refs.resolve(name).await?,
         Option::None =>
-          Result::Err(GitError::NotFound { what: "an upstream for the branch `${branch}`" })?,
+          Result::Err(GitError::Invalid { why: "no upstream configured for branch '${branch}'" })?,
       }
     } else {
       match number {
@@ -344,6 +349,26 @@ f short_ref(repo: Repo, text: string): Task<Result<Option<Ref>, GitError>> {
   for (before, after) in PLACES |none| |found| match found {
     Option::Some(_) => found,
     Option::None => repo.refs.resolve(before + text + after).await?,
+  }
+}
+
+// The shortest name for the ref `name` that leads to no other: `main` for `refs/heads/main`, unless
+// there's a tag `main`.
+pub f shortened(repo: Repo, name: string): Task<Result<string, GitError>> {
+  let start = for (before, after) in PLACES.slice(1).reverse() where name.starts_with(before)
+    && name.ends_with(after)
+    && name.length() > before.length() + after.length() {
+    name.slice(before.length(), name.length() - after.length())
+  }
+  for short in start |name| |found| if found != name {
+    found
+  } else {
+    let others = for (before, after) in PLACES where before + short + after != name {
+      before + short + after
+    }
+    let is_free = for other in others |true| |is_free|
+      is_free && repo.refs.resolve(other).await? is Option::None
+    if is_free { short } else { name }
   }
 }
 
@@ -409,7 +434,7 @@ f branch_of(repo: Repo, text: string): Task<Result<string, GitError>> = if text 
     } else {
       name
     },
-    _ => Result::Err(GitError::Invalid { why: "HEAD isn't on a branch" })?,
+    _ => Result::Err(GitError::Invalid { why: "HEAD does not point to a branch" })?,
   }
 } else if text.starts_with("@{-") {
   match prior(repo, text).await? { Option::Some(name) => name, Option::None => text }
@@ -468,9 +493,6 @@ f find_id(repo: Repo, text: string, want: Want): Task<Result<Option<Oid>, GitErr
   }
 }
 
-// One end of a range: an object whose history is wanted, or isn't.
-pub struct Point { id: Oid, wanted: boolean }
-
 // What `text` asks for: `a` or `^a`, everything that `b` has and `a` hasn't (`a..b`), what only one of
 // them has (`a...b`), a commit without its parents (`a^!`), or only those (`a^@`).
 pub f points(repo: Repo, text: string): Task<Result<[Point], GitError>> {
@@ -495,8 +517,8 @@ pub f points(repo: Repo, text: string): Task<Result<[Point], GitError>> {
       let bases = walk::merge_bases(source_of(repo), commit_at(repo, a).await?, [
         commit_at(repo, b).await?,
       ]).await?
-      [Point { id: a, wanted: true }, Point { id: b, wanted: true }]
-        + for id in bases { Point { id, wanted: false } }
+      (for id in bases { Point { id, wanted: false } })
+        + [Point { id: a, wanted: true }, Point { id: b, wanted: true }]
     },
     Option::None => {
       let wanted = !text.starts_with("^")
@@ -505,8 +527,10 @@ pub f points(repo: Repo, text: string): Task<Result<[Point], GitError>> {
         let id = resolve_commit(repo, own.slice(0, own.length() - 2)).await?
         for id in parents_of(repo, id).await? { Point { id, wanted } }
       } else if own.ends_with("^!") {
-        let id = resolve_commit(repo, own.slice(0, own.length() - 2)).await?
-        (for id in parents_of(repo, id).await? { Point { id, wanted: !wanted } }).push(Point {
+        // (It's the tag itself, if it names one, whose commit's parents are left out.)
+        let id = resolve(repo, own.slice(0, own.length() - 2), Want::Commit).await?
+        let commit = commit_at(repo, id).await?
+        (for id in parents_of(repo, commit).await? { Point { id, wanted: !wanted } }).push(Point {
           id,
           wanted,
         })
@@ -729,6 +753,9 @@ test "ranges are what git takes them for" {
       "topic/one...",
       "...side",
       "main^@",
+      "v1.0^!",
+      "nested^!",
+      "v1.0^@",
       "main~8^@",
       "main~8^!",
       "main^!",

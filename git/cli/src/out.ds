@@ -1,0 +1,26 @@
+// What the program prints, gathered up so it's written in a few large pieces.
+use os
+
+pub struct Out { held: bytes }
+
+pub let NOTHING = Out { held: b"" }
+
+impl Out {
+  f put(self, data: bytes): Result<Out, ProcessError> {
+    let held = self.held + data
+    if held.length() < 65536 {
+      Out { held }
+    } else {
+      os::stdout().write_bytes(held)?
+      NOTHING
+    }
+  }
+
+  f line(self, text: string): Result<Out, ProcessError> = self.put((text + "\n").to_bytes())?
+
+  // Writes what's left. Someone may be waiting for it.
+  f flush(self): Result<Out, ProcessError> {
+    if self.held.length() > 0 { os::stdout().write_bytes(self.held)? }
+    NOTHING
+  }
+}
