@@ -1,0 +1,234 @@
+// What the database holds. Each vector has a place, a number counting from 0, and what's known
+// of it is in the arrays below at that place.
+use best::{ Match }
+use exact
+use graph
+use graph::{ Graph }
+use math::{ Math }
+use rows::{ Rows }
+use vectors::{ scaled }
+
+pub struct Index {
+  dimensions: i32, // how many numbers each vector has
+  ids: [string] = [],
+  vectors: Rows<f32>, // each 1 long
+  tags: [Map<string, string>] = [],
+  removed: [boolean] = [], // a removed vector keeps its place until `packed`
+  removed_count: i32 = 0,
+  places: Map<string, i32> = [:], // where each id is
+  graph: Graph = Graph {}, // what searches walk along
+}
+
+// What to look for: the `k` vectors most like `query` (1 long) whose tags are all of `tags`.
+pub struct Wanted {
+  query: [f32],
+  k: i32 = 10,
+  tags: Map<string, string> = [:],
+  // How many of the nearest to look for, to give the `k` best of those. With more, fewer are
+  // missed, and it takes longer.
+  candidates: i32 = 50,
+  exact: boolean = false, // whether to compare with every vector, and miss none
+}
+
+// A vector as it was found.
+pub struct Found { id: string, score: f32, tags: Map<string, string> }
+
+// A vector as it's kept.
+pub struct Kept { id: string, vector: [f32], tags: Map<string, string> }
+
+pub f empty(dimensions: i32): Index = Index { dimensions, vectors: Rows::new(dimensions) }
+
+pub f count(index: Index): i32 = index.places.length()
+
+// `index` with a vector added, in place of the one that had its id. `vector` is 1 long, and has
+// as many numbers as the index's others: see `fitting`.
+pub f put(index: Index, id: string, vector: [f32], tags: Map<string, string>): Index {
+  let index = remove(index, id)
+  let place = index.ids.length()
+  let vectors = index.vectors.push(vector)
+  Index {
+    ...index,
+    ids: index.ids.push(id),
+    vectors,
+    tags: index.tags.push(tags),
+    removed: index.removed.push(false),
+    places: index.places.set(id, place),
+    graph: graph::added(index.graph, vectors),
+  }
+}
+
+// `index` without the vector `id`, if it had it.
+pub f remove(index: Index, id: string): Index = match index.places.get(id) {
+  Option::None => index,
+  // (It stays in the graph, as searches still walk through it.)
+  Option::Some(place) => Index {
+    ...index,
+    removed: index.removed.set(place, true),
+    removed_count: index.removed_count + 1,
+    places: index.places.remove(id),
+  },
+}
+
+// `index` with the removed vectors' places taken back, once they're over a quarter of them. The
+// graph is built again without them, which takes a while.
+pub f packed(index: Index): Index = if index.removed_count * 4 <= index.ids.length() {
+  index
+} else {
+  let kept = for place in 0..index.ids.length() where !index.removed[place] { place }
+  let none: Rows<f32> = Rows::new(index.dimensions)
+  let vectors = for place in kept |none| |vectors| vectors.push(index.vectors.row(place))
+  Index {
+    dimensions: index.dimensions,
+    ids: for place in kept { index.ids[place] },
+    vectors,
+    tags: for place in kept { index.tags[place] },
+    removed: for _ in kept { false },
+    removed_count: 0,
+    places: for place in kept |[:]| |places, i| places.set(index.ids[place], i),
+    graph: graph::of(vectors),
+  }
+}
+
+pub f get(index: Index, id: string): Option<Kept> = match index.places.get(id) {
+  Option::Some(place) =>
+    Option::Some(Kept { id, vector: index.vectors.row(place), tags: index.tags[place] }),
+  Option::None => Option::None,
+}
+
+// What's `wanted`, the best first.
+pub f search(index: Index, wanted: Wanted): [Found] {
+  for found in matches(index, wanted) {
+    Found { id: index.ids[found.place], score: found.score, tags: index.tags[found.place] }
+  }
+}
+
+f matches(index: Index, wanted: Wanted): [Match] {
+  let { query, k, tags, candidates, exact } = wanted
+  let wanted_tags = tags.entries()
+  let fits = f(place: i32) =
+    !index.removed[place]
+      && wanted_tags.all(f(tag) = index.tags[place].get(tag.key) == Option::Some(tag.value))
+  let walked = if exact {
+    Option::None
+  } else {
+    // A walk takes some 8 times as long for each vector it meets as comparing with every one does.
+    let most = index.vectors.length() / 8
+    graph::search(index.graph, index.vectors, query, candidates.max(k), most, fits)
+  }
+  match walked {
+    Option::Some(found) => found.slice(0, k),
+    Option::None => exact::search(index.vectors, query, k, fits),
+  }
+}
+
+// What's wrong with something given to the database.
+pub enum VectorError {
+  WrongLength { given: i32, expected: i32 },
+  Unusable, // all zeros, or with a number that's too large or isn't one
+  TooSmall { setting: string }, // `k` or `candidates` below 1
+}
+
+impl Error for VectorError {
+  f message(self) = match self {
+    VectorError::WrongLength { given, expected } =>
+      "`vector` has ${given} numbers, not ${expected}",
+    VectorError::Unusable => "`vector` is all zeros, or has a number that's too large",
+    VectorError::TooSmall { setting } => "`${setting}` must be at least 1",
+  }
+}
+
+// `vector` made ready to add to an index of vectors of `dimensions` numbers, or to search it
+// with: it's made 1 long.
+pub f fitting(vector: [f32], dimensions: i32): Result<[f32], VectorError> = if vector.length()
+  != dimensions {
+  Result::Err(VectorError::WrongLength { given: vector.length(), expected: dimensions })
+} else {
+  match scaled(vector) {
+    Option::Some(value) => Result::Ok(value),
+    Option::None => Result::Err(VectorError::Unusable),
+  }
+}
+
+use sample
+use sample::{ Sample }
+
+f three(): Index {
+  let index = put(empty(2), "east", [1f32, 0f32], ["lang": "en"])
+  let index = put(index, "north", [0f32, 1f32], ["lang": "en", "kind": "cold"])
+  put(index, "west", [-1f32, 0f32], ["lang": "fr"])
+}
+
+f ids(found: [Found]): [string] = for one in found { one.id }
+
+test "finds the nearest, the best first" {
+  let found = search(three(), Wanted { query: [0.6f32, 0.8f32], k: 2 })
+  assert(ids(found) == ["north", "east"])
+  assert(found[0].score == 0.8f32)
+  assert(ids(search(three(), Wanted { query: [1f32, 0f32] })) == ["east", "north", "west"])
+  assert(ids(search(empty(2), Wanted { query: [1f32, 0f32] })) == [])
+}
+
+test "finds only those with every tag asked for" {
+  assert(
+    ids(search(three(), Wanted { query: [-1f32, 0f32], tags: ["lang": "en"] }))
+      == ["north", "east"],
+  )
+  assert(
+    ids(search(three(), Wanted { query: [1f32, 0f32], tags: ["lang": "en", "kind": "cold"] }))
+      == ["north"],
+  )
+  assert(ids(search(three(), Wanted { query: [1f32, 0f32], tags: ["lang": "de"] })) == [])
+}
+
+test "a removed vector isn't found" {
+  let index = remove(three(), "east")
+  assert(count(index) == 2)
+  assert(get(index, "east") == Option::None)
+  assert(ids(search(index, Wanted { query: [1f32, 0f32] })) == ["north", "west"])
+  assert(count(remove(index, "nowhere")) == 2)
+}
+
+test "a vector takes the place of the one with its id" {
+  let index = put(three(), "east", [0f32, -1f32], [:])
+  assert(count(index) == 3)
+  assert(get(index, "east") == Option::Some(Kept { id: "east", vector: [0f32, -1f32], tags: [:] }))
+  assert(ids(search(index, Wanted { query: [1f32, 0f32] })).length() == 3)
+}
+
+test "removed vectors' places are taken back" {
+  let index = for i in 0..100 |empty(2)| |index| put(index, "v${i}", [1f32, 0f32], ["n": "${i}"])
+  let index = for i in 0..90 |index| |index| remove(index, "v${i}")
+  assert(count(index) == 10)
+  assert(packed(three()) == three())
+  let index = packed(index)
+  assert(count(index) == 10)
+  assert(index.ids.length() == 10)
+  for i in 90..100 {
+    assert(match get(index, "v${i}") {
+      Option::Some(value) => value.tags["n"] == "${i}",
+      Option::None => false,
+    })
+  }
+  assert(ids(search(index, Wanted { query: [1f32, 0f32], k: 1, tags: ["n": "95"] })) == ["v95"])
+}
+
+test "a search finds the same with and without the graph" {
+  let made = Sample { seed: 5, dimensions: 16, clusters: 50, spread: 0.5f32 }
+  let index = for i in 0..2000 |empty(16)| |index|
+    put(index, "v${i}", sample::vector(made, i), ["third": "${i % 3}"])
+  let index = for i in 0..200 |index| |index| remove(index, "v${i * 7}")
+  let found = for i in 2000..2100 |0| |sum| {
+    let query = sample::vector(made, i)
+    let nearest = ids(search(index, Wanted { query, tags: ["third": "1"], exact: true }))
+    let found = ids(search(index, Wanted { query, tags: ["third": "1"] }))
+    assert(found.length() == 10 && found.all(f(id) = get(index, id) != Option::None))
+    sum + found.count(f(id) = nearest.contains(id))
+  }
+  assert(found >= 950, "found ${found} of 1000")
+}
+
+test "says what's wrong with a vector" {
+  assert(fitting([3f32, 4f32], 2) == Result::Ok([0.6f32, 0.8f32]))
+  assert(fitting([1f32], 2) == Result::Err(VectorError::WrongLength { given: 1, expected: 2 }))
+  assert(fitting([0f32, 0f32], 2) == Result::Err(VectorError::Unusable))
+}

@@ -1,0 +1,132 @@
+// An in-memory vector database: it keeps vectors, each with an id and some tags, and finds the
+// ones most like another, by cosine similarity.
+//
+// A `VectorDb` never changes: `put`, `remove` and `compact` give a new one. To share one between
+// threads, see `shared.ds`.
+//
+// - index.ds    ids, tags and vectors: adding, removing and searching
+// - graph.ds    searching along a graph that links vectors to near ones (HNSW)
+// - exact.ds    searching by comparing with every vector
+// - disk.ds     the file
+use disk
+use index
+use index::{ Index, Wanted, Found, Kept, VectorError, fitting }
+
+pub opaque struct VectorDb { index: Index }
+
+impl VectorDb {
+  // An empty database of vectors that each have `dimensions` numbers.
+  f new(dimensions: i32): VectorDb {
+    assert(dimensions >= 1, "a vector needs at least 1 number")
+    VectorDb { index: index::empty(dimensions) }
+  }
+
+  // The database saved in the file at `path`, or `None` if there's no file. The error says why it
+  // couldn't be read.
+  f load(path: string): Task<Result<Option<VectorDb>, string>> = match disk::load(path).await {
+    Result::Ok(Option::Some(index)) => Result::Ok(Option::Some(VectorDb { index })),
+    Result::Ok(Option::None) => Result::Ok(Option::None),
+    Result::Err(error) => Result::Err(error),
+  }
+
+  // With a vector added, in place of the one that had its id.
+  f put(
+    self,
+    id: string,
+    vector: [f32],
+    tags: Map<string, string> = [:],
+  ): Result<VectorDb, VectorError> = match fitting(vector, self.index.dimensions) {
+    Result::Ok(ready) => Result::Ok(VectorDb { index: index::put(self.index, id, ready, tags) }),
+    Result::Err(error) => Result::Err(error),
+  }
+
+  // Without the vector `id`, if it had it.
+  f remove(self, id: string): VectorDb = VectorDb { index: index::remove(self.index, id) }
+
+  // The vector `id` as it's kept, which is scaled to a length of 1.
+  f get(self, id: string): Option<Kept> = index::get(self.index, id)
+
+  f contains(self, id: string): boolean = self.index.places.has(id)
+
+  // How many vectors there are.
+  f length(self): i32 = index::count(self.index)
+
+  // How many numbers each vector has.
+  f dimensions(self): i32 = self.index.dimensions
+
+  // The `k` vectors most like `vector`, the best first, of those that have all of `tags`.
+  //
+  // `candidates` is how many of the nearest to look for, to give the `k` best of those: with more,
+  // fewer are missed, and it takes longer. With `exact`, every vector is compared with.
+  f search(
+    self,
+    vector: [f32],
+    k: i32 = 10,
+    tags: Map<string, string> = [:],
+    candidates: i32 = 50,
+    exact: boolean = false,
+  ): Result<[Found], VectorError> = if k < 1 {
+    Result::Err(VectorError::TooSmall { setting: "k" })
+  } else if candidates < 1 {
+    Result::Err(VectorError::TooSmall { setting: "candidates" })
+  } else {
+    match fitting(vector, self.index.dimensions) {
+      Result::Ok(query) =>
+        Result::Ok(index::search(self.index, Wanted { query, k, tags, candidates, exact })),
+      Result::Err(error) => Result::Err(error),
+    }
+  }
+
+  // A removed or replaced vector keeps its room. Once over a quarter are like that, this takes it
+  // back, which builds the search graph again and takes a while. Otherwise it changes nothing.
+  f compact(self): VectorDb = VectorDb { index: index::packed(self.index) }
+
+  // Writes it, compacted, to the file at `path`, and gives how many bytes that took. The file is
+  // replaced in one step, so a crash leaves the old one or the new one.
+  f save(self, path: string): Task<Result<number, string>> =
+    disk::save(index::packed(self.index), path).await
+}
+
+use file
+use random
+
+f three() = VectorDb::new(2)
+  .put("east", [2f32, 0f32], ["lang": "en"])?
+  .put("north", [0f32, 5f32])?
+  .put("west", [-1f32, 0f32], ["lang": "fr"])?
+
+f ids(found: Result<[Found], VectorError>): [string] = match found {
+  Result::Ok(value) => for one in value { one.id },
+  Result::Err(error) => [error.message()],
+}
+
+test "vectors are added, found and removed" {
+  let db = three()?
+  assert(db.length() == 3 && db.dimensions() == 2)
+  assert(
+    db.get("east") == Option::Some(Kept { id: "east", vector: [1f32, 0f32], tags: ["lang": "en"] }),
+  )
+  assert(ids(db.search([3f32, 0f32], k=2)) == ["east", "north"])
+  assert(ids(db.search([1f32, 0f32], tags=["lang": "fr"])) == ["west"])
+  let without = db.remove("east")
+  assert(!without.contains("east") && without.length() == 2)
+  // The one it was made from is as it was.
+  assert(db.contains("east") && db.length() == 3)
+}
+
+test "says what's wrong" {
+  let db = three()?
+  assert(ids(db.search([1f32])) == ["`vector` has 1 numbers, not 2"])
+  assert(ids(db.search([1f32, 0f32], k=0)) == ["`k` must be at least 1"])
+  assert(ids(db.search([1f32, 0f32], candidates=0)) == ["`candidates` must be at least 1"])
+  assert(db.put("zero", [0f32, 0f32]) == Result::Err(VectorError::Unusable))
+}
+
+test "is loaded as it was saved, without what was removed" {
+  let path = "/tmp/vector-db-${random::uuid()}"
+  assert(VectorDb::load(path).await == Result::Ok(Option::None))
+  let db = three()?.remove("west")
+  assert(db.save(path).await is Result::Ok)
+  assert(VectorDb::load(path).await == Result::Ok(Option::Some(db.compact())))
+  assert(file::remove(path).await is Result::Ok)
+}
