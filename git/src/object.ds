@@ -210,6 +210,12 @@ impl Commit {
   // The first paragraph of its message, on one line.
   f subject(self): bytes = subject_and_body(self.message).subject
 
+  // The first line of that.
+  f first_line(self): bytes {
+    let start = skip_blank(self.message, 0)
+    trimmed_end(self.message.slice(start, text::line_end(self.message, start)))
+  }
+
   // The rest of it.
   f body(self): bytes = subject_and_body(self.message).body
 }
@@ -226,7 +232,7 @@ f subject_and_body(message: bytes): { subject: bytes, body: bytes } {
       let line = trimmed_end(line)
       {
         at: end + 1,
-        subject: if s.at == start { line } else { s.subject + b" " + text::trimmed(line) },
+        subject: if s.at == start { line } else { s.subject + b" " + line },
       }
     }
   }

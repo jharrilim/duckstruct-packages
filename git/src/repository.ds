@@ -23,6 +23,7 @@ pub struct Repo {
   config: Config,
   store: Store,
   refs: Refs,
+  digits: i32, // how many to show ids with, at least
   shallow: Map<Oid, boolean>, // commits whose parents were left out when it was fetched
 }
 
@@ -112,13 +113,16 @@ pub f at(folder: string, work_tree: Option<string>, own: Config): Task<Result<Re
   if replaced.refs.length() > 0 {
     fail(GitError::Unsupported { what: "replacing objects (`git replace`)" })?
   }
+  let store = store::open(folder + "/objects", hash).await?
+  let config = own.with(its)
   Repo {
     folder,
     work_tree: work_tree_of(folder, work_tree, its),
     prefix: "",
     hash,
-    config: own.with(its),
-    store: store::open(folder + "/objects", hash).await?,
+    config,
+    store,
+    digits: digits_in(config, store).await?,
     refs,
     shallow: shallow_in(folder, hash).await?,
   }
@@ -165,6 +169,27 @@ f checked(its: Config): Result<Hash, GitError> {
       Option::None => Result::Err(GitError::Unsupported { what: "the hash ${name}" })?,
     },
     Option::None => Hash::Sha1,
+  }
+}
+
+f digits_in(config: Config, store: Store): Task<Result<i32, GitError>> {
+  let most = store.hash.width() * 2
+  match config.get("core.abbrev") {
+    Option::Some(value) => match value.to_lowercase().to_number() {
+      Option::Some(number) => if number < 4 {
+        4
+      } else if (number as i32) > most {
+        most
+      } else {
+        number as i32
+      },
+      Option::None => if ["no", "off", "false"].contains(value.to_lowercase()) {
+        most
+      } else {
+        store.digits().await?
+      },
+    },
+    Option::None => store.digits().await?,
   }
 }
 

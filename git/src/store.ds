@@ -118,6 +118,15 @@ impl Store {
     hex.slice(0, digits)
   }
 
+  // How many digits git usually shows ids with: 7, or more if there are many objects in packs.
+  f digits(self): Task<Result<i32, GitError>> {
+    let count = for pack in packs_of(self, false).await? |0i32| |count|
+      count + (pack.length() as i32)
+    let bits = while (count >> n) > 0 |0i32| |n| n + 1
+    let half = (bits + 1) / 2
+    if half < 7 { 7 } else { half }
+  }
+
   // Keeps an object, if it isn't there already, and gives its id.
   f write(self, kind: Kind, data: bytes): Task<Result<Oid, GitError>> {
     let id = object::id_of(self.hash, kind, data)

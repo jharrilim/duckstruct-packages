@@ -11,7 +11,7 @@ pub struct GitFailed { said: string }
 impl Error for GitFailed { f message(self) = "git ${self.said}" }
 
 // So that whoever runs the tests, and wherever, git does the same.
-let ALWAYS = [
+pub let ALWAYS = [
   "GIT_CONFIG_NOSYSTEM": "1",
   "GIT_CONFIG_GLOBAL": "/dev/null",
   "GIT_AUTHOR_NAME": "A Duck",

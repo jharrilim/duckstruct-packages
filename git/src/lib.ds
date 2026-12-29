@@ -15,3 +15,6 @@ use refspec
 use revision
 use tree
 use walk
+use date
+use mailmap
+use format

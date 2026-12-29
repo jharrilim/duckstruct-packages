@@ -1,0 +1,446 @@
+// Dates as git writes and reads them. A time is in seconds since 1970, and a zone is as it's written:
+// 130 for `+0130`. (`time::DateTime` won't do for these, as old commits have zones that make no sense.)
+use error::{ GitError }
+use object::{ Person }
+use regex::{ Regex }
+use text
+use time
+use time::{ DateTime }
+
+pub enum Style { Normal, Iso, Strict, Rfc, Short, Relative, Raw, Unix, Pattern { text: string } }
+
+// How dates are written. `local` is for the zone of whoever reads them, not of who made them.
+pub struct Look { style: Style, local: boolean = false }
+
+let DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+let MONTHS = [
+  "January",
+  "February",
+  "March",
+  "April",
+  "May",
+  "June",
+  "July",
+  "August",
+  "September",
+  "October",
+  "November",
+  "December",
+]
+
+// The look called `name`, as `--date` takes it.
+pub f named(name: string): Result<Look, GitError> {
+  let local = name.ends_with("-local")
+  let own = if local { name.slice(0, name.length() - 6) } else { name }
+  match own {
+    "default" | "normal" => Look { style: Style::Normal, local },
+    "local" => Look { style: Style::Normal, local: true },
+    "iso" | "iso8601" => Look { style: Style::Iso, local },
+    "iso-strict" | "iso8601-strict" => Look { style: Style::Strict, local },
+    "rfc" | "rfc2822" => Look { style: Style::Rfc, local },
+    "short" => Look { style: Style::Short, local },
+    "relative" => Look { style: Style::Relative, local },
+    "raw" => Look { style: Style::Raw, local },
+    "unix" => Look { style: Style::Unix, local: false },
+    _ => if name.starts_with("format:") {
+      Look { style: Style::Pattern { text: name.slice(7) } }
+    } else if name.starts_with("format-local:") {
+      Look { style: Style::Pattern { text: name.slice(13) }, local: true }
+    } else if own == "human" || name.starts_with("auto:") {
+      Result::Err(GitError::Unsupported { what: "the date format `${name}`" })?
+    } else {
+      Result::Err(GitError::Invalid { why: "unknown date format ${name}" })?
+    },
+  }
+}
+
+struct Calendar {
+  year: i64,
+  month: i32,
+  day: i32,
+  hour: i32,
+  minute: i32,
+  second: i32,
+  weekday: i32,
+}
+
+f calendar(time: i64, zone: i32): Calendar {
+  let size = if zone < 0 { -zone } else { zone }
+  let minutes = size / 100 * 60 + size % 100
+  let shifted = time + ((if zone < 0 { -minutes } else { minutes }) as i64) * 60i64
+  let day = floored(shifted, 86400i64)
+  let left = (shifted - day * 86400i64) as i32
+  // Counting years from March puts a leap day at the end of one. 400 of them are 146097 days.
+  let from = day + 719468i64
+  let era = floored(from, 146097i64)
+  let at = from - era * 146097i64
+  let year = (at - at / 1460i64 + at / 36524i64 - at / 146096i64) / 365i64
+  let of_year = at - (365i64 * year + year / 4i64 - year / 100i64)
+  let month = (5i64 * of_year + 2i64) / 153i64
+  Calendar {
+    year: year + era * 400i64 + (if month >= 10i64 { 1i64 } else { 0i64 }),
+    month: (if month < 10i64 { month + 3i64 } else { month - 9i64 }) as i32,
+    day: (of_year - (153i64 * month + 2i64) / 5i64 + 1i64) as i32,
+    hour: left / 3600,
+    minute: left % 3600 / 60,
+    second: left % 60,
+    weekday: (((day + 4i64) % 7i64 + 7i64) % 7i64) as i32,
+  }
+}
+
+f floored(a: i64, b: i64): i64 = if a >= 0i64 { a / b } else { (a - b + 1i64) / b }
+
+f two(number: i32): string = "${number}".pad_start(2, "0")
+
+// `+0130`
+f signed(zone: i32): string = if zone < 0 {
+  "-" + "${-zone}".pad_start(4, "0")
+} else {
+  "+" + "${zone}".pad_start(4, "0")
+}
+
+f with_colon(zone: string): string =
+  zone.slice(0, zone.length() - 2) + ":" + zone.slice(zone.length() - 2)
+
+f zone_of(person: Person): i32 = match text::decimal(person.zone.slice(1)) {
+  Option::Some(value) => if value > 2000000000i64 {
+    0
+  } else if person.zone.starts_with(b"-") {
+    -(value as i32)
+  } else {
+    value as i32
+  },
+  Option::None => 0,
+}
+
+// The zone we're in, at that time.
+f local_zone(time: i64): i32 {
+  let offset = DateTime::local((time as f64) * 1000).offset
+  offset / 60 * 100 + offset % 60
+}
+
+// When `person` did it. `now` is for how long ago that is.
+pub f shown(person: Person, look: Look, now: i64): Result<string, GitError> {
+  let zone = if look.local { local_zone(person.time) } else { zone_of(person) }
+  let c = calendar(person.time, zone)
+  let time = "${two(c.hour)}:${two(c.minute)}:${two(c.second)}"
+  let date = "${"${c.year}".pad_start(4, "0")}-${two(c.month)}-${two(c.day)}"
+  let (day, month) = (DAYS[c.weekday].slice(0, 3), MONTHS[c.month - 1].slice(0, 3))
+  match look.style {
+    Style::Normal => "${day} ${month} ${c.day} ${time} ${c.year}${if look.local { "" } else { " " + signed(zone) }}",
+    Style::Iso => "${date} ${time} ${signed(zone)}",
+    // (Git before 2.45 wrote `+00:00` for `Z`.)
+    Style::Strict => "${date}T${time}${if zone == 0 { "Z" } else { with_colon(signed(zone)) }}",
+    Style::Rfc => "${day}, ${c.day} ${month} ${c.year} ${time} ${signed(zone)}",
+    Style::Short => date,
+    Style::Relative => ago(person.time, now),
+    Style::Raw => "${person.time} ${signed(zone)}",
+    Style::Unix => "${person.time}",
+    Style::Pattern { text } => patterned(text, c, person.time, zone)?,
+  }
+}
+
+f patterned(pattern: string, c: Calendar, time: i64, zone: i32): Result<string, GitError> {
+  let done = for char in pattern.chars() |{ text: "", open: false }| |s| {
+    if !s.open {
+      if char == "%" { { ...s, open: true } } else { { ...s, text: s.text + char } }
+    } else {
+      let half = if c.hour % 12 == 0 { 12 } else { c.hour % 12 }
+      let made = match char {
+        "Y" => "${c.year}",
+        "y" => two((c.year % 100i64) as i32),
+        "m" => two(c.month),
+        "d" => two(c.day),
+        "e" => "${c.day}".pad_start(2, " "),
+        "H" => two(c.hour),
+        "I" => two(half),
+        "M" => two(c.minute),
+        "S" => two(c.second),
+        "p" => if c.hour < 12 { "AM" } else { "PM" },
+        "a" => DAYS[c.weekday].slice(0, 3),
+        "A" => DAYS[c.weekday],
+        "b" | "h" => MONTHS[c.month - 1].slice(0, 3),
+        "B" => MONTHS[c.month - 1],
+        "F" => "${c.year}-${two(c.month)}-${two(c.day)}",
+        "T" => "${two(c.hour)}:${two(c.minute)}:${two(c.second)}",
+        "R" => "${two(c.hour)}:${two(c.minute)}",
+        "D" => "${two(c.month)}/${two(c.day)}/${two((c.year % 100i64) as i32)}",
+        "s" => "${time}",
+        "z" => signed(zone),
+        "w" => "${c.weekday}",
+        "u" => "${if c.weekday == 0 { 7 } else { c.weekday }}",
+        "n" => "\n",
+        "t" => "\t",
+        "%" => "%",
+        _ => Result::Err(GitError::Unsupported { what: "`%${char}` in a date's format" })?,
+      }
+      { text: s.text + made, open: false }
+    }
+  }
+  if done.open { done.text + "%" } else { done.text }
+}
+
+f ago(time: i64, now: i64): string = if time > now {
+  "in the future"
+} else {
+  let seconds = now - time
+  let minutes = (seconds + 30i64) / 60i64
+  let hours = (minutes + 30i64) / 60i64
+  let days = (hours + 12i64) / 24i64
+  if seconds < 90i64 {
+    counted(seconds, "second") + " ago"
+  } else if minutes < 90i64 {
+    counted(minutes, "minute") + " ago"
+  } else if hours < 36i64 {
+    counted(hours, "hour") + " ago"
+  } else if days < 14i64 {
+    counted(days, "day") + " ago"
+  } else if days < 70i64 {
+    counted((days + 3i64) / 7i64, "week") + " ago"
+  } else if days < 365i64 {
+    counted((days + 15i64) / 30i64, "month") + " ago"
+  } else if days < 1825i64 {
+    let months = (days * 24i64 + 365i64) / 730i64
+    let years = counted(months / 12i64, "year")
+    if months % 12i64 == 0i64 {
+      years + " ago"
+    } else {
+      "${years}, ${counted(months % 12i64, "month")} ago"
+    }
+  } else {
+    counted((days + 183i64) / 365i64, "year") + " ago"
+  }
+}
+
+f counted(count: i64, what: string): string =
+  "${count} ${what}${if count == 1i64 { "" } else { "s" }}"
+
+// The time that `text` says, as `--since` takes it: `2024-05-01`, `2024-05-01 10:00 +0200`,
+// `1700000000`, `yesterday` or `2 weeks ago`. A date alone is at this time of that day, as in git.
+// Git makes something of any text, right or not. What we can't read is an error.
+pub f parse(text: string, now: i64): Result<i64, GitError> {
+  let words = text.to_lowercase().replace(".", " ").replace("_", " ").words()
+  let wrong = GitError::Invalid { why: "`${text}` isn't a date that can be read" }
+  let number = if words.length() == 0 { Option::None } else { words[0].to_number() }
+  let whole = re"^(\d{4}-\d{1,2}-\d{1,2})(?:[ T](\d{1,2}:\d{2})(:\d{2})?(?:\.\d+)?)? *(Z|UTC|GMT|[+-]\d{2}:?\d{2})?$"
+  if words == ["now"] {
+    now
+  } else if words == ["yesterday"] {
+    now - 86400i64
+  } else if text.starts_with("@") {
+    match text.slice(1).words()[0].to_number() {
+      Option::Some(value) => value as i64,
+      Option::None => Result::Err(wrong)?,
+    }
+  } else {
+    match (whole.find(text.trim()), number) {
+      (Option::Some(found), _) => dated(found.groups, now, wrong)?,
+      (_, Option::Some(count)) => {
+        if words.length() == 1 && count > 100000000 {
+          count as i64
+        } else if words.length() == 2 || words.length() == 3 && words[2] == "ago" {
+          before(
+            now,
+            count as i64,
+            match words[1].strip_suffix("s") {
+              Option::Some(unit) => unit,
+              Option::None => words[1],
+            },
+            wrong,
+          )?
+        } else {
+          Result::Err(wrong)?
+        }
+      },
+      _ => Result::Err(wrong)?,
+    }
+  }
+}
+
+f dated(groups: [Option<string>], now: i64, wrong: GitError): Result<i64, GitError> {
+  let part = f(at: i32) = match groups[at] { Option::Some(value) => value, Option::None => "" }
+  let day = (for piece in part(0).split("-") { piece.pad_start(2, "0") }).join("-")
+  let clock = DateTime::local((now as f64) * 1000)
+  let time = if part(1) == "" {
+    "${two(clock.hour)}:${two(clock.minute)}:${two(clock.second)}"
+  } else {
+    part(1).pad_start(5, "0") + (if part(2) == "" { ":00" } else { part(2) })
+  }
+  let zone = match part(3) {
+    "" => "",
+    "Z" | "UTC" | "GMT" => "Z",
+    _ => part(3).slice(0, 3) + ":" + part(3).slice(part(3).length() - 2),
+  }
+  match DateTime::parse("${day}T${time}${zone}") {
+    Result::Ok(value) => (value.ms / 1000) as i64,
+    Result::Err(_) => Result::Err(wrong)?,
+  }
+}
+
+f before(now: i64, count: i64, unit: string, wrong: GitError): Result<i64, GitError> {
+  if count > 1000000000i64 { Result::Err(wrong)? }
+  match unit {
+    "second" => now - count,
+    "minute" => now - count * 60i64,
+    "hour" => now - count * 3600i64,
+    "day" => now - count * 86400i64,
+    "week" => now - count * 604800i64,
+    "month" => months_before(now, count, wrong)?,
+    "year" => months_before(now, count * 12i64, wrong)?,
+    _ => Result::Err(wrong)?,
+  }
+}
+
+// The same day and time, `count` months before. One that month hasn't, such as the 31st, goes on into
+// the next.
+f months_before(now: i64, count: i64, wrong: GitError): Result<i64, GitError> {
+  let clock = DateTime::local((now as f64) * 1000)
+  let months = (clock.year as i64) * 12i64 + ((clock.month - 1) as i64) - count
+  if months < 0i64 { Result::Err(wrong)? }
+  let (year, month) = ((months / 12i64) as i32, (months % 12i64) as i32 + 1)
+  match DateTime::of(year, month, 1, clock.hour, clock.minute, clock.second) {
+    Result::Ok(first) => (first.ms / 1000) as i64 + ((clock.day - 1) as i64) * 86400i64,
+    Result::Err(_) => Result::Err(wrong)?,
+  }
+}
+
+// The time now.
+pub f now(): i64 = (time::now() / 1000) as i64
+
+use fixture
+use object
+use oid::{ Hash }
+
+test "writes dates as git does" {
+  with let made = fixture::empty(Hash::Sha1).await? {
+    let tree = made.git(["write-tree"]).await?.trim()
+    // (Not `-0001`: git takes that to mean none, and leaves it out.)
+    for (time, zone) in [
+      (0i64, "+0000"),
+      (1700000000i64, "+0130"),
+      (1709210096i64, "-0800"),
+      (951782400i64, "+0545"),
+      (1078012799i64, "-0002"),
+      (4102444799i64, "+1400"),
+      (946684799i64, "-1200"),
+      (1234567890i64, "+51800"),
+      (1719792000i64, "+0090"),
+      (253402300799i64, "-0330"),
+    ] {
+      let text =
+        "tree ${tree}\nauthor A <a> ${time} ${zone}\ncommitter A <a> ${time} ${zone}\n\nx\n"
+      let id = made
+        .git(
+          ["hash-object", "-t", "commit", "-w", "--stdin", "--literally"],
+          input=text.to_bytes(),
+        ).await?
+        .trim()
+      let person = object::read_person("A <a> ${time} ${zone}".to_bytes())
+      for name in [
+        "default",
+        "iso",
+        "iso-strict",
+        "rfc",
+        "short",
+        "raw",
+        "unix",
+        "local",
+        "iso-local",
+        "format:%Y %y %m %d %e %H %I %M %S %p %a %A %b %B %F %T %R %D %z %w %u %%",
+      ] {
+        let theirs = made.git(["log", "-1", "--format=%ad", "--date=" + name, id]).await?.trim()
+        let ours = shown(person, named(name)?, 0i64)?
+        assert(
+          ours.replace("Z", "+00:00") == theirs.replace("Z", "+00:00"),
+          "${name}, ${time} ${zone}",
+        )
+      }
+    }
+  }
+}
+
+test "says how long ago as git does" {
+  with let made = fixture::empty(Hash::Sha1).await? {
+    let now = 1700000000i64
+    for past in [
+      0i64,
+      1i64,
+      89i64,
+      90i64,
+      91i64,
+      5000i64,
+      5369i64,
+      5400i64,
+      100000i64,
+      128000i64,
+      130000i64,
+      1000000i64,
+      1166400i64,
+      3000000i64,
+      6000000i64,
+      6048000i64,
+      20000000i64,
+      31500000i64,
+      31536000i64,
+      34000000i64,
+      63072000i64,
+      90000000i64,
+      157680000i64,
+      900000000i64,
+      -50i64,
+    ] {
+      let env = ["GIT_TEST_DATE_NOW": "${now}", "GIT_COMMITTER_DATE": "${now - past} +0000"]
+      let theirs = made
+        .git(
+          [
+            "-c",
+            "user.name=x",
+            "log",
+            "-1",
+            "--format=%cr",
+            made
+              .git(
+                ["commit-tree", made.git(["write-tree"]).await?.trim(), "-m", "x"],
+                env=env,
+              ).await?
+              .trim(),
+          ],
+          env=env,
+        ).await?
+        .trim()
+      assert(ago(now - past, now) == theirs, "${past}")
+    }
+  }
+}
+
+test "reads dates" {
+  let now = 1700000000i64
+  for (text, time) in [
+    ("now", now),
+    ("@1234", 1234i64),
+    ("1600000000", 1600000000i64),
+    ("yesterday", now - 86400i64),
+    ("2 weeks ago", now - 1209600i64),
+    ("3.days.ago", now - 259200i64),
+    ("1 hour", now - 3600i64),
+    ("2020-09-13T12:26:40Z", 1600000000i64),
+    ("2020-09-13 12:26:40 +0000", 1600000000i64),
+    ("2020-09-13 13:56:40 +0130", 1600000000i64),
+    ("2020-09-13 07:26 -05:00", 1599999960i64),
+  ] { assert(parse(text, now)? == time, text) }
+  for text in [
+    "",
+    "tea time",
+    "2020-13-01",
+    "5",
+    "5 ducks ago",
+    "@x",
+    "2020-09-13 25:00",
+    "2 weeks from now",
+  ] {
+    assert(parse(text, now) is Result::Err, text)
+  }
+  // Three months before the 31st of May is the 31st of February, so the 2nd or 3rd of March.
+  let may = parse("2023-05-31 12:00", now)?
+  assert(parse("3 months ago", may)? == parse("2023-03-03 12:00", now)?)
+}
