@@ -1,0 +1,6 @@
+entrypoint = "src/lib.ds"
+name = "vector-db"
+
+[target]
+backend = "llvm"
+kind = "modules"

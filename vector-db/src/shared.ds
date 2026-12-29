@@ -1,0 +1,73 @@
+// A `VectorDb` that threads share. Any number of them read it at once, and one at a time changes
+// it. Unlike a `VectorDb`, it changes in place.
+use lib::{ VectorDb }
+use index::{ Found, Kept, VectorError }
+use thread::{ shared, Shared }
+
+pub opaque struct SharedVectorDb { db: Shared<VectorDb> }
+
+impl SharedVectorDb {
+  f new(db: VectorDb): SharedVectorDb = SharedVectorDb { db: shared(db) }
+
+  // Adds a vector, or replaces the one with its id: `Ok(true)` if there was one.
+  f put(
+    self,
+    id: string,
+    vector: [f32],
+    tags: Map<string, string> = [:],
+  ): Result<boolean, VectorError> = self.db.change(f(db) = match db.put(id, vector, tags) {
+    Result::Ok(next) => (next, Result::Ok(db.contains(id))),
+    Result::Err(error) => (db, Result::Err(error)),
+  })
+
+  // Removes a vector: `true` if there was one.
+  f remove(self, id: string): boolean = self.db.change(f(db) = (db.remove(id), db.contains(id)))
+
+  f get(self, id: string): Option<Kept> = self.db.read(f(db) = db.get(id))
+
+  f length(self): i32 = self.db.read(f(db) = db.length())
+
+  f search(
+    self,
+    vector: [f32],
+    k: i32 = 10,
+    tags: Map<string, string> = [:],
+    candidates: i32 = 50,
+    exact: boolean = false,
+  ): Result<[Found], VectorError> =
+    self.db.read(f(db) = db.search(vector, k, tags, candidates, exact))
+
+  // All of it as it is now, to keep, or to save while others go on changing this one.
+  f snapshot(self): VectorDb = self.db.read(f(db) = db)
+
+  // Takes back the room of removed vectors: see `VectorDb.compact`. Others wait while it does.
+  f compact(self): boolean = self.db.change(f(db) = (db.compact(), true))
+}
+
+use thread::{ thread }
+
+test "threads add, search and remove at once" {
+  let db = SharedVectorDb::new(VectorDb::new(2))
+  let working = for t in 0..4 {
+    thread(f(stop) = for i in 0..200 |0| |missed| {
+      let id = "${t}-${i}"
+      assert(db.put(id, [1f32, i as f32], ["thread": "${t}"]) == Result::Ok(false))
+      if i >= 5 { db.remove("${t}-${i - 5}") }
+      // Its own last five, whatever the others do meanwhile: the lower, the nearer.
+      let found = match db.search([1f32, 0f32], k=1000, tags=["thread": "${t}"], exact=true) {
+        Result::Ok(value) => for one in value { one.id },
+        Result::Err(_) => [],
+      }
+      let first = if i < 5 { 0 } else { i - 4 }
+      if found == for n in first..i + 1 { "${t}-${n}" } { missed } else { missed + 1 }
+    })
+  }
+  for task in working { assert(task.await == 0) }
+  assert(db.length() == 20)
+  let before = db.snapshot()
+  assert(db.put("new", [1f32, 0f32]) == Result::Ok(false))
+  assert(db.put("new", [0f32, 1f32]) == Result::Ok(true))
+  assert(db.remove("new") && !db.remove("new"))
+  db.compact()
+  assert(before.length() == 20 && db.length() == 20)
+}
