@@ -8,6 +8,7 @@ use git::object
 use git::pathspec
 use git::pathspec::{ Pathspec }
 use git::repository::{ Repo }
+use git::status
 use git::text
 use git::untracked
 use git::untracked::{ Ignored, Look }
@@ -119,7 +120,9 @@ pub f run(
   }
   let start = for path in found |out::NOTHING| |out| line(out, "?", Option::None, path).await?
 
-  let chosen = for entry in index.entries where wanted.matches(entry.path) { entry }
+  let chosen = for entry in index.entries where status::matches(wanted, entry.path, entry.mode) {
+    entry
+  }
   let chosen = if !ignored || !(cached || stage || deleted || modified) {
     chosen
   } else {

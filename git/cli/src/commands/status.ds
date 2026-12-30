@@ -813,8 +813,12 @@ f long(
   }
   let is_dirty = changed.length() + clashes.length() > 0
   let others = all.others.files.length()
-  // A merge can be committed even if nothing's different.
-  let is_ready = staged.length() > 0 || doing.merge && clashes.length() == 0
+  // A merge can be committed even if nothing's different. (Before the first commit, git takes a conflict for
+  // something that can be, too.)
+  let is_ready =
+    staged.length() > 0
+      || doing.merge && clashes.length() == 0
+      || head is Option::None && clashes.length() > 0
   let done = if no_untracked {
     if !is_ready {
       start

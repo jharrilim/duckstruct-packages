@@ -28,7 +28,7 @@ let AS_IT_WAS = Option::None
 
 // How far to go by what the system says of a file: see `core.fileMode`, `core.symlinks`,
 // `core.trustctime` and `core.checkStat`.
-struct Trust { modes: boolean, links: boolean, changed: boolean, all: boolean }
+struct Trust { modes: boolean, links: boolean, changed: boolean, all: boolean, empty: Oid }
 
 f trust(repo: Repo): Trust {
   let config = repo.config
@@ -40,6 +40,7 @@ f trust(repo: Repo): Trust {
       Option::Some(value) => value.to_lowercase() != "minimal",
       Option::None => true,
     },
+    empty: object::id_of(repo.hash, Kind::Blob, b""),
   }
 }
 
@@ -154,6 +155,9 @@ f at_a_glance(trust: Trust, index: Index, entry: Entry, info: Option<Info>): Opt
           if entry.seen.size != 0u32 && entry.seen.size != now.size {
             // (Git goes by this even if the ends of its lines are all that's different.)
             Option::Some(Current { mode, same: false, seen: AS_IT_WAS })
+          } else if entry.seen.size == 0u32 && entry.id != trust.empty {
+            // It says to read the file: see `index::doubted`. (One that's empty now has the same size.)
+            Option::None
           } else if is_unchanged(trust, entry.seen, now) && !index.is_too_new(entry) {
             Option::Some(Current { mode, same: true, seen: AS_IT_WAS })
           } else {
@@ -294,4 +298,40 @@ pub f refreshed(index: Index, current: [Current]): Index {
     }
   }
   Index { ...index, entries }
+}
+
+use config::{ Config }
+use fixture
+use oid::{ Hash }
+
+test "a file that's written over at once is read, even if it's empty now" {
+  for check in ["default", "minimal"] {
+    with let made = fixture::empty(Hash::Sha1).await? {
+      made.git(["config", "core.checkStat", check]).await?
+      made.commit("One", "a", "quack\n").await?
+      made.commit("Two", "b", "").await?
+      let repo =
+        repository::at(made.path + "/.git", Option::Some(made.path), Config { all: [] }).await?
+      let index = index::open(repo.index, repo.hash).await?
+      let doubted = Index {
+        ...index,
+        entries: for entry in index.entries { index::doubted(entry) },
+      }
+      let are_same = f(index: Index) =
+        for current in compare(repo, made.path, index).await? { current.same }
+      assert(are_same(index).await? == [true, true] && are_same(doubted).await? == [true, true])
+      file::write(made.path + "/a", "").await?
+      assert(are_same(index).await? == [false, true] && are_same(doubted).await? == [false, true])
+      // With all else as it was, too.
+      let info = file::info(made.path + "/a").await?
+      let seen = Index {
+        ...doubted,
+        entries: for entry in doubted.entries {
+          Entry { ...entry, seen: Seen { ...index::seen(info), size: 0u32 } }
+        },
+        written: info.modified_ns + 5000000000i64,
+      }
+      assert(are_same(seen).await? == [false, true])
+    }
+  }
 }
