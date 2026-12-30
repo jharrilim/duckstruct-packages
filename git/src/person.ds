@@ -11,7 +11,12 @@ pub enum Role { Author, Committer }
 
 // With `strict`, it's an error if there's no telling who it is. That's for commits. Otherwise it's whoever is
 // at this machine.
-pub f find(config: Config, role: Role, strict: boolean = true): Result<Person, GitError> {
+pub f find(
+  config: Config,
+  role: Role,
+  strict: boolean = true,
+  is_now: boolean = false,
+): Result<Person, GitError> {
   let who = match role { Role::Author => "author", Role::Committer => "committer" }
   let env = f(name: string) = os::env("GIT_${who.to_uppercase()}_${name}")
   let set = f(name: string): Option<string> = match config.get("${who}.${name}") {
@@ -53,7 +58,7 @@ pub f find(config: Config, role: Role, strict: boolean = true): Result<Person, G
   if strict && plain == "" {
     fail(GitError::Invalid { why: "name consists only of disallowed characters: ${name}" })?
   }
-  let given = match env("DATE") { Option::Some(value) => value, Option::None => "" }
+  let given = match env("DATE") { Option::Some(value) where !is_now => value, _ => "" }
   let (time, zone) = if given == "" {
     let now = date::now()
     (now, DateTime::local((now as f64) * 1000).offset)

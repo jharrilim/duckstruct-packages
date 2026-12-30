@@ -162,6 +162,7 @@ pub f run(
           let from = head::find(repo).await?
           reset::files(repo, top, from, from.commit, How::Hard).await?
           head::end(repo).await?
+          settled(job).await?
           rest(job).await?
         },
         "abort" => take_back(job).await?,
@@ -198,7 +199,6 @@ f put_aside(repo: Repo): Task<Result<Option<Oid>, GitError>> =
 f end(repo: Repo, top: string): Task<Result<boolean, GitError>> {
   let put = put_aside(repo).await?
   rebase::forget(repo).await?
-  io_if_there(file::remove(repo.folder + "/REBASE_HEAD").await)?
   match put {
     Option::Some(id) => aside::bring_back(repo, top, id, say).await?,
     Option::None => true,
@@ -206,7 +206,7 @@ f end(repo: Repo, top: string): Task<Result<boolean, GitError>> {
 }
 
 f commit_named(repo: Repo, name: string): Task<Result<Option<Oid>, GitError>> =
-  match revision::find_start(repo, if name == "-" { "@{-1}" } else { name }).await? {
+  match revision::find_start(repo, name).await? {
     Option::Some(id) => revision::peel(repo.store, id, Option::Some(Kind::Commit)).await?,
     Option::None => Option::None,
   }
@@ -216,7 +216,7 @@ struct Aim {
   name: string,
   onto: Oid,
   upstream: Option<Oid>,
-  below: Option<Oid>, // those that lead to this one aren't ours, either
+  below: Option<Oid> = Option::None, // those that lead to this one aren't ours, either
   empty: Option<Oid>,
 }
 
@@ -231,13 +231,18 @@ f begin(
     given.on(on) && !args::is_last(args, off, on, short=short)
   let is_on = f(name: string, setting: boolean): boolean =
     if given.on(name) || given.on("no-" + name) { last(name, "no-" + name, "\0") } else { setting }
-  let words = given.rest()
+  let said = given.rest()
+  let words = if said.length() > 0 && said[0] == "-" && !given.on("root") {
+    ["@{-1}"] + said.slice(1)
+  } else {
+    said
+  }
   let (is_root, keeps_base) = (given.on("root"), given.on("keep-base"))
-  let clash = f(one: string, other: string) =
-    bad("options '${one}' and '${other}' cannot be used together")?
-  if keeps_base && given.get("onto") != "" { clash("--keep-base", "--onto") }
-  if keeps_base && is_root { clash("--keep-base", "--root") }
-  if is_root && given.on("fork-point") { clash("--root", "--fork-point") }
+  let clash = f(one: string, other: string): Result<boolean, GitError> =
+    bad("options '${one}' and '${other}' cannot be used together")
+  if keeps_base && given.get("onto") != "" { clash("--keep-base", "--onto")? }
+  if keeps_base && is_root { clash("--keep-base", "--root")? }
+  if is_root && given.on("fork-point") { clash("--root", "--fork-point")? }
   if words.length() > (if is_root { 1 } else { 2 }) {
     Result::Err(Usage { why: "rebase takes a branch to go on top of, and one to go there" })?
   }
@@ -256,11 +261,16 @@ f begin(
     })?
   }
   let empty = given.get("empty")
-  if !["", "drop", "keep", "ask"].contains(empty) {
+  if args.any(f(arg) = arg == "--empty" || arg.starts_with("--empty="))
+    && !["drop", "keep", "ask"].contains(empty) {
     bad("unrecognized empty type '${empty}'; valid values are \"drop\", \"keep\", and \"ask\".")?
   }
 
   let on = head::find(repo).await?
+  // (It's the first that git looks for.)
+  if !is_root && words.length() > 0 && commit_named(repo, words[0]).await? is Option::None {
+    bad("invalid upstream '${words[0]}'")?
+  }
   // The branch to go to first, if one is named.
   let named = if is_root { words.slice(0) } else { words.slice(1) }
   let from = if named.length() == 0 {
@@ -291,7 +301,7 @@ f begin(
         Option::Some(id) => id,
         Option::None => bad("Could not resolve HEAD to a commit")?,
       }
-      let aim = aimed(repo, given, args, words, follows, id).await?
+      let aim = aimed(repo, given, args, words, follows, from.branch, id).await?
       let is_forced =
         last("force-rebase", "ff", "f")
           || last("no-ff", "ff", "\0")
@@ -300,6 +310,11 @@ f begin(
           || given.on("reset-author-date")
           || given.on("ignore-date")
       let loudness = args::loudness(given, args)
+      let options = given.all("strategy-option") + (if given.on("ignore-whitespace") {
+        ["ignore-space-change"]
+      } else {
+        []
+      })
       let order = Order {
         branch: from.branch,
         from: id,
@@ -311,17 +326,14 @@ f begin(
         renews_dates: given.on("reset-author-date") || given.on("ignore-date"),
         drops: empty == "" || empty == "drop",
         keeps_all: empty == "keep",
-        strategy,
-        options: given.all("strategy-option") + (if given.on("ignore-whitespace") {
-          ["ignore-space-change"]
-        } else {
-          []
-        }),
+        strategy: if options.length() > 0 { "ort" } else { strategy },
+        options,
         empty: aim.empty,
       }
       let job = Job { setup, repo, top, order, goes_on: !is_forced }
+      merged::with_options(merge::look_of(repo.config, b"HEAD", b"")?, order.options)?
       if is_on("autostash", repo.config.is_on("rebase.autostash", false)) {
-        io(file::make_folder(rebase::folder_of(repo)).await)?
+        is_solved(repo).await?
         aside::put(
           repo,
           top,
@@ -338,7 +350,9 @@ f begin(
           Option::Some(upstream) => rebase::is_on(repo, id, aim.onto, upstream, aim.below).await?,
           Option::None => false,
         }
-        let who = if from.branch == "" {
+        let who = if named.length() > 0 {
+          "Current branch ${named[0]}"
+        } else if from.branch == "" {
           "HEAD"
         } else {
           "Current branch ${from.branch.slice("refs/heads/".length())}"
@@ -346,6 +360,9 @@ f begin(
         let told = f(line: string): Result<Out, ProcessError> =
           if order.quiet { out::NOTHING } else { out::NOTHING.line(line)?.flush()? }
         if is_there && !is_forced {
+          for name in ["REBASE_HEAD", "AUTO_MERGE"] {
+            io_if_there(file::remove("${repo.folder}/${name}").await)?
+          }
           let is_fine = named.length() == 0 || gone_to(job, on, from, named[0]).await?
           if is_fine { told("${who} is up to date.")? }
           end(repo, top).await?
@@ -362,12 +379,13 @@ f begin(
             }
             let env = setup.env()?
             if hooks::run(repo, "pre-rebase", args=[first] + named, env=env).await?.failed() {
+              // (git leaves what was put aside where it is.)
+              end(repo, top).await?
               bad("The pre-rebase hook refused to rebase.")?
             }
           }
-          let shows =
-            order.verbose || is_on("stat", repo.config.is_on("rebase.stat", false)) && !order.quiet
-          if shows { show_news(job, aim.onto, id).await? }
+          let shows = has_stat(args, repo.config.is_on("rebase.stat", false))
+          if shows { show_news(job, aim.onto, id).await?.flush()? }
           let takes_all = if given.on("reapply-cherry-picks")
             || given.on("no-reapply-cherry-picks") {
             last("reapply-cherry-picks", "no-reapply-cherry-picks", "\0")
@@ -382,6 +400,43 @@ f begin(
       }
     },
   }
+}
+
+// Fails if there's something left to solve: it couldn't be put aside.
+f is_solved(repo: Repo): Task<Result<boolean, GitError | ProcessError>> {
+  let { entries } = index::open(repo.index, repo.hash).await?
+  let clashes = for entry in entries where entry.stage > 0 { entry }
+  if clashes.length() == 0 {
+    true
+  } else {
+    let paths = (for entry in clashes { entry.path }).distinct()
+    let out = for path in paths |out::NOTHING| |out| out.put(path + b": needs merge\n")?
+    out.flush()?
+    for entry in clashes { say("${entry.path.to_text_lossy()}: unmerged (${entry.id})") }
+    say("Cannot save the current index state")
+    bad("Cannot autostash")?
+  }
+}
+
+// Whether to show how much changed in the other branch: `-v` says so, too, and `-q` that it isn't to.
+f has_stat(
+  args: [string],
+  setting: boolean,
+): boolean = for arg in args |setting| |is_on| match arg {
+  "--stat" | "--verbose" => true,
+  "--no-stat" | "--quiet" => false,
+  _ => if arg.starts_with("--")
+    || !arg.starts_with("-")
+    || arg.starts_with("-X")
+    || arg.starts_with("-s") {
+    is_on
+  } else {
+    for letter in arg.split("") |is_on| |is_on| match letter {
+      "v" => true,
+      "n" | "q" => false,
+      _ => is_on,
+    }
+  },
 }
 
 // The ref that the branch we're on follows.
@@ -413,6 +468,7 @@ f aimed(
   args: [string],
   words: [string],
   follows: Option<string>,
+  branch: string,
   from: Oid,
 ): Task<Result<Aim, GitError>> {
   let onto = given.get("onto")
@@ -422,7 +478,6 @@ f aimed(
     if is_root { "" }
     else if words.length() > 0 { words[0] }
     else { match follows { Option::Some(name) => name, Option::None => "" } }
-  let name = if name == "-" { "@{-1}" } else { name }
   let upstream = if is_root {
     nothing
   } else {
@@ -436,26 +491,22 @@ f aimed(
   } else {
     !is_root && words.length() == 0 && repo.config.is_on("rebase.forkpoint", true)
   }
-  let below = if looks_back {
-    match revision::find_ref(repo, name).await? {
-      Option::Some(ref) => rebase::left_at(repo, ref.name, from).await?,
-      Option::None => nothing,
-    }
-  } else {
-    nothing
-  }
   let parted = f(one: Oid, other: Oid, what: string): Task<Result<Oid, GitError>> {
     let bases = merge::bases(repo, [one], other).await?
     if bases.length() != 1 { bad("'${what}': need exactly one merge base")? }
     bases[0]
   }
-  match upstream {
+  let aim = match upstream {
     Option::Some(id) where given.on("keep-base") => {
       let bases = merge::bases(repo, [id], from).await?
       if bases.length() != 1 { bad("'${name}': need exactly one merge base with branch")? }
-      Aim { name: bases[0].hex(), onto: bases[0], upstream, below, empty: nothing }
+      let own = match branch.strip_prefix("refs/heads/") {
+        Option::Some(own) => own,
+        Option::None => "HEAD",
+      }
+      Aim { name: "${name}...${own}", onto: bases[0], upstream, empty: nothing }
     },
-    Option::Some(id) where onto == "" => Aim { name, onto: id, upstream, below, empty: nothing },
+    Option::Some(id) where onto == "" => Aim { name, onto: id, upstream, empty: nothing },
     _ => if onto == "" {
       // (It stands for nothing at all: the first commit is to have no parent.)
       let who = person::find(repo.config, Role::Committer)?
@@ -466,7 +517,7 @@ f aimed(
         committer: who,
         message: b"",
       }).await?
-      Aim { name: id.hex(), onto: id, upstream, below, empty: Option::Some(id) }
+      Aim { name: id.hex(), onto: id, upstream, empty: Option::Some(id) }
     } else {
       let dots = onto.index_of("...")
       let side = f(text: string): Task<Result<Oid, GitError>> =
@@ -479,9 +530,18 @@ f aimed(
       } else {
         side(onto).await?
       }
-      Aim { name: onto, onto: id, upstream, below, empty: nothing }
+      Aim { name: onto, onto: id, upstream, empty: nothing }
     },
   }
+  let below = if looks_back {
+    match revision::find_ref(repo, name).await? {
+      Option::Some(ref) => rebase::left_at(repo, ref.name, from).await?,
+      Option::None => bad("No such ref: '${name}'")?,
+    }
+  } else {
+    nothing
+  }
+  Aim { ...aim, below }
 }
 
 // How much changed in the other branch since ours left it.
@@ -549,15 +609,15 @@ f listed(
   let { repo, top, order } = job
   let upstream = match aim.upstream { Option::Some(id) => id, Option::None => aim.onto }
   let { ids, had } = rebase::chosen(repo, top, order.from, upstream, aim.below, takes_all).await?
-  if had.length() > 0 && !order.quiet {
+  if !order.quiet {
     for id in had {
       let short = repo.store.short(id, repo.digits).await?
       say("warning: skipped previously applied commit ${short}")
     }
-    if repo.config.is_on("advice.skippedcherrypicks", true) {
-      say("hint: use --reapply-cherry-picks to include skipped commits")
-      say("hint: Disable this message with \"git config advice.skippedCherryPicks false\"")
-    }
+  }
+  if had.length() > 0 && repo.config.is_on("advice.skippedcherrypicks", true) {
+    say("hint: use --reapply-cherry-picks to include skipped commits")
+    say("hint: Disable this message with \"git config advice.skippedCherryPicks false\"")
   }
   let steps = (for id in ids {
     let commit = object::read_commit(repo.store.read_kind(id, Kind::Commit).await?, repo.hash)?
@@ -585,15 +645,17 @@ f start(
     count: 0i32,
     at: aim.onto,
     is_done: false,
-  }| |s| if steps[s.count].word != "pick" {
-    { ...s, is_done: true }
-  } else {
-    let one = picked(job, steps[s.count]).await?
-    if one.from == Option::Some(s.at) {
-      { ...s, count: s.count + 1, at: one.id }
-    } else {
-      { ...s, is_done: true }
-    }
+  }| |s| match steps[s.count].word {
+    "noop" => { ...s, count: s.count + 1 },
+    "pick" => {
+      let one = picked(job, steps[s.count]).await?
+      if one.from == Option::Some(s.at) {
+        { ...s, count: s.count + 1, at: one.id }
+      } else {
+        { ...s, is_done: true }
+      }
+    },
+    _ => { ...s, is_done: true },
   }
   for i in 0..ready.count { rebase::note(repo, steps[i], i + 1).await? }
   rebase::keep(repo, steps.slice(ready.count)).await?
@@ -616,13 +678,20 @@ f start(
 f picked(job: Job, step: Step): Task<Result<Picked, GitError>> =
   pick::picked(job.repo, revision::resolve_commit(job.repo, step.name).await?).await?
 
+// How many steps there are in all, which is noted.
+f counted(repo: Repo): Task<Result<i32, GitError>> {
+  let done = rebase::steps(repo, file="done").await?.length()
+  let total = done + rebase::steps(repo).await?.length()
+  rebase::write(repo, "end", "${total}\n".to_bytes()).await?
+  total
+}
+
 // Does what's left, until something has to be solved.
 f rest(job: Job): Task<Result<i32, GitError | FlagError | ProcessError | Usage>> {
   let { repo, order } = job
   let steps = rebase::steps(repo).await?
-  let before = rebase::steps(repo, file="done").await?.length()
-  let total = before + steps.length()
-  rebase::write(repo, "end", "${total}\n".to_bytes()).await?
+  let total = counted(repo).await?
+  let before = total - steps.length()
   let status = for i in 0..steps.length() |0i32| |status| if status != 0 {
     status
   } else {
@@ -695,29 +764,35 @@ f one(job: Job, steps: [Step]): Task<Result<i32, GitError | FlagError | ProcessE
     if went.refused != checkout::NOTHING {
       again(job, steps, one, going::in_the_way(went.refused, "merge", "merge")).await?
     } else {
-      merged::told(done, say, out::NOTHING)?.flush()?
+      if !done.is_clean { merged::told(done, say, out::NOTHING)?.flush()? }
       going::say_left(went.left)?
-      let paths = (for entry in done.conflicts { entry.path }).distinct()
-      let text = if done.is_clean { text } else { text + b"\n" + landing::listed(paths, "#") }
+      let cleanup = repo.config.get("commit.cleanup")
+      let how = match cleanup {
+        Option::Some(mode) => picks::cleanup_in(mode),
+        Option::None => if order.signs { Cleanup::Whitespace } else { Cleanup::Verbatim },
+      }
+      let text = if done.is_clean { text } else { picks::with_clashes(text, done, how) }
       io(file::write_bytes(repo.folder + "/MERGE_MSG", text).await)?
       let is_new = done.tree != now
       let was_empty = pick::is_empty(repo, one).await?
       if !done.is_clean {
-        stop(job, one, text).await?
+        stop(job, one, done.is_clean).await?
         1
       } else if !is_new && !was_empty && order.drops {
         say("dropping ${one.id} ${one.title().to_text_lossy()} -- patch contents already upstream")
-        io_if_there(file::remove(repo.folder + "/MERGE_MSG").await)?
+        for name in ["MERGE_MSG", "AUTO_MERGE"] {
+          io_if_there(file::remove("${repo.folder}/${name}").await)?
+        }
         noted(job, one.id).await?
         0
       } else if !is_new && !was_empty && !order.keeps_all {
         pick::wait_for(repo, Action::Pick, one.id).await?
         io(file::write(repo.folder + "/REBASE_HEAD", "${one.id}\n").await)?
         commit_by_hand(
-          Setup { ...setup, acts: reason(setup, "pick") },
+          Setup { ...setup, acts: reason(setup, "pick"), aside: true },
           ["-n", "-F", repo.folder + "/MERGE_MSG", "--no-edit", "--allow-empty-message"],
         ).await?
-        stop(job, one, text).await?
+        stop(job, one, done.is_clean).await?
         1
       } else {
         let made = picks::committed(
@@ -726,7 +801,7 @@ f one(job: Job, steps: [Step]): Task<Result<i32, GitError | FlagError | ProcessE
           Made {
             tree: done.tree,
             parents: match on.commit { Option::Some(id) where !is_first => [id], _ => [] },
-            author: author_of(order, one.commit.author, committer),
+            author: author_of(repo, order, one.commit.author)?,
             committer: if order.keeps_dates {
               let { time, offset, zone } = one.commit.author
               Person { ...committer, time, offset, zone }
@@ -734,10 +809,7 @@ f one(job: Job, steps: [Step]): Task<Result<i32, GitError | FlagError | ProcessE
               committer
             },
             text,
-            how: match repo.config.get("commit.cleanup") {
-              Option::Some(mode) => picks::cleanup_in(mode),
-              Option::None => if order.signs { Cleanup::Whitespace } else { Cleanup::Verbatim },
-            },
+            how,
           },
           reason(setup, "pick"),
         ).await?
@@ -748,9 +820,8 @@ f one(job: Job, steps: [Step]): Task<Result<i32, GitError | FlagError | ProcessE
             0
           },
           Option::None => {
-            say("error: 'prepare-commit-msg' hook failed")
-            stop(job, one, text).await?
-            1
+            io(file::write(repo.folder + "/CHERRY_PICK_HEAD", "${one.id}\n").await)?
+            again(job, steps, one, b"error: 'prepare-commit-msg' hook failed").await?
           },
         }
       }
@@ -758,17 +829,28 @@ f one(job: Job, steps: [Step]): Task<Result<i32, GitError | FlagError | ProcessE
   }
 }
 
-f author_of(order: Order, author: Person, now: Person): Person = if order.renews_dates {
-  let { time, offset, zone } = now
-  Person { ...author, time, offset, zone }
-} else {
-  author
-}
+f author_of(repo: Repo, order: Order, author: Person): Result<Person, GitError> =
+  if order.renews_dates {
+    let { time, offset, zone } = person::find(repo.config, Role::Author, strict=false, is_now=true)?
+    Person { ...author, time, offset, zone }
+  } else {
+    author
+  }
 
 // Notes that the commit `id` is the one we're on now.
 f noted(job: Job, id: Oid): Task<Result<boolean, GitError>> =
   match head::find(job.repo).await?.commit {
     Option::Some(now) => rebase::note_new(job.repo, id, now).await?,
+    Option::None => false,
+  }
+
+// Notes that the commit it stopped at has become the one we're on now.
+f settled(job: Job): Task<Result<boolean, GitError>> =
+  match rebase::read(job.repo, "stopped-sha").await? {
+    Option::Some(data) => match Oid::read(text::trimmed(data), job.repo.hash) {
+      Option::Some(id) => noted(job, id).await?,
+      Option::None => false,
+    },
     Option::None => false,
   }
 
@@ -781,13 +863,14 @@ f again(
 ): Task<Result<i32, GitError | ProcessError>> {
   say(why.to_text_lossy())
   say(RETRY.replace("%", steps[0].line.to_text_lossy()))
+  io(file::write(job.repo.folder + "/REBASE_HEAD", "${one.id}\n").await)?
   rebase::keep(job.repo, steps).await?
   rebase::keep_author(job.repo, one.commit.author).await?
   1
 }
 
 // Leaves the commit for someone to solve what's in the way of it.
-f stop(job: Job, one: Picked, text: bytes): Task<Result<boolean, GitError | ProcessError>> {
+f stop(job: Job, one: Picked, is_clean: boolean): Task<Result<boolean, GitError | ProcessError>> {
   let { repo, top } = job
   let what = "${one.short}... ${one.title().to_text_lossy()}"
   let own = pick::words_of(repo, Action::Pick, one, Words {}).await?
@@ -804,7 +887,7 @@ f stop(job: Job, one: Picked, text: bytes): Task<Result<boolean, GitError | Proc
   let patch = for pair in pairs |b""| |all| all + show::text_of(source, pair, Manner {}).await?
   rebase::write(repo, "patch", patch).await?
   io(file::write(repo.folder + "/REBASE_HEAD", "${one.id}\n").await)?
-  if index::open(repo.index, repo.hash).await?.conflicts().length() > 0 {
+  if !is_clean {
     say("error: could not apply ${what}")
     say("hint: Resolve all conflicts manually, mark them as resolved with
 hint: \"git add/rm <conflicted_files>\", then run \"git rebase --continue\".
@@ -815,11 +898,26 @@ hint: To abort and get back to the state before \"git rebase\", run \"git rebase
   true
 }
 
+let STAGED = "error: you have staged changes in your working tree
+If these changes are meant to be squashed into the previous commit, run:
+
+  git commit --amend 
+
+If they are meant to go into a new commit, run:
+
+  git commit 
+
+In both cases, once you're done, continue with:
+
+  git rebase --continue
+"
+
 let UNSOLVED = "You must edit all merge conflicts and then\nmark them as resolved using git add"
 
 // Commits what was solved, and does the rest.
 f go_on(job: Job): Task<Result<i32, GitError | FlagError | ProcessError | Usage>> {
   let { setup, repo, top, order } = job
+  counted(repo).await?
   let head = head::find(repo).await?
   let tree = match head.commit {
     Option::Some(id) => Option::Some(checkout::tree_of(repo, id).await?),
@@ -833,14 +931,17 @@ f go_on(job: Job): Task<Result<i32, GitError | FlagError | ProcessError | Usage>
     out.line(UNSOLVED)?.flush()?
     1
   } else {
-    let stopped = match rebase::read(repo, "stopped-sha").await? {
-      Option::Some(data) => Oid::read(text::trimmed(data), repo.hash),
-      Option::None => Option::None,
-    }
-    let status = if !rows.any(f(row) = row.staged is Option::Some) {
+    let is_staged = rows.any(f(row) = row.staged is Option::Some)
+    let status = if !is_staged {
       0
+    } else if !file::exists(rebase::folder_of(repo) + "/message").await {
+      say(STAGED)
+      1
     } else {
-      let author = rebase::author(repo).await?
+      let author = match rebase::author(repo).await? {
+        Option::Some(author) => Option::Some(author_of(repo, order, author)?),
+        Option::None => Option::None,
+      }
       let path = rebase::folder_of(repo) + "/message"
       let own = Setup {
         ...setup,
@@ -853,13 +954,15 @@ f go_on(job: Job): Task<Result<i32, GitError | FlagError | ProcessError | Usage>
       commit_by_hand(own, args + message).await?
     }
     if status != 0 {
-      say("error: could not commit staged changes.")
+      if file::exists(rebase::folder_of(repo) + "/message").await {
+        say("error: could not commit staged changes.")
+      }
       1
     } else {
       for name in ["CHERRY_PICK_HEAD", "MERGE_MSG"] {
         io_if_there(file::remove("${repo.folder}/${name}").await)?
       }
-      match stopped { Option::Some(id) => noted(job, id).await?, Option::None => true }
+      settled(job).await?
       rest(job).await?
     }
   }
@@ -898,7 +1001,13 @@ f finish(job: Job): Task<Result<i32, GitError | FlagError | ProcessError | Usage
   end(repo, top).await?
   if !order.quiet {
     let name = if order.branch == "" { "detached HEAD" } else { order.branch }
-    let clear = if out::is_dumb() { "\r" + " ".repeat(80) + "\r" } else { "\r\x1b[K" }
+    let clear = if order.verbose {
+      ""
+    } else if out::is_dumb() {
+      "\r" + " ".repeat(80) + "\r"
+    } else {
+      "\r\x1b[K"
+    }
     os::stderr().write_bytes("${clear}Successfully rebased and updated ${name}.\n".to_bytes())?
   }
   0
@@ -915,6 +1024,7 @@ f take_back(job: Job): Task<Result<i32, GitError | FlagError | ProcessError | Us
   }
   moved(repo, target, order.from, "${reason(setup, "abort")}: returning to ${name}").await?
   head::end(repo).await?
+  io_if_there(file::remove(repo.folder + "/REBASE_HEAD").await)?
   end(repo, top).await?
   0
 }

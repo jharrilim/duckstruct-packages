@@ -11,6 +11,7 @@ use git::index
 use git::index::{ Index }
 use git::merge
 use git::merge::landing
+use git::merge::trees::{ Merged }
 use git::message
 use git::message::{ Cleanup }
 use git::oid::{ Oid }
@@ -113,13 +114,7 @@ pub f one(job: Job, id: Oid): Task<Result<i32, GitError | FlagError | ProcessErr
     let text = if done.is_clean {
       text
     } else {
-      let paths = (for entry in done.conflicts { entry.path }).distinct()
-      let cut = if cleanup_in(order.cleanup) is Cleanup::Scissors {
-        b"\n" + message::cut("#").to_bytes() + b"#"
-      } else {
-        b""
-      }
-      text + cut + b"\n" + landing::listed(paths, "#")
+      with_clashes(text, done, cleanup_in(order.cleanup))
     }
     io(file::write_bytes(repo.folder + "/MERGE_MSG", text).await)?
     // (That's what they each have in git.)
@@ -190,6 +185,17 @@ hint: run \"git ${name} --abort\".")
     say("hint: after resolving the conflicts, mark the corrected paths
 hint: with 'git add <paths>' or 'git rm <paths>'")
   }
+}
+
+// The message `text` with the files that have conflicts below it.
+pub f with_clashes(text: bytes, done: Merged, how: Cleanup): bytes {
+  let paths = (for entry in done.conflicts { entry.path }).distinct()
+  let cut = if how is Cleanup::Scissors {
+    b"\n" + message::cut("#").to_bytes() + b"#"
+  } else {
+    b""
+  }
+  text + cut + b"\n" + landing::listed(paths, "#")
 }
 
 // What's done to the messages, as `commit.cleanup` has it. It's nothing if that isn't said.

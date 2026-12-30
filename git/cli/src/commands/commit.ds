@@ -24,6 +24,7 @@ use git::object::{ Commit, Header, Kind, Person }
 use git::oid::{ Oid }
 use git::pathspec
 use git::person
+use git::rebase
 use git::person::{ Role }
 use git::repository::{ Repo }
 use git::revision
@@ -460,13 +461,25 @@ f make(
       }
       io(file::write_bytes(path, text + more).await)?
       if !differs(tree) && !(under is Under::Merge) && !order.may_be_empty && !is_merge {
-        status::shown(
+        let about = status::shown(
           setup,
           ["--long"] + untracked(given) + for _ in 0..order.verbose { "-v" },
           telling,
-        ).await?.flush()?
+        ).await?
+        let is_rebasing = rebase::is_there(repo).await
+        let empty = if is_rebasing {
+          EMPTY_PICK.replace("cherry-pick --", "rebase --")
+        } else {
+          EMPTY_PICK
+        }
+        if setup.aside {
+          if under is Under::Pick { os::eprint(empty) }
+          os::stderr().write_bytes(about.held)?
+        } else {
+          about.flush()?
+          if under is Under::Pick { os::eprint(empty) }
+        }
         if order.amends { os::eprint(EMPTY_AMEND) }
-        if under is Under::Pick { os::eprint(EMPTY_PICK) }
         1
       } else {
         if hook("prepare-commit-msg", [near(repo, path)] + written.source).await?.failed() {
@@ -522,7 +535,7 @@ f make(
                 extra,
               }).await?
               let line = message.slice(0, text::line_end(message, 0)).to_text_lossy()
-              head::advance(repo, head, id, "${why}: ${line}").await?
+              head::advance(repo, head, id, "${why}: ${line}", by=Option::Some(committer)).await?
               let aside = head::put_aside(repo).await?
               if aside is Option::Some {
                 io(file::remove(repo.folder + "/MERGE_AUTOSTASH").await)?

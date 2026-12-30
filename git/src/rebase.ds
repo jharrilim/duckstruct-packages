@@ -170,11 +170,14 @@ pub f begin(repo: Repo, order: Order, steps: [Step]): Task<Result<boolean, GitEr
   on("drop_redundant_commits", order.drops).await?
   on("keep_redundant_commits", order.keeps_all).await?
   say("strategy", order.strategy != "", order.strategy + "\n").await?
-  let options = (for option in order.options { " --" + quoted(option) }).join("")
-  say("strategy_opts", options != "", options).await?
+  let options = (for option in order.options {
+    let safe = option.replace("\\", "\\\\").replace("\"", "\\\"")
+    "\"${safe}\""
+  }).join(" ")
+  say("strategy_opts", options != "", options + "\n").await?
   on("no-reschedule-failed-exec", true).await?
   match order.empty {
-    Option::Some(id) => write(repo, "squash-onto", id.hex().to_bytes()).await?,
+    Option::Some(id) => write(repo, "squash-onto", "${id}\n".to_bytes()).await?,
     Option::None => true,
   }
   keep(repo, steps).await?
@@ -192,6 +195,21 @@ f unquoted(text: string): string {
     if i % 2 == 1 { all[i] } else { all[i].replace("\\", "'") }
   }).join("")
 }
+
+// `"one" "two"`, as they're kept.
+f options_in(data: bytes): [string] = (while !s.is_done |{
+  at: 0i32,
+  out: [],
+  is_done: false,
+}| |s| match text::unquoted(data.slice(s.at)) {
+  Option::Some((option, size)) => {
+    ...s,
+    at: s.at + size + 1,
+    out: s.out.push(option.to_text_lossy()),
+    is_done: s.at + size + 1 >= data.length(),
+  },
+  Option::None => { ...s, is_done: true },
+}).out
 
 pub f order(repo: Repo): Task<Result<Order, GitError>> {
   let id = f(name: string): Task<Result<Oid, GitError>> =
@@ -218,7 +236,7 @@ pub f order(repo: Repo): Task<Result<Order, GitError>> {
     drops,
     keeps_all: on("keep_redundant_commits").await,
     strategy: line_in(repo, "strategy").await?,
-    options: for part in options.split(" --") where part.trim() != "" { unquoted(part) },
+    options: options_in(options.to_bytes()),
     empty: Oid::parse(line_in(repo, "squash-onto").await?, repo.hash),
   }
 }

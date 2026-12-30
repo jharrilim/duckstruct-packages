@@ -8,6 +8,7 @@ use history::{ Choice, History }
 use object::{ Kind }
 use oid::{ Oid }
 use os
+use object::{ Person }
 use person
 use person::{ Role }
 use refs
@@ -133,10 +134,20 @@ pub f move(
 
 // Has the branch that HEAD is on, or HEAD alone if it's on none, go to `to`. `why` is for its log. It's an error if it
 // isn't where `from` says any more.
-pub f advance(repo: Repo, from: Head, to: Oid, why: string): Task<Result<boolean, GitError>> {
+// (`by` is who did it, and when, if that's not now.)
+pub f advance(
+  repo: Repo,
+  from: Head,
+  to: Oid,
+  why: string,
+  by: Option<Person> = Option::None,
+): Task<Result<boolean, GitError>> {
   let name = if from.branch == "" { "HEAD" } else { from.branch }
   let note = Note {
-    by: person::find(repo.config, Role::Committer, strict=false)?,
+    by: match by {
+      Option::Some(by) => by,
+      Option::None => person::find(repo.config, Role::Committer, strict=false)?,
+    },
     why,
     begins: refs::is_logged(repo.config, name),
   }

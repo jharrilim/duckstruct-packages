@@ -16,6 +16,7 @@ pub struct Setup {
   acts: string = "", // the command that a commit is made for, for the log to say, if that isn't `commit`
   author: Option<Person> = Option::None, // who that commit is by, if it isn't by whoever makes it
   dates: boolean = false, // whether its other date is to be the author's, too
+  aside: boolean = false, // whether what's said of it is to be said where errors are
   only_needed: boolean = false, // not to write what isn't asked for, such as an index that's only fresher
 }
 
