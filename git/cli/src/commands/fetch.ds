@@ -9,7 +9,7 @@ use git::remote::{ Fetched, Order, Outcome, Tags, Updated }
 use git::remote::address
 use git::repository::{ Repo }
 use os
-use root::src::args::{ Usage, loudness }
+use root::src::args::{ Usage, has_short, loudness }
 use root::src::ask
 use root::src::heard
 use root::src::setup::{ Setup }
@@ -143,8 +143,7 @@ pub f fetched(
 // neither.
 f last_of(args: [string], yes: (string, string), no: (string, string)): Option<boolean> {
   let is_one = f(arg: string, (long, short): (string, string)) =
-    arg == "--" + long
-      || short != "" && arg.starts_with("-") && !arg.starts_with("--") && arg.contains(short)
+    arg == "--" + long || short != "" && has_short(arg, short)
   for arg in args.take_while(f(arg) = arg != "--") |Option::None| |last| if is_one(arg, yes) {
     Option::Some(true)
   } else if is_one(arg, no) {
@@ -164,7 +163,7 @@ pub f specs_in(names: [string]): Result<[Refspec], Usage | GitError> {
   } else {
     { ...s, all: s.all.push(Refspec::parse(name)) }
   }
-  if done.is_tag { Result::Err(Usage { why: "you need to specify a tag name" })? }
+  if done.is_tag { Result::Err(GitError::Invalid { why: "you need to specify a tag name" })? }
   for spec in done.all where !is_valid(spec.from) || !is_valid(spec.to) {
     let to = if spec.to == "" { "" } else { ":${spec.to}" }
     Result::Err(GitError::Invalid { why: "invalid refspec '${spec.from}${to}'" })?
@@ -395,7 +394,7 @@ test "fetches what git does, and notes it as git does" {
 test "goes by the last of two opposite flags" {
   let tags = f(args: string) = last_of(args.split(" "), ("tags", "t"), ("no-tags", "n"))
   assert(tags("--no-tags -qt origin") == Option::Some(true) && tags("-t -n") == Option::Some(false))
-  assert(tags("origin --prune -- -t") is Option::None)
+  assert(tags("origin --prune -- -t") is Option::None && tags("-Xtheirs") is Option::None)
 }
 
 test "says it as git does" {

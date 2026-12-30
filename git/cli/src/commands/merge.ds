@@ -470,6 +470,15 @@ f begin(
       } else {
         some.push(one)
       }
+      // (For what was fetched, the message has the one that we're at already, too.)
+      let told = if names == ["FETCH_HEAD"] && kept.contains(ours) && theirs.length() > 0 {
+        for one in all where one.commit == ours
+          || theirs.any(f(other) = other.name == one.name && other.commit == one.commit) {
+          one
+        }
+      } else {
+        theirs
+      }
       let job = Job {
         setup,
         repo,
@@ -484,7 +493,7 @@ f begin(
           how.why
         },
         how,
-        message: message_of(repo, given, head, ours, theirs, how).await?,
+        message: message_of(repo, given, head, ours, told, how).await?,
       }
       go(job, say, out).await?
     },

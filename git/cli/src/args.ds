@@ -49,14 +49,22 @@ pub f loudness(given: Parsed, args: [string]): i32 {
   }
 }
 
+// Those that take what's after them: it isn't made of other flags.
+let TAKE_MORE = ["X", "s", "S", "m", "F", "C", "c", "u", "b", "B"]
+
+// Whether the flag `short` is among those of `arg`, as `-n` is in `-qn`, and not in `-Xno-renames`.
+pub f has_short(arg: string, short: string): boolean {
+  let letters =
+    arg.slice(1).split("").take_while(f(letter) = letter == short || !TAKE_MORE.contains(letter))
+  arg.starts_with("-") && !arg.starts_with("--") && letters.contains(short)
+}
+
 // Whether of two switches that say the opposite, `--<name>` comes later than `--<other>` or `-<short>`, or is the only one.
 pub f is_last(args: [string], name: string, other: string, short: string = "\0"): boolean {
   let flags = args.take_while(f(arg) = arg != "--")
   for arg in flags |false| |is_it| if arg == "--${name}" {
     true
-  } else if arg == "--${other}"
-    || arg.starts_with("--${other}=")
-    || arg.starts_with("-") && !arg.starts_with("--") && arg.contains(short) {
+  } else if arg == "--${other}" || arg.starts_with("--${other}=") || has_short(arg, short) {
     false
   } else {
     is_it
@@ -68,6 +76,16 @@ test "the last of -q and -v counts" {
   let loudness = f(args: [string]): i32 =
     match flags.parse(args) { Result::Ok(given) => loudness(given, args), Result::Err(_) => 9 }
   assert(loudness([]) == 0 && loudness(["-q", "-v"]) == 1 && loudness(["-v", "--quiet"]) == -1)
+}
+
+test "the last of two opposites counts" {
+  let is_last = f(args: [string]) = is_last(args, "stat", "no-stat", short="n")
+  assert(
+    is_last(["-n", "--stat"])
+      && is_last(["--stat", "-Xno-renames"])
+      && is_last(["--stat", "--", "-n"]),
+  )
+  assert(!is_last(["--stat", "-qn"]) && !is_last(["--stat", "--no-stat"]) && !is_last([]))
 }
 
 test "takes a count, and puts what stands for revisions among them" {
