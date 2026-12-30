@@ -4,6 +4,8 @@ use git::error::{ GitError }
 use git::glob
 use git::head
 use git::head::{ Place }
+use git::merge::texts
+use git::merge::texts::{ Style }
 use git::refspec::{ Refspec }
 use git::remote
 use git::repository::{ Repo }
@@ -50,7 +52,12 @@ pub f flags(): Flags = with_flags(
 pub f with_flags(start: Flags): Flags = start
   .switch("quiet", "q", "Say nothing, unless it can't")
   .switch("force", "f", "Throw away what's been changed, and what's in the way")
-  .switch("merge", "m", "Take along what's been changed")
+  .switch(
+    "merge",
+    "m",
+    "Take along what's been changed, even if it has to be merged. For files, show their conflicts again",
+  )
+  .option("conflict", "", "", "The same, with conflicts shown so: merge, diff3 or zdiff3")
   .switch("detach", "d", "To the commit alone, even if it's given as a branch")
   .optional(
     "track",
@@ -170,20 +177,31 @@ pub f done(
     if way.merges && to is Option::Some {
       bad("'--merge', '--ours', or '--theirs' cannot be used when checking out of a tree")?
     }
-    if way.merges {
-      Result::Err(GitError::Unsupported { what: "bringing back conflicts (`-m`)" })?
-    }
     let status = bringing::bring(repo, top, Bring {
       paths: files,
       from: to,
       staged: true,
       removes: given.on("no-overlay") && args::is_last(args, "no-overlay", "overlay"),
       side,
+      merges: if way.merges { Option::Some(way.style) } else { Option::None },
       passes: way.forced,
       quiet: way.quiet,
       counts: !way.quiet && !has_dashes,
     }).await?
     (status, out)
+  }
+}
+
+// How to show conflicts.
+pub f style_in(repo: Repo, given: Parsed): Result<Style, GitError> {
+  let name = given.get("conflict")
+  if name == "" {
+    texts::style_of(repo.config)?
+  } else {
+    match texts::style_named(name) {
+      Result::Ok(style) => style,
+      Result::Err(_) => bad("unknown style '${name}' given for 'merge.conflictstyle'")?,
+    }
   }
 }
 
@@ -228,7 +246,8 @@ pub f way_of(
     stays: is_switch,
     quiet: given.on("quiet"),
     forced: given.on("force"),
-    merges: given.on("merge"),
+    merges: given.on("merge") || given.get("conflict") != "",
+    style: style_in(repo, given)?,
     alone: given.on("detach"),
     anywhere: given.on("ignore-other-worktrees"),
     new,

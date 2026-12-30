@@ -2,6 +2,7 @@
 use file
 use git::branch
 use git::branch::{ Follow, Followed }
+use git::carry
 use git::checkout
 use git::checkout::{ Left, Loss, Refused }
 use git::error::{ GitError }
@@ -10,6 +11,9 @@ use git::head::{ Head, Place, Spot }
 use git::hooks
 use git::object
 use git::object::{ Kind }
+use git::merge
+use git::merge::texts::{ Names, Style }
+use git::merge::trees::{ Look }
 use git::oid::{ Oid }
 use git::refs
 use git::repository::{ Repo }
@@ -28,6 +32,7 @@ pub struct Way {
   quiet: boolean,
   forced: boolean, // what's been changed is thrown away
   merges: boolean, // or it's taken along, whatever it takes
+  style: Style = Style::Merge, // and conflicts are shown so
   stays: boolean = false, // whether the files are left alone if it's only for a new branch
   alone: boolean, // to the commit, even if it's given as a branch
   anywhere: boolean, // even to a branch that's checked out elsewhere
@@ -185,20 +190,47 @@ pub f go(
         Option::None => Option::None,
       }
       let loses = if way.forced { Loss::All } else { Loss::None }
-      Option::Some(checkout::switch(repo, top, old, new, loses).await?)
+      let done = checkout::switch(repo, top, old, new, loses).await?
+      let stops = f(why: Refused) = why.conflicts + why.folders + why.here + why.removed
+      match old {
+        Option::Some(old) where way.merges
+          && done.refused != checkout::NOTHING
+          && stops(done.refused).length() == 0 => {
+          let short = f(name: string): bytes = branch::short(name).to_bytes()
+          let base = match from.commit {
+            Option::Some(id) where from.branch == "" =>
+              repo.store.short(id, repo.digits).await?.to_bytes(),
+            _ => short(from.branch),
+          }
+          let ours = if place.branch == "" { place.name.to_bytes() } else { short(place.branch) }
+          let usual = merge::look_of(repo.config, ours, b"local")?
+          let names = Names { ...usual.names, base }
+          let look = Look { ...usual, names, style: way.style }
+          let { outcome, warnings } = carry::go(repo, top, old, new, look).await?
+          for line in warnings { warn(line)? }
+          Option::Some(outcome)
+        },
+        _ => Option::Some(done),
+      }
     }
     let refused = match done {
       Option::Some(done) => done.refused,
       Option::None => checkout::NOTHING,
     }
     if refused != checkout::NOTHING {
-      if way.merges && refused.conflicts.length() == 0 {
-        Result::Err(GitError::Unsupported {
-          what: "merging what's been changed into the other branch's files (`-m`)",
-        })?
+      let lost = refused.written.sort()
+      if way.merges
+        && from.commit is Option::Some
+        && lost.length() > 0
+        && refused.conflicts.length() == 0 {
+        warn(
+          b"error: Untracked working tree file '" + lost[0] + b"' would be overwritten by merge.",
+        )?
+        (128, out)
+      } else {
+        refuse(refused)?
+        (1, out)
       }
-      refuse(refused)?
-      (1, out)
     } else {
       let out = match done {
         Option::Some(done) => {

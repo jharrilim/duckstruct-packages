@@ -595,7 +595,12 @@ f once(repo: Repo, text: string, count: i32): Task<Result<Option<Ref>, GitError>
 
 // The branch, or the id, that `HEAD` was on before: `@{-1}` is the last.
 pub f prior(repo: Repo, text: string): Task<Result<Option<string>, GitError>> {
-  let count = match text.slice(3, text.length() - 1).to_number() {
+  let inside = if text.starts_with("@{-") && text.ends_with("}") {
+    text.slice(3, text.length() - 1)
+  } else {
+    ""
+  }
+  let count = match if inside.length() < 10 { inside.to_number() } else { Option::None } {
     Option::Some(count) => count as i32,
     Option::None => 0i32,
   }

@@ -2,6 +2,12 @@
 use checkout
 use checkout::{ Plan, Refused }
 use error::{ GitError }
+use merge::contents
+use merge::contents::{ Ending, Manner, Texts }
+use merge::texts
+use merge::texts::{ Names, Style }
+use object::{ Kind }
+use attributes
 use index
 use index::{ Entry, Index }
 use object
@@ -20,6 +26,7 @@ pub struct Look {
   files: boolean = true, // whether the working tree is
   removes: boolean = true, // whether those go that `from` hasn't
   side: i32 = 0, // for conflicts: 2 for our side's file, and 3 for theirs
+  merges: Option<Style> = Option::None, // for conflicts: how to merge both sides again, with the conflicts to be seen
   passes: boolean = false, // whether conflicts are left as they are. If not, and there's no side, nothing is done
 }
 
@@ -27,10 +34,12 @@ pub struct Look {
 pub struct Restored {
   missing: [string] = [], // what no file is meant by, as it was given
   conflicts: [bytes] = [],
-  sideless: [bytes] = [], // conflicts that haven't the side
+  sideless: [bytes] = [], // conflicts that haven't the side, or both of them to merge
   refused: Refused = checkout::NOTHING,
   passed: [bytes] = [], // conflicts that were left alone
   count: i32 = 0, // how many files were written
+  merged: i32 = 0, // how many were merged again
+  binary: [bytes] = [], // those of them that aren't text: they're as our side has them
 }
 
 pub f restore(repo: Repo, top: string, look: Look): Task<Result<Restored, GitError>> {
@@ -70,13 +79,22 @@ pub f restore(repo: Repo, top: string, look: Look): Task<Result<Restored, GitErr
       if entry.mode == object::SUBMODULE { entry.path + b"/" } else { entry.path }
     })
     let conflicts = (for entry in meant where entry.stage > 0 { entry.path }).distinct()
-    let sideless = for path in conflicts where look.side > 0
-      && !look.removes
-      && !look.passes
-      && !now.stages(path).any(f(one) = one.stage == look.side) { path }
+    let has_side = f(path: bytes, side: i32): boolean =
+      now.stages(path).any(f(one) = one.stage == side)
+    let sideless = if look.merges is Option::Some {
+      for path in conflicts where !has_side(path, 2) || !has_side(path, 3) { path }
+    } else {
+      for path in conflicts where look.side > 0
+        && !look.removes
+        && !look.passes
+        && !has_side(path, look.side) { path }
+    }
     if missing.length() > 0 {
       (index, Restored { missing: for item in missing { item.given } })
-    } else if conflicts.length() > 0 && look.side == 0 && !look.passes {
+    } else if conflicts.length() > 0
+      && look.side == 0
+      && look.merges is Option::None
+      && !look.passes {
       (index, Restored { conflicts })
     } else if sideless.length() > 0 {
       (index, Restored { sideless })
@@ -119,6 +137,11 @@ f written(
     && is_there(entry.path) {
     Entry { ...entry, stage: 0 }
   }
+  let paths = (for entry in meant where entry.stage > 0 { entry.path }).distinct()
+  let mixed = match look.merges {
+    Option::Some(style) => mixed(repo, top, now, paths, style).await?,
+    Option::None => { entries: [], binary: [] },
+  }
   let lost = for entry in meant where entry.stage > 0
     && look.side > 0
     && !sides.any(f(one) = one.path == entry.path) { entry.path }
@@ -132,7 +155,7 @@ f written(
     all.set(path, true)
   let plan = Plan {
     kept: for entry in whole.entries where !touched.has(entry.path) { entry },
-    writes: (writes + sides).sort_by(f(entry) = entry.path),
+    writes: (writes + sides + mixed.entries).sort_by(f(entry) = entry.path),
     removals,
     staged: [],
     gone: [],
@@ -155,7 +178,54 @@ f written(
     } else {
       index
     }
-    (after, Restored { ...done, count: plan.writes.length() })
+    (
+      after,
+      Restored {
+        ...done,
+        count: plan.writes.length() - mixed.entries.length(),
+        merged: mixed.entries.length(),
+        binary: mixed.binary,
+      },
+    )
+  }
+}
+
+// What the files in `paths` are with both sides merged again.
+f mixed(
+  repo: Repo,
+  top: string,
+  index: Index,
+  paths: [bytes],
+  style: Style,
+): Task<Result<{ entries: [Entry], binary: [bytes] }, GitError>> {
+  let folders = (for path in paths { worktree::folder_of(path) }).distinct()
+  let manner = Manner {
+    config: repo.config,
+    attributes: attributes::read(repo, top, index, folders).await?,
+    hash: repo.hash,
+    top,
+    look: texts::Look { style },
+  }
+  let names = Names { ours: b"ours", base: b"base", theirs: b"theirs" }
+  let nothing: { entries: [Entry], binary: [bytes] } = { entries: [], binary: [] }
+  for path in paths |nothing| |all| {
+    let stages = index.stages(path)
+    let data = f(side: i32): Task<Result<bytes, GitError>> =
+      match stages.find(f(one) = one.stage == side) {
+        Option::Some(one) => repo.store.read_kind(one.id, Kind::Blob).await?,
+        Option::None => b"",
+      }
+    let texts = Texts { base: data(1).await?, ours: data(2).await?, theirs: data(3).await? }
+    let whole = contents::merge(manner, path, texts, names).await?
+    let own = match stages.find(f(one) = one.stage == 2) {
+      Option::Some(one) => one,
+      _ => stages[0],
+    }
+    let id = repo.store.write(Kind::Blob, whole.data).await?
+    {
+      entries: all.entries.push(Entry { ...own, stage: 0, id }),
+      binary: if whole.ending is Ending::Binary { all.binary.push(path) } else { all.binary },
+    }
   }
 }
 

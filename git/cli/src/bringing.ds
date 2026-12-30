@@ -3,6 +3,7 @@ use git::checkout
 use git::error::{ GitError }
 use git::head
 use git::head::{ Place }
+use git::merge::texts::{ Style }
 use git::pathspec
 use git::repository::{ Repo }
 use git::restore
@@ -17,6 +18,7 @@ pub struct Bring {
   files: boolean = true, // whether the working tree is
   removes: boolean = false, // whether those go that aren't in what they're from
   side: i32 = 0, // for conflicts: 2 for our side's file, and 3 for theirs
+  merges: Option<Style> = Option::None, // or how to show them again, with both sides merged
   passes: boolean = false, // whether conflicts are left as they are
   quiet: boolean = false,
   counts: boolean = false, // whether to say how many files there were
@@ -24,7 +26,7 @@ pub struct Bring {
 
 // It gives the status to end with.
 pub f bring(repo: Repo, top: string, ask: Bring): Task<Result<i32, GitError | ProcessError>> {
-  if ask.side > 0 && ask.from is Option::Some {
+  if (ask.side > 0 || ask.merges is Option::Some) && ask.from is Option::Some {
     Result::Err(GitError::Invalid {
       why: "'--merge', '--ours', or '--theirs' cannot be used when checking out of a tree",
     })?
@@ -41,6 +43,7 @@ pub f bring(repo: Repo, top: string, ask: Bring): Task<Result<i32, GitError | Pr
     files: ask.files,
     removes: ask.removes,
     side: ask.side,
+    merges: ask.merges,
     passes: ask.passes,
   }).await?
   let side = if ask.side == 2 { "our" } else { "their" }
@@ -48,7 +51,11 @@ pub f bring(repo: Repo, top: string, ask: Bring): Task<Result<i32, GitError | Pr
     os::eprint("error: pathspec '${given}' did not match any file(s) known to git")
   }
   for path in done.conflicts { say("error: path", path, " is unmerged")? }
-  for path in done.sideless { say("error: path", path, " does not have ${side} version")? }
+  let lacks = if ask.merges is Option::Some { "all necessary versions" } else { "${side} version" }
+  for path in done.sideless { say("error: path", path, " does not have ${lacks}")? }
+  for path in done.binary {
+    going::warn(b"warning: Cannot merge binary files: " + path + b" (ours vs. theirs)")?
+  }
   if done.refused != checkout::NOTHING { going::refuse(done.refused)? }
   let count = done.missing.length() + done.conflicts.length() + done.sideless.length()
   if count > 0 || done.refused != checkout::NOTHING {
@@ -60,7 +67,13 @@ pub f bring(repo: Repo, top: string, ask: Bring): Task<Result<i32, GitError | Pr
         Option::Some(place) => repo.store.short(place.tree, repo.digits).await?,
         Option::None => "the index",
       }
-      os::eprint("Updated ${done.count} ${if done.count == 1 { "path" } else { "paths" }} from ${from}")
+      let merged = done.merged
+      if merged > 0 {
+        os::eprint("Recreated ${merged} merge ${if merged == 1 { "conflict" } else { "conflicts" }}")
+      }
+      if merged == 0 || done.count > 0 {
+        os::eprint("Updated ${done.count} ${if done.count == 1 { "path" } else { "paths" }} from ${from}")
+      }
     }
     let on = head::find(repo).await?.commit
     going::ran(repo, on, on, false).await?

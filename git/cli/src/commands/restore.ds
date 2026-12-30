@@ -5,6 +5,7 @@ use root::src::args
 use root::src::args::{ Usage }
 use root::src::bringing
 use root::src::bringing::{ Bring }
+use root::src::commands::checkout::{ style_in }
 use root::src::paths
 use root::src::setup::{ Setup }
 
@@ -20,6 +21,8 @@ pub f flags(): Flags =
     .switch("worktree", "W", "In the working tree: the default, unless it's `--staged`")
     .switch("ours", "2", "For files with conflicts, bring back our side's")
     .switch("theirs", "3", "For files with conflicts, bring back their side's")
+    .switch("merge", "m", "Show the conflicts of files again, with both sides merged")
+    .option("conflict", "", "", "The same, with conflicts shown so: merge, diff3 or zdiff3")
     .switch("ignore-unmerged", "", "Leave files with conflicts alone")
     .switch("overlay", "", "Leave files alone that aren't in the commit")
     .switch("no-overlay", "", "Take those files away (the default)")
@@ -51,6 +54,15 @@ pub f run(
   if names.length() == 0 { bad("you must specify path(s) to restore")? }
   let has_side = given.on("ours") || given.on("theirs")
   if has_side && staged { bad("'--ours' or '--theirs' cannot be used with --staged")? }
+  let merges = given.on("merge") || given.get("conflict") != ""
+  let style = style_in(repo, given)?
+  if merges && staged { bad("'--merge' or '--conflict' cannot be used with --staged")? }
+  if merges && given.on("ignore-unmerged") {
+    bad("options '--ignore-unmerged' and '-m' cannot be used together")?
+  }
+  if [has_side, given.on("ignore-unmerged"), merges].count(f(one) = one) > 1 {
+    bad("git checkout: --ours/--theirs, --force and --merge are incompatible when\nchecking out of the index.")?
+  }
   bringing::bring(repo, top, Bring {
     paths: names,
     from,
@@ -64,6 +76,7 @@ pub f run(
     } else {
       2
     },
+    merges: if merges { Option::Some(style) } else { Option::None },
     passes: given.on("ignore-unmerged"),
     quiet: given.on("quiet"),
   }).await?

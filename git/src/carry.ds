@@ -1,0 +1,77 @@
+// Taking what's been changed along to another commit, even if it's in files that are different there: then it's merged
+// into those.
+use add
+use checkout
+use checkout::{ Local, Loss, Outcome }
+use diff
+use error::{ GitError }
+use index
+use index::{ Entry, Index }
+use merge::landing
+use merge::trees
+use merge::trees::{ Look }
+use oid::{ Oid }
+use pathspec
+use repository::{ Repo }
+use tree
+use worktree
+
+// What came of it, and what's to be said of the merge.
+pub struct Carried { outcome: Outcome, warnings: [bytes] }
+
+// Has the index and the working tree go from the tree `from`, where they are, to `to`. The index has what `to` has then,
+// and the files have what's been changed, too, or conflicts.
+pub f go(repo: Repo, top: string, from: Oid, to: Oid, look: Look): Task<Result<Carried, GitError>> =
+  worktree::change(repo, top, f(index: Index): Task<Result<(Index, Carried), GitError>> {
+    let staged = landing::staged(repo, Option::Some(from), index).await?
+    if staged.length() > 0 {
+      let names = (for path in staged { path.to_text_lossy() }).join(" ")
+      Result::Err(GitError::Invalid {
+        why: "cannot continue with staged changes in the following files:\n${names}",
+      })?
+    }
+    let all = add::find(repo, top, index, add::Look {
+      paths: pathspec::ALL,
+      others: false,
+      any: true,
+    }).await?.index
+    let work = tree::write(repo.store, all.entries).await?
+    let merged = trees::merge(repo, top, [from, to, work], look).await?
+    let (after, outcome) =
+      checkout::step(repo, top, all, Option::Some(work), merged.tree, Loss::None).await?
+    if outcome.refused != checkout::NOTHING {
+      (index, Carried { outcome, warnings: [] })
+    } else {
+      // (What's the same in the files as in `to` stays: that knows what the file is like.)
+      let entries = for entry in tree::entries(repo.store, to).await? {
+        match after.get(entry.path) {
+          Option::Some(own) => if own.id == entry.id && own.mode == entry.mode {
+            own
+          } else {
+            entry
+          },
+          Option::None => entry,
+        }
+      }
+      let pairs = diff::trees(repo.store, Option::Some(to), Option::Some(merged.tree)).await?
+      let changes = for pair in pairs {
+        Local {
+          letter: diff::letter(pair.change),
+          path: if pair.new.path.length() > 0 { pair.new.path } else { pair.old.path },
+        }
+      }
+      let clashes = (for entry in merged.conflicts { entry.path }).distinct()
+      let more = for path in clashes where !changes.any(f(one) = one.path == path) {
+        Local { letter: "M", path }
+      }
+      // (A file that was removed by hand may have been the last in its folder.)
+      for entry in index.entries where after.get(entry.path) is Option::None {
+        worktree::tidy(repo, top, entry.path).await
+      }
+      let done =
+        landing::with_conflicts(Index { ...after, entries, resolved: b"" }, merged.conflicts)
+      let warnings = for one in merged.said where one.text.starts_with(b"warning: ") { one.text }
+      let all = (changes + more).sort_by(f(one) = one.path)
+      (done, Carried { outcome: Outcome { ...outcome, changes: all }, warnings })
+    }
+  }).await?

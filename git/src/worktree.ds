@@ -345,6 +345,10 @@ pub f remove(
   there is Option::Some
 }
 
+// Takes away the folders that `path` was in, as far as there's nothing in them.
+pub f tidy(repo: Repo, top: string, path: bytes): Task<boolean> =
+  remove_empty(top, folder_of(path), repo.prefix.to_bytes()).await
+
 // Takes away `folder` and those it's in, up to the first that has something in it, or is `ours`. (What's
 // there now may be no folder, or be reached through a link.)
 f remove_empty(top: string, folder: bytes, ours: bytes): Task<boolean> {
