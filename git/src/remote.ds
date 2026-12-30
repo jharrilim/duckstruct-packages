@@ -72,11 +72,12 @@ pub f usual(repo: Repo): Task<Result<string, GitError>> {
     Option::Some(branch) => repo.config.get("branch.${branch}.remote"),
     Option::None => Option::None,
   }
-  let all = names(repo.config)
-  match own {
-    Option::Some(name) => name,
-    Option::None => if all.length() == 1 { all[0] } else { "origin" },
-  }
+  match own { Option::Some(name) => name, Option::None => only(repo.config) }
+}
+
+pub f only(config: Config): string {
+  let all = names(config)
+  if all.length() == 1 { all[0] } else { "origin" }
 }
 
 // What the settings call the repositories they say something of.
@@ -514,7 +515,8 @@ f mapped(
   whole + all_tags + aside
 }
 
-f is_short(name: string, whole: string): boolean =
+// Whether `name` is short for the ref `whole`.
+pub f is_short(name: string, whole: string): boolean =
   PLACES.any(f(place) = place.replace("*", name) == whole)
 
 f by_spec(repo: Repo, order: Order, listing: Listing, spec: Refspec): Result<[Mapped], GitError> {

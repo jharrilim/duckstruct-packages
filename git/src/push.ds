@@ -1,0 +1,447 @@
+// Sends another repository what it's missing, and has its refs lead to that.
+use config::{ Config }
+use error::{ GitError, fail }
+use hooks
+use needed
+use object::{ Kind }
+use oid::{ Oid }
+use person
+use person::{ Role }
+use push::pairs
+use push::pairs::{ Pair }
+use refs
+use refs::{ Note }
+use refspec::{ Refspec }
+use remote
+use remote::{ Remote }
+use remote::address
+use remote::advert
+use remote::advert::{ Theirs }
+use remote::http
+use remote::incoming::{ News }
+use remote::link
+use remote::link::{ Link }
+use remote::pkt
+use remote::pkt::{ Answer, Packet }
+use repository::{ Repo }
+use revision
+use store::write_pack
+use walk
+
+// What to push, and how.
+pub struct Order {
+  remote: Remote,
+  address: string, // where it is: one of `addresses`
+  specs: [Refspec],
+  forced: boolean = false, // whether its refs can lose what they have
+  leases: [Lease] = [],
+  prunes: boolean = false, // whether refs go there that aren't here, of those that `specs` are about
+  follows_tags: boolean = false, // whether to push the annotated tags of what's pushed too
+  atomic: boolean = false, // whether to change all of the refs or none
+  options: [string] = [], // for the hooks there
+  only_tries: boolean = false,
+  verifies: boolean = true, // whether to ask the hook `pre-push`
+  quiet: boolean = false, // whether the server is to say nothing of how it's getting on
+  program: string = "", // what takes it there, if the settings and git's own aren't to count
+}
+
+// A ref there that can go anywhere if it's still where it's expected to be: where ours for it is, unless it's said.
+// `name` is "" for any.
+pub struct Lease { name: string, expects: Expects }
+
+pub enum Expects { Ours, Nothing, Is(Oid) }
+
+pub enum Outcome {
+  Same,
+  New,
+  Forward, // to a commit after the one it was on
+  Forced, // to another
+  Gone,
+  Refused { why: string }, // by us
+  Failed { why: string }, // by the server
+  Unknown, // it didn't say
+}
+
+impl Outcome {
+  // Whether it is as it was asked to be.
+  f is_fine(self): boolean =
+    !(self is Outcome::Refused || self is Outcome::Failed || self is Outcome::Unknown)
+}
+
+// What became of a ref there. `ours` is what was pushed to it, or "" if it was taken away.
+pub struct Pushed { ours: string, theirs: string, from: Oid, to: Oid, outcome: Outcome }
+
+pub struct Done {
+  address: string, // as it's shown
+  refs: [Pushed],
+  wrong: [string], // what's wrong with what was asked for. Then nothing was pushed
+  trouble: string, // what the server said was wrong with what we sent, or ""
+  stopped: boolean = false, // whether the hook `pre-push` didn't want it, and so nothing was pushed
+}
+
+// Where to push to for `name`: the settings may say several.
+pub f addresses(config: Config, name: string): [string] {
+  let own = config.values("remote.${name}.pushurl")
+  let urls = config.values("remote.${name}.url")
+  if own.length() > 0 {
+    for one in own { address::rewritten(config, one) }
+  } else {
+    for one in if urls.length() > 0 { urls } else { [name] } { address::for_push(config, one) }
+  }
+}
+
+// Pushes, and says what became of each ref. `ask` is for a name and a password, if they're wanted: see
+// `credential.ds`. What's going on goes to `tell`.
+pub f push(
+  repo: Repo,
+  order: Order,
+  ask: f(string, boolean): Task<Option<string>>,
+  tell: f(News),
+): Task<Result<Done, GitError>> {
+  let { remote, address, program } = order
+  let opened = link::open(
+    repo.config,
+    remote.name,
+    address,
+    ask,
+    service=advert::RECEIVE,
+    program=program,
+  ).await?
+  with let link = opened {
+    let done = pushed(repo, order, link, tell).await?
+    link.end().await
+    done
+  }
+}
+
+f pushed(repo: Repo, order: Order, link: Link, tell: f(News)): Task<Result<Done, GitError>> {
+  if link.hash != repo.hash {
+    fail(GitError::Invalid {
+      why: "'${link.address}' uses ${link.hash.name()}, and this repository ${repo.hash.name()}",
+    })?
+  }
+  if order.atomic && !link.can("atomic") {
+    fail(GitError::Invalid { why: "the receiving end does not support --atomic push" })?
+  }
+  if order.options.length() > 0 && !link.can("push-options") {
+    fail(GitError::Invalid { why: "the receiving end does not support push options" })?
+  }
+  let theirs = match link.listing { Option::Some(listing) => listing.refs, Option::None => [] }
+  let asked = pairs::pairs(repo, order.specs, theirs, prunes=order.prunes).await?
+  let nothing: [Pushed] = []
+  if asked.wrong.length() > 0 {
+    Done { address: link.address, refs: nothing, wrong: asked.wrong, trouble: "" }
+  } else {
+    let tips = for one in asked.all where one.ours != "" { one.id }
+    let tags = if order.follows_tags { pairs::tags_of(repo, tips, theirs).await? } else { [] }
+    // Those that are there come first, in the order they are there.
+    let nowhere = theirs.length()
+    let places: Map<string, i32> = for one in theirs |[:]| |all, at| all.set(one.name, at)
+    let sorted = (asked.all + tags).sort_by(f(one) = match places.get(one.theirs) {
+      Option::Some(at) => at,
+      Option::None => nowhere,
+    })
+    let all = for one in sorted { judged(repo, order, link, theirs, one).await? }
+    let all = if order.atomic && all.any(f(one) = one.outcome is Outcome::Refused) {
+      for one in all {
+        if one.outcome is Outcome::Refused || one.outcome is Outcome::Same {
+          one
+        } else {
+          Pushed { ...one, outcome: Outcome::Refused { why: "atomic push failed" } }
+        }
+      }
+    } else {
+      all
+    }
+    let going = for one in all where is_going(one) { one }
+    let stopped = order.verifies && !is_let(repo, order, going).await?
+    let (refs, trouble) = if stopped || order.only_tries || going.length() == 0 {
+      (all, "")
+    } else {
+      let heard = sent(repo, order, link, theirs, going, tell).await?
+      let refs = for one in all {
+        if !is_going(one) {
+          one
+        } else {
+          match heard.refs.get(one.theirs) {
+            Option::Some("") => one,
+            Option::Some(why) => Pushed { ...one, outcome: Outcome::Failed { why } },
+            Option::None =>
+              if heard.says { Pushed { ...one, outcome: Outcome::Unknown } } else { one },
+          }
+        }
+      }
+      (refs, heard.trouble)
+    }
+    if !order.only_tries && !stopped { noted(repo, order.remote, refs).await? }
+    Done { address: link.address, refs, wrong: [], trouble, stopped }
+  }
+}
+
+f is_going(one: Pushed): boolean = one.outcome.is_fine() && !(one.outcome is Outcome::Same)
+
+// What's to become of a ref there, if the server lets us.
+f judged(
+  repo: Repo,
+  order: Order,
+  link: Link,
+  theirs: [Theirs],
+  pair: Pair,
+): Task<Result<Pushed, GitError>> {
+  let zero = repo.hash.zero()
+  let from = match theirs.find(f(one) = one.name == pair.theirs) {
+    Option::Some(one) => one.id,
+    Option::None => zero,
+  }
+  let is_gone = pair.ours == ""
+  let lease = match order.leases.find(
+    f(one) = one.name != "" && remote::is_short(one.name, pair.theirs),
+  ) {
+    Option::Some(one) => Option::Some(one),
+    Option::None => order.leases.find(f(one) = one.name == ""),
+  }
+  let holds = match lease {
+    Option::None => Option::None,
+    Option::Some(lease) => {
+      let expected = match lease.expects {
+        Expects::Is(id) => id,
+        Expects::Nothing => zero,
+        Expects::Ours => match tracked(order.remote, pair.theirs) {
+          Option::Some(name) => match repo.refs.resolve(name).await? {
+            Option::Some(one) => one.id,
+            Option::None => zero,
+          },
+          Option::None => zero,
+        },
+      }
+      Option::Some(expected == from)
+    },
+  }
+  // Why it can't be, unless it's forced.
+  let refused = if holds is Option::Some {
+    if holds == Option::Some(false) { "stale info" } else { "" }
+  } else if is_gone || from == zero {
+    ""
+  } else if pair.theirs.starts_with("refs/tags/") {
+    "already exists"
+  } else if !repo.store.has(from).await? {
+    "fetch first"
+  } else if !is_commit(repo, from).await? || !is_commit(repo, pair.id).await? {
+    "needs force"
+  } else if !walk::is_ancestor(revision::source_of(repo), from, pair.id).await? {
+    "non-fast-forward"
+  } else {
+    ""
+  }
+  // (With a lease that holds, it's only known here whether it was forced.)
+  let is_forward =
+    holds is Option::Some
+      && refused == ""
+      && !is_gone
+      && from != zero
+      && repo.store.has(from).await?
+      && is_commit(repo, from).await?
+      && is_commit(repo, pair.id).await?
+      && walk::is_ancestor(revision::source_of(repo), from, pair.id).await?
+  let outcome = if is_gone && !link.can("delete-refs") {
+    Outcome::Refused { why: "remote does not support deleting refs" }
+  } else if !is_gone && from == pair.id {
+    Outcome::Same
+  } else if refused != "" && !order.forced && !pair.forced {
+    Outcome::Refused { why: refused }
+  } else if is_gone {
+    Outcome::Gone
+  } else if from == zero {
+    Outcome::New
+  } else if refused != "" || holds is Option::Some && !is_forward {
+    Outcome::Forced
+  } else {
+    Outcome::Forward
+  }
+  Pushed { ours: pair.ours, theirs: pair.theirs, from, to: pair.id, outcome }
+}
+
+f is_commit(repo: Repo, id: Oid): Task<Result<boolean, GitError>> =
+  match repo.store.about(id).await? {
+    Option::Some(about) => about.kind == Kind::Commit,
+    Option::None => false,
+  }
+
+// Our ref for what the remote calls `name`.
+pub f tracked(remote: Remote, name: string): Option<string> {
+  let none: Option<string> = Option::None
+  for spec in remote.specs |none| |found| match spec.map(name) {
+    Option::Some("") => found,
+    Option::Some(ours) => break Option::Some(ours),
+    Option::None => found,
+  }
+}
+
+// Whether the hook `pre-push` lets us, if there is one.
+f is_let(repo: Repo, order: Order, going: [Pushed]): Task<Result<boolean, GitError>> {
+  let name = if order.remote.name == "" { order.address } else { order.remote.name }
+  let lines = for one in going {
+    let ours = if one.ours == "" { "(delete)" } else { one.ours }
+    "${ours} ${one.to} ${one.theirs} ${one.from}\n"
+  }
+  let input = lines.join("").to_bytes()
+  !hooks::run(repo, "pre-push", args=[name, order.address], input=input).await?.failed()
+}
+
+// What the server said of what it was sent: for each ref, why it wasn't changed, or "" if it was.
+struct Heard { refs: Map<string, string>, trouble: string, says: boolean }
+
+f sent(
+  repo: Repo,
+  order: Order,
+  link: Link,
+  theirs: [Theirs],
+  going: [Pushed],
+  tell: f(News),
+): Task<Result<Heard, GitError>> {
+  let says = link.can("report-status")
+  let is_apart = link.can("side-band-64k")
+  let abilities =
+    (if says { ["report-status"] } else { [] })
+      + (if is_apart { ["side-band-64k"] } else { [] })
+      + (if order.quiet && link.can("quiet") { ["quiet"] } else { [] })
+      + (if order.atomic { ["atomic"] } else { [] })
+      + (if order.options.length() > 0 { ["push-options"] } else { [] })
+      + (if link.can("object-format") { ["object-format=${repo.hash.name()}"] } else { [] })
+      + (if link.can("agent") { ["agent=${http::AGENT}"] } else { [] })
+  let shallow = for { key } in repo.shallow { "shallow ${key}" }
+  let commands = for i in 0..going.length() {
+    let one = going[i]
+    "${one.from} ${one.to} ${one.theirs}${if i == 0 { "\0 " + abilities.join(" ") } else { "" }}"
+  }
+  let head = (for line in shallow + commands |b""| |out| out + pkt::line(line)) + pkt::FLUSH
+  let head = if order.options.length() == 0 {
+    head
+  } else {
+    (for one in order.options |head| |out| out + pkt::line(one)) + pkt::FLUSH
+  }
+  let wanted = for one in going where one.ours != "" { one.to }
+  let plan = if wanted.length() == 0 {
+    Option::None
+  } else {
+    let ids = (for one in theirs { one.id }) + link.more
+    let had = for id in ids.distinct() where repo.store.has(id).await? { id }
+    let { objects, known } = needed::between(repo, wanted.distinct(), had).await?
+    Option::Some(write_pack::plan(repo.store, write_pack::Order {
+      objects,
+      known: if link.can("no-thin") { [] } else { known },
+      by_place: link.can("ofs-delta"),
+    }).await?)
+  }
+  let answer =
+    link.send(f(to: f(bytes): Task<Result<boolean, GitError>>): Task<Result<boolean, GitError>> {
+      to(head).await?
+      match plan {
+        Option::Some(plan) => plan.write(to, f(count: i32, size: i64): boolean {
+          tell(News::Sent { count, of: plan.count, size })
+          true
+        }).await?,
+        Option::None => true,
+      }
+    }).await?
+  with let answer = answer {
+    let report = if is_apart { told_apart(answer, tell).await? } else { answer }
+    if says {
+      heard_in(report).await?
+    } else {
+      Heard { refs: [:], trouble: "", says }
+    }
+  }
+}
+
+// What the server answers, apart from what it says for people to read.
+f told_apart(answer: Answer, tell: f(News)): Task<Result<Answer, GitError>> {
+  let start = { rest: answer, report: b"", is_over: false }
+  let done = while !s.is_over |start| |s| match s.rest.begun().await? {
+    // (Some servers end without saying so.)
+    Option::None => { ...s, is_over: true },
+    Option::Some(rest) => {
+      let (packet, rest) = rest.next().await?
+      match packet {
+        Packet::Line(data) => {
+          let kind = if data.length() == 0 { 0u8 } else { data[0] }
+          let more = data.slice(1)
+          match kind {
+            1u8 => { ...s, rest, report: s.report + more },
+            2u8 => {
+              tell(News::Said(more))
+              { ...s, rest }
+            },
+            3u8 => Result::Err(GitError::Remote { why: more.to_text_lossy().trim() })?,
+            _ => Result::Err(pkt::broken(answer, "part of it isn't marked as what it is"))?,
+          }
+        },
+        _ => { ...s, rest, is_over: true },
+      }
+    },
+  }
+  Answer { ...pkt::whole(done.report), url: answer.url }
+}
+
+f heard_in(report: Answer): Task<Result<Heard, GitError>> {
+  let refs: Map<string, string> = [:]
+  let start = { rest: report, heard: Heard { refs, trouble: "", says: true }, is_over: false }
+  let done = while !s.is_over |start| |s| match s.rest.begun().await? {
+    Option::None => { ...s, is_over: true },
+    Option::Some(rest) => {
+      let (line, rest) = rest.text().await?
+      match line {
+        Option::Some(line) => {
+          let line = advert::checked(line)?
+          let words = line.split(" ")
+          let name = if words.length() > 1 { words[1] } else { "" }
+          let why = words.slice(2).join(" ")
+          let heard = match words[0] {
+            "ok" => Heard { ...s.heard, refs: s.heard.refs.set(name, "") },
+            "ng" => Heard {
+              ...s.heard,
+              refs: s.heard.refs.set(name, if why == "" { "failed" } else { why }),
+            },
+            "unpack" => {
+              let what = words.slice(1).join(" ")
+              Heard { ...s.heard, trouble: if what == "ok" { "" } else { what } }
+            },
+            _ => s.heard,
+          }
+          { ...s, rest, heard }
+        },
+        Option::None => { ...s, rest, is_over: true },
+      }
+    },
+  }
+  done.heard
+}
+
+// Has our refs for the remote's say where those are now.
+f noted(repo: Repo, remote: Remote, refs: [Pushed]): Task<Result<boolean, GitError>> {
+  for one in refs where remote.name != "" && one.outcome.is_fine() {
+    match tracked(remote, one.theirs) {
+      Option::Some(name) => {
+        let now = repo.refs.resolve(name).await?
+        let from = match now {
+          Option::Some(old) => Option::Some(old.id),
+          Option::None => Option::None,
+        }
+        if one.outcome is Outcome::Gone {
+          if now is Option::Some { repo.refs.remove([name]).await?; true } else { false }
+        } else if from == Option::Some(one.to) {
+          false
+        } else {
+          let note = Note {
+            by: person::find(repo.config, Role::Committer, strict=false)?,
+            why: "update by push",
+            begins: refs::is_logged(repo.config, name),
+          }
+          repo.refs.update(name, from, one.to, note).await?
+        }
+      },
+      Option::None => false,
+    }
+  }
+  true
+}

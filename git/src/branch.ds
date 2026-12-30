@@ -165,7 +165,7 @@ f set_up(repo: Repo, name: string, from: string, follow: Follow): Task<Result<Fo
             why: "asked to inherit tracking from '${short(from)}', but no merge configuration is set",
           }
         } else {
-          written(repo, name, remote, theirs).await?
+          follow_at(repo, name, remote, theirs).await?
         },
       }
     },
@@ -178,10 +178,10 @@ f set_up(repo: Repo, name: string, from: string, follow: Follow): Task<Result<Fo
         if how == "simple" && theirs != name {
           Followed::Nothing
         } else {
-          written(repo, name, remote, [theirs]).await?
+          follow_at(repo, name, remote, [theirs]).await?
         }
       } else if how == "always" || how == "explicit" {
-        written(repo, name, ".", [from]).await?
+        follow_at(repo, name, ".", [from]).await?
       } else {
         Followed::Nothing
       }
@@ -193,7 +193,8 @@ f set_up(repo: Repo, name: string, from: string, follow: Follow): Task<Result<Fo
 pub f follow(repo: Repo, name: string, from: string): Task<Result<Followed, GitError>> =
   set_up(repo, name, from, Follow::Always).await?
 
-f written(
+// Has the branch `name` follow the branches `theirs` of `remote`, or of this repository if that's `.`.
+pub f follow_at(
   repo: Repo,
   name: string,
   remote: string,

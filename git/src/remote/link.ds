@@ -40,11 +40,8 @@ pub f open(
   program: string = "",
 ): Task<Result<Link, GitError>> {
   let is_push = service == advert::RECEIVE
-  let whole = if is_push {
-    address::for_push(config, address)
-  } else {
-    address::rewritten(config, address)
-  }
+  // (Where to push to has been settled by now: see `push::addresses`.)
+  let whole = if is_push { address } else { address::rewritten(config, address) }
   let (first, over) = match address::way_to(whole)? {
     Way::Http => {
       let (site, first) = http::open(config, remote, whole, service, ask).await?

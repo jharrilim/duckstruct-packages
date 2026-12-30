@@ -20,6 +20,10 @@ pub f to(write: f(bytes)): f(News) {
         write("Receiving: ${sized(size)}${if is_all { ", done.\n" } else { "\r" }}".to_bytes())
       }
     },
+    News::Sent { count, of, size } => {
+      let end = if count == of { ", done.\n" } else { "\r" }
+      write("Sending: ${count} of ${of} objects, ${sized(size)}${end}".to_bytes())
+    },
   }
 }
 
@@ -29,6 +33,12 @@ pub f usual(quiet: boolean, asked: boolean): Option<f(News)> = if asked
   Option::Some(to(f(text: bytes) { let _ = os::stderr().write_bytes(text) }))
 } else {
   Option::None
+}
+
+// The same for a push. What the server says is always shown, as that may be what a hook there has to say.
+pub f pushing(shows: boolean): f(News) {
+  let all = to(f(text: bytes) { let _ = os::stderr().write_bytes(text) })
+  f(news: News) = if shows || news is News::Said { all(news) }
 }
 
 f sized(size: i64): string {

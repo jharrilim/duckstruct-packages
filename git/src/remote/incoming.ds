@@ -18,6 +18,7 @@ pub struct Need {
 pub enum News {
   Said(bytes), // by the server, for people to read. It can be part of a line
   Came { size: i64, is_all: boolean }, // how much of the pack is here
+  Sent { count: i32, of: i32, size: i64 }, // how many objects have been sent, and how many bytes that was
 }
 
 // What came of it. `shallow` is what the repository's is once the pack is in it.

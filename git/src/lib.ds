@@ -71,6 +71,7 @@ use mailmap
 use message
 use move
 use names
+use needed
 use notes
 use object
 use object::{ Commit, Kind, Object }
@@ -81,6 +82,9 @@ use pathspec
 use person
 use person::{ Role }
 use pattern
+use push
+use push::{ Pushed }
+use push::pairs
 use queue
 use refs
 use refs::{ Ref, Target }
@@ -91,13 +95,19 @@ use refspec::{ Refspec }
 use remote
 use remote::{ Order, Updated }
 use remote::address
+use remote::advert
 use remote::credential
 use remote::haves
 use remote::http
+use remote::incoming
+use remote::incoming::{ News }
 use remote::known
+use remote::link
 use remote::netrc
+use remote::older
 use remote::pkt
 use remote::protocol
+use remote::ssh
 use rename
 use repository
 use repository::{ Repo }
@@ -114,6 +124,7 @@ use store::entries
 use store::index_pack
 use store::loose
 use store::pack
+use store::write_pack
 use text
 use tree
 use tree::{ Found }
@@ -186,6 +197,32 @@ impl Repository {
     }
     let done = remote::fetch(self.repo, order, credential::nobody, Option::None).await?
     (Repository { repo: done.repo }, done.refs)
+  }
+
+  // Sends another repository what it's missing, and has its refs lead to that. `specs` are as git has them: `main`,
+  // `main:theirs`, `+main` to lose what's there, or `:gone` to take a branch away; with none, it's what the settings say. It
+  // gives what became of each ref there: one that couldn't go where it should is `Refused` by us, or `Failed` if the server
+  // said no.
+  f push(self, to: string = "origin", specs: [string] = []): Task<Result<[Pushed], GitError>> {
+    let repo = self.repo
+    let none: [Refspec] = []
+    let asked = for spec in specs |none| |all| all.push(pairs::placed(repo, to, spec).await?)
+    for spec in asked { pairs::check(spec)? }
+    let own = if asked.length() > 0 { asked } else { pairs::usual(repo, to).await?.specs }
+    let nothing: [Pushed] = []
+    for address in push::addresses(repo.config, to) |nothing| |all| {
+      let order = push::Order {
+        remote: remote::find(repo.config, to),
+        address,
+        specs: own,
+        quiet: true,
+      }
+      let done = push::push(repo, order, credential::nobody, f(_news: News) = true).await?
+      if done.wrong.length() > 0 { fail(GitError::Invalid { why: done.wrong.join("\n") })? }
+      if done.trouble != "" { fail(GitError::Remote { why: "unpack failed: ${done.trouble}" })? }
+      if done.stopped { fail(GitError::Invalid { why: "the hook `pre-push` didn't want it" })? }
+      all + done.refs
+    }
   }
 
   // Its own folder: `.git`, or all of it if it's bare.

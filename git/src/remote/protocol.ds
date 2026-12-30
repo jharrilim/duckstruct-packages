@@ -344,6 +344,7 @@ test "fetches all of it, what's new, or the last of it" {
               all + match news {
                 News::Said(data) => data.to_text_lossy(),
                 News::Came { is_all } => if is_all { "It's here." } else { "" },
+                News::Sent => "",
               },
               true,
             ))

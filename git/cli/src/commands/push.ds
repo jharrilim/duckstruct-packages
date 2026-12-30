@@ -1,0 +1,601 @@
+use flags::{ FlagError, Flags, Parsed }
+use git::branch
+use git::error::{ GitError }
+use git::head
+use git::oid::{ Oid }
+use git::push
+use git::push::{ Expects, Lease, Order, Outcome, Pushed }
+use git::push::pairs
+use git::refspec::{ Refspec }
+use git::remote
+use git::remote::{ Remote }
+use git::remote::address
+use git::repository::{ Repo }
+use git::revision
+use os
+use os::{ Exit }
+use root::src::args::{ Usage }
+use root::src::ask
+use root::src::commands::branch::{ told as follows }
+use root::src::heard
+use root::src::out
+use root::src::out::{ Out }
+use root::src::setup::{ Setup }
+
+pub f flags(): Flags =
+  Flags::new("dgit push", "Sends commits to another repository, and has its branches lead to them.")
+    .switch("all", "", "All our branches")
+    .switch("branches", "", "The same")
+    .switch("tags", "", "All our tags, too")
+    .switch("follow-tags", "", "The annotated tags of what's pushed, too")
+    .switch("no-follow-tags", "", "Not those, whatever the settings say")
+    .switch("mirror", "", "Have it the same there as here: every ref, and no others")
+    .switch("delete", "d", "Take these refs away there")
+    .switch("prune", "", "Take away what isn't here, of what's pushed")
+    .switch("force", "f", "Even if commits there are lost")
+    .optional(
+      "force-with-lease",
+      "",
+      "",
+      "yes",
+      "Only if it's still where we last saw it, or `=name:commit`",
+    )
+    .switch("no-force-with-lease", "", "Not that, after all")
+    .switch("atomic", "", "All of the refs, or none")
+    .switch("no-atomic", "", "Those that can be")
+    .switch("set-upstream", "u", "Have our branches follow what they're pushed to")
+    .switch("dry-run", "n", "Only say what would be done")
+    .switch("no-verify", "", "Without asking the hook `pre-push`")
+    .switch("verify", "", "Ask it, as usual")
+    .many("push-option", "o", "Something to tell the hooks there")
+    .option("repo", "", "", "Where to, if it isn't said")
+    .option("receive-pack", "", "", "What to run there, over SSH, in place of `git-receive-pack`")
+    .option("exec", "", "", "The same")
+    .switch("porcelain", "", "Say what's done in a way for programs to read")
+    .switch("quiet", "q", "Say nothing, unless it can't")
+    .switch("verbose", "v", "Say which refs were up to date, too")
+    .switch("progress", "", "Show how it's getting on, even without a terminal")
+    .switch("no-progress", "", "Don't show it")
+    .switch("no-signed", "", "Without signing it. (It never is, so far)")
+    .switch("no-recurse-submodules", "", "Not submodules. (They never are, so far)")
+    .positional("repository", "Its address, or what the settings call it")
+    .positional("refs", "What to push, as `main`, `main:theirs`, `tag v1.0` or `:gone`")
+
+pub f run(
+  setup: Setup,
+  args: [string],
+): Task<Result<i32, GitError | FlagError | ProcessError | Usage>> {
+  let told = done(setup, args).await?
+  for line in told.lines { os::eprint(line) }
+  told.out.flush()?
+  told.status
+}
+
+f bad<T>(why: string): Result<T, GitError> = Result::Err(GitError::Invalid { why })
+
+// What to print: `lines` are for stderr.
+pub struct Told { status: i32, out: Out, lines: [string] }
+
+pub f done(
+  setup: Setup,
+  args: [string],
+  out: Out = out::NOTHING,
+): Task<Result<Told, GitError | FlagError | ProcessError | Usage>> {
+  let given = flags().parse(args)?
+  let repo = setup.open().await?
+  let words = given.rest()
+  let all = given.on("all") || given.on("branches")
+  let (deletes, tags) = (given.on("delete"), given.on("tags"))
+  if deletes && (all || given.on("mirror") || tags) {
+    bad("options '--delete' and '--all/--branches/--mirror/--tags' cannot be used together")?
+  }
+  if deletes && words.length() < 2 { bad("--delete doesn't make sense without any refs")? }
+  let named = if words.length() > 0 { words[0] } else { given.get("repo") }
+  let name = if named == "" { pairs::remote_for(repo).await? } else { named }
+  let to = remote::find(repo.config, name)
+  if named == "" && to.name == "" {
+    bad("No configured push destination.\nEither specify the URL from the command-line or configure a remote repository using\n\n    git remote add <name> <url>\n\nand then push using the remote name\n\n    git push <name>\n")?
+  }
+  let refs = words.slice(1)
+  let mirrors =
+    given.on("mirror")
+      || refs.length() == 0 && !all && !tags && repo.config.is_on("remote.${name}.mirror", false)
+  if all {
+    if tags { bad("options '--all' and '--tags' cannot be used together")? }
+    if refs.length() > 0 { bad("--all can't be combined with refspecs")? }
+  }
+  if mirrors {
+    if tags { bad("options '--mirror' and '--tags' cannot be used together")? }
+    if refs.length() > 0 { bad("--mirror can't be combined with refspecs")? }
+    if all { bad("options '--all' and '--mirror' cannot be used together")? }
+  }
+  let asked =
+    specs_in(repo, name, refs, deletes).await?
+      + (if tags { [Refspec::parse("refs/tags/*")] } else { [] })
+      + (if all { [Refspec::parse("refs/heads/*")] } else { [] })
+      + (if mirrors { [Refspec::parse("+refs/*:refs/*")] } else { [] })
+  for spec in asked { pairs::check(spec)? }
+  let usual = if asked.length() > 0 {
+    pairs::Usual { specs: asked }
+  } else {
+    pairs::usual(repo, name).await?
+  }
+  let quiet = given.on("quiet")
+  let shows = given.on("progress") || !quiet && !given.on("no-progress") && os::stderr().is_tty()
+  let program = if given.get("receive-pack") != "" {
+    given.get("receive-pack")
+  } else {
+    given.get("exec")
+  }
+  let order = Order {
+    remote: to,
+    address: "",
+    specs: usual.specs,
+    forced: given.on("force"),
+    leases: leases_in(repo, args).await?,
+    prunes: given.on("prune") || mirrors,
+    follows_tags: is_on(args, "follow-tags", repo.config.is_on("push.followtags", false)),
+    atomic: is_on(args, "atomic", false),
+    options: if given.all("push-option").length() > 0 {
+      given.all("push-option")
+    } else {
+      let none: [string] = []
+      for one in repo.config.values("push.pushoption") |none| |all| if one == "" {
+        none
+      } else {
+        all.push(one)
+      }
+    },
+    only_tries: given.on("dry-run"),
+    verifies: is_on(args, "verify", true),
+    quiet: !shows,
+    program,
+  }
+  let look = Look {
+    quiet,
+    verbose: given.on("verbose"),
+    porcelain: given.on("porcelain"),
+    only_tries: given.on("dry-run"),
+    follows: given.on("set-upstream") || usual.follows,
+    on: head::find(repo).await?.branch,
+  }
+  let lines: [string] = []
+  for address in push::addresses(repo.config, name) |Told { status: 0, out, lines }| |told| {
+    if look.verbose { os::eprint("Pushing to ${address::shown(address)}") }
+    let done =
+      push::push(repo, Order { ...order, address }, ask::at_terminal, heard::pushing(shows)).await?
+    said(repo, to, done, look, told).await?
+  }
+}
+
+// Whether `--name` or `--no-name` was given last.
+f is_on(args: [string], name: string, usual: boolean): boolean =
+  for arg in args.take_while(f(arg) = arg != "--") |usual| |is_on| if arg == "--" + name {
+    true
+  } else if arg == "--no-" + name {
+    false
+  } else {
+    is_on
+  }
+
+// What to push: `tag` before a name is for a tag.
+f specs_in(
+  repo: Repo,
+  remote: string,
+  names: [string],
+  deletes: boolean,
+): Task<Result<[Refspec], Usage | GitError>> {
+  let none: [Refspec] = []
+  let done = for name in names |{ all: none, is_tag: false }| |s| if name == "tag" && !s.is_tag {
+    { ...s, is_tag: true }
+  } else {
+    let whole = if s.is_tag { "refs/tags/" + name } else { name }
+    if deletes && name.contains(":") { bad("--delete only accepts plain target ref names")? }
+    let spec = if deletes {
+      Refspec::parse(":" + whole)
+    } else {
+      pairs::placed(repo, remote, whole).await?
+    }
+    { all: s.all.push(spec), is_tag: false }
+  }
+  if done.is_tag { bad("tag shorthand without <tag>")? }
+  done.all
+}
+
+f leases_in(repo: Repo, args: [string]): Task<Result<[Lease], GitError>> {
+  let none: [Lease] = []
+  let flag = "--force-with-lease"
+  for arg in args.take_while(f(arg) = arg != "--") |none| |all| if arg == "--no-force-with-lease" {
+    none
+  } else if arg == flag {
+    all.push(Lease { name: "", expects: Expects::Ours })
+  } else if arg.starts_with(flag + "=") {
+    let text = arg.slice(flag.length() + 1)
+    let colon = text.index_of(":")
+    let name = if colon < 0 { text } else { text.slice(0, colon) }
+    let expects = if colon < 0 {
+      Expects::Ours
+    } else if colon + 1 == text.length() {
+      Expects::Nothing
+    } else {
+      let own = text.slice(colon + 1)
+      match revision::find(repo, own).await? {
+        Option::Some(id) => Expects::Is(id),
+        Option::None => bad("cannot parse expected object name '${own}'")?,
+      }
+    }
+    all.push(Lease { name, expects })
+  } else {
+    all
+  }
+}
+
+struct Look {
+  quiet: boolean,
+  verbose: boolean,
+  porcelain: boolean,
+  only_tries: boolean,
+  follows: boolean, // whether our branches are to follow what they were pushed to
+  on: string, // the branch we're on
+}
+
+// Adds what's to be said of a push to `told`, as git says it.
+f said(
+  repo: Repo,
+  to: Remote,
+  done: push::Done,
+  look: Look,
+  told: Told,
+): Task<Result<Told, GitError | ProcessError>> {
+  let wrong = for why in done.wrong { "error: ${why}" }
+  let trouble = if done.trouble == "" {
+    []
+  } else {
+    ["error: remote unpack failed: ${done.trouble}"]
+  }
+  let is_done = done.wrong.length() == 0 && done.trouble == "" && !done.stopped
+  let is_fine = is_done && done.refs.all(f(one) = one.outcome.is_fine())
+  let is_same = f(one: Pushed) = one.outcome is Outcome::Same
+  let same = if look.verbose || look.porcelain {
+    for one in done.refs where is_same(one) { one }
+  } else {
+    []
+  }
+  let fine = for one in done.refs where one.outcome.is_fine() && !is_same(one) { one }
+  let not = for one in done.refs where !one.outcome.is_fine() { one }
+  let shown = if done.stopped || look.quiet && is_fine { [] } else { same + fine + not }
+  let digits = for one in shown |repo.digits| |most| {
+    let long = for id in [one.from, one.to] |most| |most| {
+      let own = repo.store.short(id, repo.digits).await?.length()
+      if own > most { own } else { most }
+    }
+    long
+  }
+  let none: [string] = []
+  let rows = for one in shown |none| |rows|
+    rows.push(row(repo, one, look.porcelain, digits * 2 + 3).await?)
+  let table = if rows.length() > 0 { ["To ${done.address}"] + rows } else { [] }
+  let out = if look.porcelain {
+    for line in table |told.out| |out| out.line(line)?
+  } else {
+    told.out
+  }
+  let out = if look.follows { followed(repo, to, done.refs, look, out).await? } else { out }
+  // (That's if it went as it should, even if some refs weren't pushed.)
+  let out = if look.porcelain && is_done { out.line("Done")? } else { out }
+  // (Only if they're somewhere here, and with `-v`.)
+  let kept = if !look.verbose || look.only_tries || done.stopped || to.name == "" {
+    []
+  } else {
+    (for one in done.refs where one.outcome.is_fine() {
+      match push::tracked(to, one.theirs) {
+        Option::Some(name) => ["updating local tracking ref '${name}'"],
+        Option::None => [],
+      }
+    }).flatten()
+  }
+  let end = if !is_fine {
+    ["error: failed to push some refs to '${done.address}'"] + hints(repo, done.refs, look.on)
+  } else if !look.porcelain && !look.quiet && fine.length() == 0 {
+    ["Everything up-to-date"]
+  } else {
+    []
+  }
+  Told {
+    status: if is_fine { told.status } else { 1 },
+    out,
+    lines: told.lines + wrong + trouble + (if look.porcelain { [] } else { table }) + kept + end,
+  }
+}
+
+f short_name(name: string): string = match ["refs/heads/", "refs/tags/", "refs/remotes/"].find(
+  f(start) = name.starts_with(start),
+) {
+  Option::Some(start) => name.slice(start.length()),
+  Option::None => name,
+}
+
+f row(repo: Repo, one: Pushed, porcelain: boolean, width: i32): Task<Result<string, GitError>> {
+  let kind = if one.theirs.starts_with("refs/tags/") {
+    "tag"
+  } else if one.theirs.starts_with("refs/heads/") {
+    "branch"
+  } else {
+    "reference"
+  }
+  let between = f(dots: string): Task<Result<string, GitError>> {
+    let short = f(id: Oid): Task<Result<string, GitError>> =
+      repo.store.short(id, repo.digits).await?
+    "${short(one.from).await?}${dots}${short(one.to).await?}"
+  }
+  let (code, what, why) = match one.outcome {
+    Outcome::Same => ("=", "[up to date]", ""),
+    Outcome::New => ("*", "[new ${kind}]", ""),
+    Outcome::Forward => (" ", between("..").await?, ""),
+    Outcome::Forced => ("+", between("...").await?, "forced update"),
+    Outcome::Gone => ("-", "[deleted]", ""),
+    Outcome::Refused { why } => ("!", "[rejected]", why),
+    Outcome::Failed { why } => ("!", "[remote rejected]", why),
+    Outcome::Unknown => ("!", "[remote failure]", "remote failed to report status"),
+  }
+  let end = if why == "" { "" } else { " (${why})" }
+  let is_gone = one.outcome is Outcome::Gone || one.ours == ""
+  if porcelain {
+    "${code}\t${if is_gone { "" } else { one.ours }}:${one.theirs}\t${what}${end}"
+  } else {
+    let from = if is_gone { "" } else { "${short_name(one.ours)} -> " }
+    " ${code} ${what.pad_end(width)} ${from}${short_name(one.theirs)}${end}"
+  }
+}
+
+// What to do about the refs that weren't pushed, unless the settings say not to say.
+f hints(repo: Repo, refs: [Pushed], on: string): [string] {
+  let is_why = f(one: Pushed, text: string) = match one.outcome {
+    Outcome::Refused { why } => why == text,
+    _ => false,
+  }
+  let has = f(why: string) = refs.any(f(one) = is_why(one, why))
+  let (advice, text) = if refs.any(f(one) = one.theirs == on && is_why(one, "non-fast-forward")) {
+    (
+      "pushnonffcurrent",
+      "Updates were rejected because the tip of your current branch is behind\nits remote counterpart. If you want to integrate the remote changes,\nuse 'git pull' before pushing again.\nSee the 'Note about fast-forwards' in 'git push --help' for details.",
+    )
+  } else if has("non-fast-forward") {
+    (
+      "pushnonffmatching",
+      "Updates were rejected because a pushed branch tip is behind its remote\ncounterpart. If you want to integrate the remote changes, use 'git pull'\nbefore pushing again.\nSee the 'Note about fast-forwards' in 'git push --help' for details.",
+    )
+  } else if has("already exists") {
+    ("pushalreadyexists", "Updates were rejected because the tag already exists in the remote.")
+  } else if has("fetch first") {
+    (
+      "pushfetchfirst",
+      "Updates were rejected because the remote contains work that you do not\nhave locally. This is usually caused by another repository pushing to\nthe same ref. If you want to integrate the remote changes, use\n'git pull' before pushing again.\nSee the 'Note about fast-forwards' in 'git push --help' for details.",
+    )
+  } else if has("needs force") {
+    (
+      "pushneedsforce",
+      "You cannot update a remote ref that points at a non-commit object,\nor update a remote ref to make it point at a non-commit object,\nwithout using the '--force' option.",
+    )
+  } else {
+    ("", "")
+  }
+  let is_told =
+    repo.config.is_on("advice.${advice}", true)
+      && repo.config.is_on("advice.pushupdaterejected", true)
+  if advice == "" || !is_told { [] } else { for line in text.split("\n") { "hint: ${line}" } }
+}
+
+// Has our branches follow those they were pushed to.
+f followed(
+  repo: Repo,
+  to: Remote,
+  refs: [Pushed],
+  look: Look,
+  out: Out,
+): Task<Result<Out, GitError | ProcessError>> {
+  let name = if to.name == "" { to.address } else { to.name }
+  for one in refs where one.outcome.is_fine()
+    && one.ours != ""
+    && one.theirs.starts_with("refs/heads/") |out| |out| {
+    let ours = if one.ours == "HEAD" { look.on } else { one.ours }
+    if !ours.starts_with("refs/heads/") {
+      out
+    } else if look.only_tries {
+      out.line("Would set upstream of '${short_name(ours)}' to '${short_name(one.theirs)}' of '${name}'")?
+    } else {
+      let done = branch::follow_at(repo, ours, name, [one.theirs]).await?
+      follows(out, short_name(ours), done, look.quiet)?
+    }
+  }
+}
+
+use file
+use git::fixture
+use git::fixture::{ Fixture, GitFailed }
+use git::oid::{ Hash }
+use git::remote::served
+use git::remote::served::{ Manner, Served }
+use root::src::compared
+
+// What a server refuses.
+let HOOK = "#!/bin/sh
+case $1 in
+*/refused) echo 'No ducks here.'; exit 1;;
+esac
+"
+
+f pushes(
+  hash: Hash,
+  manner: Manner,
+): Task<Result<boolean, GitError | GitFailed | ProcessError | FileError | NetError>> {
+  let (ours, theirs) = (fixture::branched(hash).await?, fixture::branched(hash).await?)
+  with let ours = ours {
+    with let theirs = theirs {
+      with let there = fixture::empty(hash).await? {
+        with let server = served::serve(there.path, manner).await? {
+          for (made, name) in [(ours, "ours.git"), (theirs, "theirs.git")] {
+            there.git(["init", "-q", "--bare", "--object-format=${hash.name()}", name]).await?
+            let path = "${there.path}/${name}"
+            made.git([
+              "push",
+              "-q",
+              path,
+              "main~1:refs/heads/main",
+              "feat/one:refs/heads/dev",
+            ]).await?
+            file::write(path + "/hooks/update", HOOK).await?
+            file::set_mode(path + "/hooks/update", "755").await?
+            made.git(["config", "remote.origin.url", "${server.address}/${name}"]).await?
+            for { name, value } in server.settings.all {
+              made.git([
+                "config",
+                name,
+                match value { Option::Some(text) => text, Option::None => "" },
+              ]).await?
+            }
+          }
+          let plain = f(text: string) = text
+            .replace(ours.path, "<>")
+            .replace(theirs.path, "<>")
+            .replace("theirs.git", "ours.git")
+          let state = f(
+            made: Fixture,
+            name: string,
+          ): Task<Result<string, GitFailed | ProcessError>> {
+            let own = compared::state(made).await?
+            let refs = there.git(["--git-dir=" + name, "for-each-ref"]).await?
+            let wrong = there.git(["--git-dir=" + name, "fsck", "--strict", "--no-dangling"]).await?
+            plain("${refs}${wrong}${own}")
+          }
+          let setup = compared::as_git(ours)
+          let steps = [
+            "!config branch.main.merge refs/heads/main",
+            "push",
+            "push",
+            "push -v",
+            "push --porcelain",
+            "!commit -q --allow-empty -m new",
+            "push -n",
+            "push --porcelain origin main",
+            "push origin side feat/one:refs/heads/one",
+            "push origin side:new",
+            "push origin side~1:refs/heads/newer",
+            "push origin side~1:newest",
+            "push origin side~1",
+            "push origin HEAD^{tree}:tree",
+            "push origin nothing",
+            "push origin main:refused side:taken",
+            "push --atomic origin main:refused side:taken",
+            "push origin :new",
+            "push origin :none",
+            "push origin -d one newer",
+            "push --delete origin none",
+            "push --tags",
+            "push --tags -f origin main",
+            "!tag -f v1.9 side",
+            "push --tags",
+            "push origin +v1.9",
+            "!reset -q --hard main~3",
+            "push",
+            "push --porcelain",
+            "push --atomic origin main feat/one",
+            "push origin main:dev",
+            "push --force-with-lease",
+            "push --force-with-lease=dev:main~1 origin main:dev",
+            "push --force-with-lease=dev origin main:dev",
+            "push --force-with-lease=more: origin main:more",
+            "!checkout -q feat/one",
+            "push",
+            "push origin HEAD",
+            "push -u origin HEAD",
+            "push -u -n origin side:side",
+            "!checkout -q -b more main~2",
+            "push",
+            "push -u",
+            "push --set-upstream origin",
+            "push",
+            "!checkout -q side",
+            "push -q origin side:main",
+            "push -q origin :main",
+            "push origin :",
+            "push --all",
+            "push --all origin",
+            "push --prune origin refs/heads/*",
+            "!tag -a -m last last",
+            "!commit -q --allow-empty -m newest",
+            "push --follow-tags origin side",
+            "push -f --prune origin refs/heads/*:refs/copy/*",
+            "!config remote.origin.push refs/heads/*:refs/copy/*",
+            "push origin side",
+            "push --force",
+            "!config --unset remote.origin.push",
+            "!config push.default current",
+            "push",
+            "!config push.default matching",
+            "push",
+            "!config push.default upstream",
+            "push",
+            "!config push.default nothing",
+            "push",
+            "!checkout -q --detach",
+            "!config push.default simple",
+            "push",
+            "push --mirror",
+            "!branch -D more",
+            "push --mirror",
+            "push --mirror origin main",
+            "push --tags --all",
+            "push -d origin",
+            "push origin tag v1.0 tag",
+          ]
+          for step in steps {
+            let args = step.replace("!", "").split(" ")
+            if step.starts_with("!") {
+              for made in [ours, theirs] { made.git(args).await? }
+            } else {
+              let own = match done(setup, args.slice(1), out=out::KEPT).await {
+                Result::Ok(told) => (
+                  told.status,
+                  told.out.held.to_text_lossy(),
+                  (for line in told.lines { line + "\n" }).join(""),
+                ),
+                Result::Err(error) => (128, "", "fatal: ${error.message()}\n"),
+              }
+              let ran = os::run("git", args, cwd=theirs.path, env=fixture::ALWAYS).await?
+              let status = match ran.exit {
+                Exit::Success => 0,
+                Exit::Code { code } => code as i32,
+                _ => -1,
+              }
+              let lines = for line in ran.stderr
+                .to_text_lossy()
+                .split("\n") where !line.starts_with("remote: ")
+                && !line.starts_with("Pushing to ") { line }
+              // (Over SSH, it also says how it found out.)
+              let lines = lines
+                .join("\n")
+                .replace(
+                  "error: atomic push failed for ref refs/heads/main. status: 2\n\nfatal: the remote end hung up unexpectedly\n",
+                  "",
+                )
+              let its = (status, ran.stdout.to_text_lossy(), lines)
+              assert(
+                (own.0, plain(own.1), plain(own.2)) == (its.0, plain(its.1), plain(its.2)),
+                step,
+              )
+              assert(state(ours, "ours.git").await? == state(theirs, "theirs.git").await?, step)
+            }
+          }
+        }
+      }
+    }
+  }
+  true
+}
+
+test "pushes what git does, and says it as git does" {
+  let ways = (for manner in served::WAYS { (Hash::Sha1, manner) }).push((Hash::Sha256, Manner {}))
+  let all = for (hash, manner) in ways { pushes(hash, manner) }
+  for one in all.await { assert(one?) }
+}
