@@ -7,14 +7,8 @@ They do a day's work on a repository with SHA-1 or SHA-256 ids: cloning, fetchin
 branches, commits, diffs and history, and merging and rebasing. What's left is making it quicker on very large
 repositories, and commands that look after one: see [the plan](PLAN.md).
 
-It's for native programs, so it needs a `ds` built with LLVM. It has to be from Duckstruct's `dev` branch, as
-what [duckstruct#317](https://github.com/jharrilim/duckstruct/pull/317),
-[duckstruct#319](https://github.com/jharrilim/duckstruct/pull/319),
-[duckstruct#321](https://github.com/jharrilim/duckstruct/pull/321),
-[duckstruct#322](https://github.com/jharrilim/duckstruct/pull/322),
-[duckstruct#323](https://github.com/jharrilim/duckstruct/pull/323),
-[duckstruct#328](https://github.com/jharrilim/duckstruct/pull/328) and
-[duckstruct#329](https://github.com/jharrilim/duckstruct/pull/329) changed isn't on `main` yet.
+It's for native programs, so it needs a `ds` built with LLVM. It has to be from Duckstruct's `main` branch, with
+[duckstruct#329](https://github.com/jharrilim/duckstruct/pull/329) or later.
 
 ## Add it
 
