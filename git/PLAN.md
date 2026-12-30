@@ -3,7 +3,7 @@
 A git that's written in Duckstruct: a library, `git`, and a program built on it. It reads and
 writes the same repositories as git does, byte for byte, and never runs the `git` command.
 
-This says what to build, in what order, and how we'll know it works. The first four
+This says what to build, in what order, and how we'll know it works. The first six
 [milestones](#milestones) are done: see [the README](README.md) for what there is so far.
 
 ## What it's for
@@ -111,8 +111,6 @@ They were tried on real data before milestone 1:
 
 ## Layout
 
-Those marked `+` are still to be written.
-
 ```
 git/
   duckstruct.toml          the library (kind = "modules"), and the workspace
@@ -174,7 +172,21 @@ git/
     diff/show.ds           patches as git writes them
     diff/combined.ds       those of merges
     diff/stat.ds           counting lines
-  + merge.ds
+    diff/histogram.ds      another way to find the lines, that merging uses
+    merge.ds               merging commits, with more than one base
+    join.ds                merging into the branch we're on, to the end
+    merge/texts.ds         merging the lines of a file, and the ways to show conflicts
+    merge/contents.ds      merging a file as its attributes say
+    merge/sides.ds         what three trees have, side by side
+    merge/renames.ds       which files and folders were moved on each side
+    merge/hashed.ds        the order git goes through them in, where it matters
+    merge/trees.ds         putting it together: a tree, conflicts, and what there's to say
+    merge/simple.ds        several branches at once
+    merge/landing.ds       having the files and the index be like that
+    merge/wording.ds       the message of a merge
+    pick.ds, sequence.ds   cherry-picks and reverts, one or more
+    rebase.ds, patches.ds  moving commits, and finding which are there already
+    stash.ds, carry.ds     putting changes aside, and taking them to another commit
     clone.ds
     remote.ds              fetching
     push.ds                pushing, with push/pairs.ds for which refs go where
@@ -207,6 +219,8 @@ git/
     src/listed.ds          which branches or tags to list
     src/going.ds           what `switch` and `checkout` share, and src/bringing.ds that and `restore`
     src/editor.ds          having someone write a message
+    src/merged.ds, src/picks.ds, src/aside.ds, src/changed.ds
+                           what the commands that merge share
     src/compared.ds        for the tests: doing the same with git
     src/commands/*.ds      one for each command, with no git logic in them
 ```
