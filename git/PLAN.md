@@ -3,7 +3,8 @@
 A git that's written in Duckstruct: a library, `git`, and a program built on it. It reads and
 writes the same repositories as git does, byte for byte, and never runs the `git` command.
 
-Nothing is built yet. This says what to build, in what order, and how we'll know it works.
+This says what to build, in what order, and how we'll know it works. [Milestone 1](#1-read-any-repository)
+is done: see [the README](README.md) for what there is so far.
 
 ## What it's for
 
@@ -71,8 +72,8 @@ Each of these could have stopped the project, so each was tried in a small progr
 ### Added to Duckstruct first
 
 These were missing from Duckstruct, and are useful to more than this package, so they were added to it
-first. They're on its branch `claude/std-for-git`, and aren't in a release yet. This package needs a `ds`
-that has them.
+first, by [duckstruct#317](https://github.com/jharrilim/duckstruct/pull/317). They aren't in a release yet,
+and this package needs a `ds` that has them.
 
 | Added | For |
 |---|---|
@@ -98,38 +99,56 @@ They were tried on real data before milestone 1:
 
 ## Layout
 
+Those marked `+` are still to be written.
+
 ```
 git/
-  duckstruct.toml        the library (kind = "modules"), and the workspace
+  duckstruct.toml          the library (kind = "modules"), and the workspace
   README.md
   src/
-    lib.ds               Repository, and what programs use
-    fs.ds                lock files, and replacing a file in one step
-    oid.ds               ids, short ids, and which hash
-    object.ds            blobs, trees, commits and tags, to and from bytes
-    store.ds             finds an object, wherever it is
+    lib.ds                 Repository, and what programs use
+    error.ds               GitError
+    fs.ds                  replacing a file in one step, and (+) lock files
+    text.ds                lines, numbers and quoted paths, in bytes
+    oid.ds                 ids, and which hash
+    object.ds              blobs, trees, commits and tags, to and from bytes
+    tree.ds                finding what's in trees
+    store.ds               finds an object, wherever it is
     store/loose.ds
-    store/pack.ds        packs and their indexes, reading
-    store/delta.ds       applying and making deltas
-    store/write_pack.ds  making a pack, and indexing one that arrived
-    refs.ds              branches, tags, HEAD, packed-refs and reflogs
-    revision.ds          `HEAD~2`, `main..topic`, `@{1}`, `:/text`
-    walk.ds              history: order, limits, merge bases
+    store/pack.ds          packs and their indexes, reading
+    store/delta.ds         applying (+ and making) deltas
+  + store/write_pack.ds    making a pack, and indexing one that arrived
     config.ds
-    index.ds             the index: versions 2, 3 and 4
-    ignore.ds            .gitignore, and the patterns .gitattributes shares
-    worktree.ds          checkout and status
-    diff.ds              trees against trees, and lines against lines
-    merge.ds
-    remote.ds            clone, fetch and push
-    remote/pkt.ds        the protocol's lines
-    remote/http.ds
-    remote/ssh.ds
+    repository.ds          finding, checking and making repositories
+    refs.ds                branches, tags, HEAD, packed-refs and reflogs
+    refspec.ds             `+refs/heads/*:refs/remotes/origin/*`
+    revision.ds            `HEAD~2`, `main..topic`, `@{1}`, `:/text`
+    walk.ds                history: order, limits, merge bases
+    history.ds             picking commits from a walk
+    objects.ds             what commits need, for `rev-list --objects` and later for pushing
+    queue.ds               what a walk goes to next
+    format.ds              commits as `git log` shows them
+    date.ds, mailmap.ds, notes.ds
+    glob.ds                patterns such as `refs/heads/*`
+    convert.ds             which files git changes as it adds them (+ and changing them)
+    fixture.ds             repositories for the tests
+  + index.ds               the index: versions 2, 3 and 4
+  + ignore.ds              .gitignore, and the patterns .gitattributes shares
+  + worktree.ds            checkout and status
+  + diff.ds                trees against trees, and lines against lines
+  + merge.ds
+  + remote.ds              clone, fetch and push
+  + remote/pkt.ds          the protocol's lines
+  + remote/http.ds
+  + remote/ssh.ds
   cli/
-    duckstruct.toml      the program, `dgit`
+    duckstruct.toml        the program, `dgit`
     src/main.ds
-    src/args.ds
-    src/commands/*.ds    one for each command, with no git logic in them
+    src/setup.ds           `-C`, `-c`, and git's environment variables
+    src/args.ds            `-3`, and flags that stand for revisions
+    src/asked.ds           which commits, as `log` and `rev-list` take them
+    src/out.ds             output, gathered up
+    src/commands/*.ds      one for each command, with no git logic in them
 ```
 
 Using the library should look like this:
@@ -139,7 +158,7 @@ use git::{ Repository }
 
 let repo = Repository::open(".").await?
 let head = repo.resolve("HEAD").await?
-for commit in repo.log(head, most=10).await? { print("${commit.id.short()} ${commit.subject()}") }
+for one in repo.log(head, most=10).await? { print("${one.id.short()} ${one.commit.subject().to_text_lossy()}") }
 for change in repo.status().await? { print("${change.kind} ${change.path.to_text_lossy()}") }
 ```
 
@@ -155,6 +174,20 @@ Ids and both hashes, loose objects, packs with an index, deltas, refs, config, r
   (no patches)
 - **Done when:** for a few real repositories, one of them SHA-256, `cat-file --batch-all-objects` and
   `rev-list --all` print exactly what git's do.
+- **Done.** They do, for this repository (SHA-256), a clone of Duckstruct (SHA-1, 12,000 objects) and one
+  made to have 100,000 commits. So did 17,000 other commands, over repositories with odd names,
+  tangled histories and wrong clocks, but for what the README lists.
+
+| Time, in seconds | git 2.43 | `dgit` |
+|---|---|---|
+| `cat-file --batch-all-objects --batch`, 12,000 objects, 152 MB | 0.66 | 1.10 |
+| `rev-list --all`, 100,000 commits | 0.49 | 1.11 |
+| `rev-list --count --objects main`, the same | 1.17 | 2.99 |
+| `rev-list --topo-order main`, the same | 0.49 | 2.31 |
+| `log`, the same | 0.69 | 3.81 |
+| `log --oneline`, the same | 0.58 | 5.48 |
+
+The last three take more than the 3 times as long that milestone 7 allows.
 
 ### 2. The index and the working tree
 

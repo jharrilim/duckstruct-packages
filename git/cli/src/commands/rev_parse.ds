@@ -56,6 +56,29 @@ struct Single { point: Point, name: string }
 // What the arguments left can be: anything, files that have to be there, or what comes after `--`.
 enum Rest { Any, Files, All }
 
+// Flags that git acts on, and we don't. It prints any that it doesn't know, for whoever asked to use.
+let NOT_KNOWN = [
+  "--after",
+  "--before",
+  "--bisect",
+  "--disambiguate",
+  "--end-of-options",
+  "--exclude-hidden",
+  "--local-env-vars",
+  "--output-object-format",
+  "--parseopt",
+  "--path-format",
+  "--prefix",
+  "--resolve-git-dir",
+  "--shared-index-path",
+  "--show-object-format",
+  "--show-ref-format",
+  "--since",
+  "--sq",
+  "--sq-quote",
+  "--until",
+]
+
 pub f run(setup: Setup, args: [string]): Task<Result<i32, GitError | ProcessError | Usage>> {
   if args.length() == 0 {
     0
@@ -179,6 +202,8 @@ f read(
       } else if args::stands_for_revisions(arg) {
         for one in asked::refs_for(repo, arg, false).await? |mode| |mode|
           show(repo, mode, Point { id: one.id, wanted: true }, Option::Some(one.name)).await?
+      } else if NOT_KNOWN.any(f(name) = arg == name || arg.starts_with(name + "=")) {
+        stopped(mode, GitError::Unsupported { what: "`rev-parse ${arg}`" })?
       } else if arg.starts_with("-") && arg.length() > 1 {
         if mode.flags && mode.others { line(arg)? } else { mode }
       } else {

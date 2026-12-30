@@ -54,11 +54,15 @@ pub f number_in(data: bytes, base: i64): Option<i64> = if data.length() == 0 || 
 
 pub f decimal(data: bytes): Option<i64> = number_in(data, 10i64)
 
-// A path as git prints it: in quotes, with what isn't plain ASCII escaped, if any of it needs that.
-pub f quoted(path: bytes): bytes = if path.to_array().all(is_plain) {
+// A path as git prints it: in quotes, with what isn't plain ASCII escaped, if any of it needs that. With
+// `whole`, only ASCII can need it (as `core.quotePath` set to `false` is for).
+pub f quoted(path: bytes, whole: boolean = false): bytes = if path
+  .to_array()
+  .all(f(byte) = is_plain(byte) || whole && byte >= 128u8) {
   path
 } else {
-  let inside = for byte in path |b""| |out| out + escaped(byte)
+  let inside = for byte in path |b""| |out|
+    out + (if whole && byte >= 128u8 { [byte].to_bytes() } else { escaped(byte) })
   b"\"" + inside + b"\""
 }
 
@@ -130,5 +134,7 @@ test "counts columns" {
 test "quotes only the paths that need it" {
   assert(quoted(b"a b/c.txt") == b"a b/c.txt")
   assert(quoted(b"caf\xc3\xa9") == b"\"caf\\303\\251\"")
+  assert(quoted(b"caf\xc3\xa9", whole=true) == b"caf\xc3\xa9")
+  assert(quoted(b"\xc3\xa9\t", whole=true) == b"\"\xc3\xa9\\t\"")
   assert(quoted(b"a\"b\\c\nd\x01") == b"\"a\\\"b\\\\c\\nd\\001\"")
 }

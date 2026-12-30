@@ -1,7 +1,7 @@
 // Where a repository is, and what it says about itself: finding one, checking that we know all it
 // uses, and making a new one.
 use config
-use config::{ Config }
+use config::{ Around, Config }
 use error::{ GitError, fail, io, io_if_there }
 use file
 use file::{ FileKind }
@@ -10,7 +10,7 @@ use oid::{ Hash, Oid }
 use os
 use path
 use refs
-use refs::{ Refs }
+use refs::{ Refs, Target }
 use store
 use store::{ Store }
 use text
@@ -125,7 +125,7 @@ pub f at(folder: string, work_tree: Option<string>, own: Config): Task<Result<Re
     fail(GitError::Unsupported { what: "replacing objects (`git replace`)" })?
   }
   let store = store::open(folder + "/objects", hash).await?
-  let config = own.with(its)
+  let config = config::settled(own.with(its), around(folder, refs).await?).await?
   Repo {
     folder,
     work_tree: work_tree_of(folder, work_tree, its),
@@ -137,6 +137,17 @@ pub f at(folder: string, work_tree: Option<string>, own: Config): Task<Result<Re
     refs,
     shallow: shallow_in(folder, hash).await?,
   }
+}
+
+f around(folder: string, refs: Refs): Task<Result<Around, GitError>> {
+  let branch = match refs.read("HEAD").await? {
+    Option::Some(Target::Name(name)) => match name.strip_prefix("refs/heads/") {
+      Option::Some(branch) => branch,
+      Option::None => "",
+    },
+    _ => "",
+  }
+  Around { folder, branch }
 }
 
 f work_tree_of(folder: string, found: Option<string>, its: Config): Option<string> =
@@ -185,7 +196,8 @@ f checked(its: Config): Result<Hash, GitError> {
 
 // With `settings`, which count over the repository's own.
 pub f with_settings(repo: Repo, settings: Config): Task<Result<Repo, GitError>> {
-  let config = repo.config.with(settings)
+  let own = config::settled(settings, around(repo.folder, repo.refs).await?).await?
+  let config = repo.config.with(own)
   Repo { ...repo, config, digits: digits_in(config, repo.store).await? }
 }
 
@@ -325,5 +337,67 @@ test "refuses what it doesn't know" {
       file::write(folder.path + "/config", text).await?
       assert((find(folder.path, NOBODY).await is Result::Ok) == is_fine, text)
     }
+  }
+}
+
+test "includes settings where git does" {
+  with let made = fixture::empty(Hash::Sha1).await? {
+    let git = f(args: [string]): Task<Result<string, ProcessError>> = os::run(
+      "git",
+      args,
+      cwd=made.path + "/pond/Duck",
+      env=fixture::ALWAYS.set("GIT_CONFIG_GLOBAL", made.path + "/own"),
+    ).await?.text()
+    let folder = made.path + "/pond/Duck"
+    file::make_folder(folder).await?
+    file::make_link("pond/Duck", made.path + "/linked").await?
+    os::run("git", ["init", "-q", "-b", "topic/one"], cwd=folder).await?
+    let conditions = [
+      "gitdir:${made.path}/pond/", // a folder it's in
+      "gitdir:${made.path}/pond", // which has to be all of it
+      "gitdir:${made.path}/linked/", // through a link
+      "gitdir:./pond/", // from the file that says it
+      "gitdir:pond/", // anywhere
+      "gitdir:Duck/.git",
+      "gitdir:duck/.git",
+      "gitdir/i:duck/.git",
+      "gitdir:~/",
+      "gitdir:/",
+      "gitdir:*/.git",
+      "gitdir:**/.git",
+      "onbranch:topic/",
+      "onbranch:topic",
+      "onbranch:topic/*",
+      "onbranch:*",
+      "onbranch:**",
+      "hasconfig:remote.*.url:https://example.com/**",
+      "hasconfig:remote.*.url:https://example.com/*",
+      "hasconfig:remote.*.url:https://example.org/",
+      "nothing:known",
+    ]
+    file::write(
+      folder + "/.git/other",
+      "[a]\nx = 0\n[includeIf \"onbranch:topic/\"]\npath = more\n",
+    ).await?
+    file::write(folder + "/.git/more", "[a]\nmore = yes\n").await?
+    let own = for at in 0..conditions.length() |"[a]\nx = none\n"| |own| {
+      file::write("${made.path}/${at}", "[a]\nx = ${at}\n").await?
+      own + "[includeIf \"${conditions[at]}\"]\npath = ${at}\n[a]\nlast = ${at}\n"
+    }
+    file::write(made.path + "/own", own).await?
+    let its =
+      file::read(folder + "/.git/config").await?
+        + "[remote \"origin\"]\nurl = https://example.com/a/b\n[includeIf \"onbranch:**\"]\npath = other\n"
+    file::write(folder + "/.git/config", its).await?
+
+    let repo = find(folder, config::in_file(made.path + "/own").await?).await?
+    for name in ["a.x", "a.last", "a.more"] {
+      let expected = git(["config", "--get-all", name]).await?
+      let got = for value in repo.config.values(name) |""| |all| all + value + "\n"
+      assert(got == expected, name)
+    }
+    // Some hold and some don't, or this shows nothing.
+    let count = repo.config.values("a.x").length()
+    assert(count > 8 && count < conditions.length(), "${count}")
   }
 }

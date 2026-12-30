@@ -21,7 +21,13 @@ pub f run(setup: Setup, args: [string]): Task<Result<i32, GitError | FlagError |
   let name = if given.get("object-format") != "" {
     given.get("object-format")
   } else {
-    match os::env("GIT_DEFAULT_HASH") { Option::Some(name) => name, Option::None => "sha1" }
+    match os::env("GIT_DEFAULT_HASH") {
+      Option::Some(name) => name,
+      Option::None => match config.get("init.defaultobjectformat") {
+        Option::Some(name) => name,
+        Option::None => "sha1",
+      },
+    }
   }
   let hash = match Hash::named(name) {
     Option::Some(hash) => hash,
@@ -32,6 +38,21 @@ pub f run(setup: Setup, args: [string]): Task<Result<i32, GitError | FlagError |
   } else {
     match config.get("init.defaultbranch") { Option::Some(name) => name, Option::None => "master" }
   }
+  let is_set = f(name: string) = match os::env(name) {
+    Option::Some(value) => value != "",
+    Option::None => false,
+  }
+  if is_set("GIT_TEMPLATE_DIR") || config.get("init.templatedir") is Option::Some {
+    Result::Err(GitError::Unsupported { what: "`init` with a template" })?
+  }
+  let refs = match os::env("GIT_DEFAULT_REF_FORMAT") {
+    Option::Some(name) => name,
+    Option::None => match config.get("init.defaultrefformat") {
+      Option::Some(name) => name,
+      Option::None => "files",
+    },
+  }
+  if refs != "files" { Result::Err(GitError::Unsupported { what: "keeping refs as `${refs}`" })? }
   if setup.repository != "" {
     Result::Err(GitError::Unsupported { what: "`init` with `GIT_DIR`" })?
   }

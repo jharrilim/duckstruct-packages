@@ -1,0 +1,143 @@
+// What git changes in a file as it adds it: the ends of its lines, `$Id: ... $`, and what filters
+// such as LFS's do. We don't do any of that yet, so this finds the files git may change, to refuse
+// them rather than keep something else than git would.
+use config::{ Config }
+use error::{ GitError, fail, io_if_there }
+use file
+use os
+use path
+use repository::{ Repo }
+use text
+
+// An error if git may add the file `path`, which is whole and has `data` in it, as anything else than
+// `data`. `config` has the settings, and `repo` is where it's added, if that's anywhere.
+pub f check(
+  config: Config,
+  repo: Option<Repo>,
+  path: string,
+  data: bytes,
+): Task<Result<boolean, GitError>> {
+  let has_returns = data.contains(b"\r\n")
+  let auto = match config.get("core.autocrlf") { Option::Some(value) => value, Option::None => "" }
+  if has_returns && (auto.to_lowercase() == "input" || config.is_on("core.autocrlf", false)) {
+    fail(GitError::Unsupported {
+      what: "adding `${path}`, whose lines end in `\\r\\n`, with `core.autocrlf`",
+    })?
+  }
+  for from in attribute_files(config, repo, path) {
+    let all = match io_if_there(file::read_bytes(from).await)? {
+      Option::Some(all) => all,
+      Option::None => b"",
+    }
+    for line in text::lines(all) where !text::trimmed(line).starts_with(b"#") {
+      for word in line.to_text_lossy().words() {
+        // (`-text` is to leave it as it is.)
+        let equals = word.index_of("=")
+        let name = if equals < 0 { word } else { word.slice(0, equals) }
+        let changes = match name {
+          "text" | "crlf" | "eol" => has_returns,
+          "ident" => data.contains(b"$Id:"),
+          "working-tree-encoding" => true,
+          "filter" => {
+            let filter = word.slice(equals + 1)
+            config.get("filter.${filter}.clean") is Option::Some
+              || config.get("filter.${filter}.process") is Option::Some
+          },
+          _ => false,
+        }
+        if changes {
+          fail(GitError::Unsupported { what: "adding `${path}` with `${word}` in ${from}" })?
+        }
+      }
+    }
+  }
+  true
+}
+
+// The files that may say what to do with the file `path`. (Not all of what they say is about it. We
+// don't look at that yet.)
+f attribute_files(config: Config, repo: Option<Repo>, path: string): [string] {
+  let home = match os::home() { Option::Some(home) => home, Option::None => "" }
+  let own = match config.get("core.attributesfile") {
+    Option::Some(value) => if value.starts_with("~/") { home + value.slice(1) } else { value },
+    Option::None => match os::env("XDG_CONFIG_HOME") {
+      Option::Some(folder) => folder + "/git/attributes",
+      Option::None => home + "/.config/git/attributes",
+    },
+  }
+  match repo {
+    Option::None => [],
+    Option::Some(repo) => {
+      let its = match repo.work_tree {
+        Option::Some(top) => if path.starts_with(top + "/") {
+          let names = path.slice(top.length() + 1).split("/")
+          for at in 0..names.length() {
+            path::join(top, names.slice(0, at).join("/")) + "/.gitattributes"
+          }
+        } else {
+          []
+        },
+        Option::None => [],
+      }
+      ["/etc/gitattributes", own] + its + [repo.folder + "/info/attributes"]
+    },
+  }
+}
+
+use config
+use fixture
+use oid::{ Hash }
+use repository
+
+test "refuses the files git would change, and only those" {
+  with let made = fixture::empty(Hash::Sha1).await? {
+    let path = made.path + "/src/file"
+    file::make_folder(made.path + "/src").await?
+    let nothing = Config { all: [] }
+    let filtered = nothing.set("filter.x.clean", Option::Some("tr a b"))
+    let texts = [b"plain\n", b"a\r\nb\r\n", b"$Id: 1 $\n"]
+    for { attributes, config, changed } in [
+      { attributes: "", config: nothing, changed: [false, false, false] },
+      {
+        attributes: "",
+        config: nothing.set("core.autocrlf", Option::Some("input")),
+        changed: [false, true, false],
+      },
+      {
+        attributes: "",
+        config: nothing.set("core.autocrlf", Option::Some("false")),
+        changed: [false, false, false],
+      },
+      { attributes: "* text=auto", config: nothing, changed: [false, true, false] },
+      { attributes: "* -text", config: nothing, changed: [false, false, false] },
+      { attributes: "file eol=lf", config: nothing, changed: [false, true, false] },
+      { attributes: "# text\n* ident", config: nothing, changed: [false, false, true] },
+      { attributes: "* filter=x", config: nothing, changed: [false, false, false] },
+      { attributes: "* filter=x", config: filtered, changed: [true, true, false] },
+    ] {
+      file::write(made.path + "/.gitattributes", attributes + "\n").await?
+      let repo =
+        repository::with_settings(repository::find(made.path, nothing).await?, config).await?
+      for at in 0..texts.length() {
+        file::write_bytes(path, texts[at]).await?
+        let settings = (for one in config.all {
+          [
+            "-c",
+            "${one.name}=${match one.value { Option::Some(value) => value, Option::None => "" }}",
+          ]
+        }).flatten()
+        let its = made.git(settings + ["hash-object", "src/file"]).await?
+        let plain = made.git(settings + ["hash-object", "--no-filters", "src/file"]).await?
+        assert((its != plain) == changed[at], "git, with ${attributes}, for ${at}")
+        let is_refused =
+          check(repo.config, Option::Some(repo), path, texts[at]).await is Result::Err
+        assert(is_refused || !changed[at], "${attributes}, for ${at}")
+        // With a filter that would change some files, any file is refused.
+        assert(
+          !is_refused || changed[at] || config.get("filter.x.clean") is Option::Some,
+          "${attributes}, for ${at}",
+        )
+      }
+    }
+  }
+}

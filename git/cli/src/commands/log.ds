@@ -1,13 +1,14 @@
 use file
 use flags::{ FlagError, Flags, Parsed }
 use git::date
-use git::error::{ GitError, io_if_there }
+use git::error::{ GitError, fail, io_if_there }
 use git::format
 use git::format::{ Manner }
 use git::history
 use git::history::{ History }
 use git::mailmap
 use git::mailmap::{ Mailmap }
+use git::notes
 use git::object
 use git::object::{ Kind }
 use git::repository::{ Repo }
@@ -20,8 +21,8 @@ use root::src::asked
 use root::src::out
 use root::src::setup::{ Setup }
 
-// (An empty format is one too, that shows nothing.)
-let NOT_GIVEN = "\0"
+// What stands for no format: an empty one is one too, that shows nothing. (`--help` shows this.)
+let NOT_GIVEN = "as the settings say"
 
 pub f flags(): Flags = asked::with_flags(Flags::new("dgit log", "Shows commits, the latest first."))
   .switch("oneline", "", "Each on a line: a short id and its subject")
@@ -45,6 +46,8 @@ pub f flags(): Flags = asked::with_flags(Flags::new("dgit log", "Shows commits, 
   )
   .optional("color", "", "", "always", "When to use colors: always, never or auto")
   .switch("no-color", "", "No colors")
+  .switch("notes", "", "Notes, even with a format, which has none unless it asks for them")
+  .switch("no-notes", "", "No notes")
   .switch("no-mailmap", "", "People as their commits have them, whatever `.mailmap` says")
 
 pub f run(
@@ -120,6 +123,20 @@ f manner_of(repo: Repo, given: Parsed): Task<Result<Manner, GitError>> {
     _ => config::is_true(decorate),
   }
   let format = format::parse(name, config)?
+  if config.is_on("log.showsignature", false) {
+    fail(GitError::Unsupported { what: "`log.showSignature`" })?
+  }
+  let encoding = first([
+    setting("i18n.logoutputencoding", ""),
+    setting("i18n.commitencoding", ""),
+    "utf-8",
+  ]).to_lowercase()
+  if encoding != "utf-8" && encoding != "utf8" {
+    fail(GitError::Unsupported { what: "showing commits in ${encoding}" })?
+  }
+  let is_given =
+    given.on("oneline") || given.get("format") != NOT_GIVEN || given.get("pretty") != NOT_GIVEN
+  let shows_notes = !given.on("no-notes") && (given.on("notes") || !is_given)
   Manner {
     format,
     look: date::named(first([given.get("date"), setting("log.date", ""), "default"]))?,
@@ -145,19 +162,50 @@ f manner_of(repo: Repo, given: Parsed): Task<Result<Manner, GitError>> {
     } else {
       people(repo).await?
     },
+    paints: format::paints(config)?,
+    notes: if shows_notes || format::asks_for_notes(format) && !given.on("no-notes") {
+      Option::Some(notes::shown(repo).await?)
+    } else {
+      Option::None
+    },
+    shows_notes,
   }
 }
 
 use git::config
 
-f people(repo: Repo): Task<Result<Mailmap, GitError>> = match repo.work_tree {
-  Option::Some(top) => match io_if_there(file::read_bytes(top + "/.mailmap").await)? {
-    Option::Some(data) => mailmap::parse(data),
-    Option::None => mailmap::NONE,
-  },
-  // Without a working tree, it's the one that was committed last.
-  Option::None => match revision::find(repo, "HEAD:.mailmap").await? {
-    Option::Some(id) => mailmap::parse(repo.store.read_kind(id, Kind::Blob).await?),
-    Option::None => mailmap::NONE,
-  },
+// From `.mailmap` in the working tree, and then from where the settings say. Without a working tree,
+// it's the one that was committed last, unless they say otherwise.
+f people(repo: Repo): Task<Result<Mailmap, GitError>> {
+  let in_file = f(path: string): Task<Result<bytes, GitError>> = if path == "" {
+    b""
+  } else {
+    match io_if_there(file::read_bytes(path).await)? {
+      Option::Some(data) => data + b"\n",
+      Option::None => b"",
+    }
+  }
+  let own = match repo.work_tree {
+    Option::Some(top) => in_file(top + "/.mailmap").await?,
+    Option::None => b"",
+  }
+  let name = match repo.config.get("mailmap.blob") {
+    Option::Some(name) => name,
+    Option::None => if repo.work_tree is Option::None { "HEAD:.mailmap" } else { "" },
+  }
+  let found = if name == "" { Option::None } else { revision::find(repo, name).await? }
+  let kept = match found {
+    Option::Some(id) => repo.store.read_kind(id, Kind::Blob).await? + b"\n",
+    Option::None => b"",
+  }
+  let other = match repo.config.get("mailmap.file") {
+    Option::Some(path) => path,
+    Option::None => "",
+  }
+  let home = match os::home() { Option::Some(home) => home, Option::None => "" }
+  mailmap::parse(
+    own
+      + kept
+      + in_file(if other.starts_with("~/") { home + other.slice(1) } else { other }).await?,
+  )
 }

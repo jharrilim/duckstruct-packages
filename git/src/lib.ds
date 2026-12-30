@@ -1,23 +1,252 @@
+// Git repositories, read and written as git does, without running it.
+//
+// A `Repository` is a handle on one: what it gives is what's on disk at the time. Threads can share
+// one. For more than it does, use the modules below, as the `dgit` command does.
+//
+// - repository.ds  finding a repository, making one, and what its settings say it uses
+// - store.ds       objects, wherever they are: store/loose.ds, store/pack.ds and store/delta.ds
+// - object.ds      commits, trees, tags and blobs, to and from bytes; tree.ds goes through trees
+// - oid.ds         ids, and the two hashes they're made with
+// - refs.ds        branches, tags, `HEAD` and what they led to before; refspec.ds maps their names
+// - revision.ds    `HEAD~2`, `main..topic`, `v1.0^{tree}`, `main:README.md`
+// - walk.ds        history, in each of git's orders; history.ds picks some of it, and objects.ds lists
+//                  what it needs
+// - format.ds      commits as `git log` shows them, with date.ds, mailmap.ds and notes.ds
+// - config.ds      settings
+// - convert.ds     which files git would change as it adds them, which isn't supported yet
+use config
+use convert
+use date
 use error
-use oid
-use text
-use object
+use error::{ GitError }
+use format
 use fs
+use glob
+use history
+use history::{ Choice, History }
+use mailmap
+use notes
+use object
+use object::{ Commit, Kind, Object }
+use objects
+use oid
+use oid::{ Hash, Oid }
+use queue
+use refs
+use refs::{ Ref, Target }
+use refspec
+use repository
+use repository::{ Repo }
+use revision
+use store
 use store::delta
 use store::loose
 use store::pack
-use store
-use config
-use refs
-use queue
-use repository
-use refspec
-use revision
+use text
 use tree
+use tree::{ Found }
 use walk
-use date
-use mailmap
-use format
-use glob
-use history
-use objects
+use walk::{ Point, Route }
+
+pub opaque struct Repository { repo: Repo }
+
+pub struct Entry { id: Oid, commit: Commit }
+
+impl Repository {
+  // The repository that the folder `path` is in, as git finds it: `path` can be a folder of its
+  // working tree, `.git`, or a bare repository.
+  f open(path: string = "."): Task<Result<Repository, GitError>> = Repository {
+    repo: repository::find(path, config::of_user().await?).await?,
+  }
+
+  // A new repository in the folder `path`, which is made if it isn't there. If it has one already,
+  // that's left as it is, and given.
+  f init(
+    path: string,
+    hash: Hash = Hash::Sha1,
+    branch: string = "main",
+    bare: boolean = false,
+  ): Task<Result<Repository, GitError>> {
+    repository::create(path, hash, branch, bare).await?
+    Repository { repo: repository::find(path, config::of_user().await?).await? }
+  }
+
+  // Its own folder: `.git`, or all of it if it's bare.
+  f folder(self): string = self.repo.folder
+
+  // The folder its files are checked out in, unless it's bare.
+  f work_tree(self): Option<string> = self.repo.work_tree
+
+  // What its ids are made with.
+  f hash(self): Hash = self.repo.hash
+
+  // The last value its settings, or the user's, have for `name`, such as `user.email`.
+  f setting(self, name: string): Option<string> = self.repo.config.get(name)
+
+  // What `name` leads to, as people write it: `main`, `HEAD~2`, `v1.0^{tree}` or the start of an id.
+  // It's an error if that's nothing.
+  f resolve(self, name: string): Task<Result<Oid, GitError>> =
+    revision::resolve(self.repo, name).await?
+
+  // The same, but `None` if it's nothing.
+  f find(self, name: string): Task<Result<Option<Oid>, GitError>> =
+    revision::find(self.repo, name).await?
+
+  // The start of `id` that's enough to tell it from the others there are.
+  f short(self, id: Oid): Task<Result<string, GitError>> =
+    self.repo.store.short(id, self.repo.digits).await?
+
+  // The object `id`, which is checked to be what its id says.
+  f read(self, id: Oid): Task<Result<Object, GitError>> = self.repo.store.read(id).await?
+
+  f has(self, id: Oid): Task<Result<boolean, GitError>> = self.repo.store.has(id).await?
+
+  // Keeps an object, unless it's there, and gives its id. `data` isn't checked to be of its kind.
+  f write(self, kind: Kind, data: bytes): Task<Result<Oid, GitError>> =
+    self.repo.store.write(kind, data).await?
+
+  // The commit `id`, or the one that the tag `id` leads to.
+  f commit(self, id: Oid): Task<Result<Commit, GitError>> {
+    let own = peeled(self.repo, id, Kind::Commit).await?
+    object::read_commit(self.repo.store.read_kind(own, Kind::Commit).await?, self.repo.hash)?
+  }
+
+  // The commit `from` and those before it, the latest first: `most` of them, or all if that's -1. It
+  // leaves out those that the commits `without` lead to.
+  f log(self, from: Oid, most: i32 = -1, without: [Oid] = []): Task<Result<[Entry], GitError>> {
+    let first = Point { id: peeled(self.repo, from, Kind::Commit).await?, wanted: true }
+    let others = for id in without {
+      Point { id: peeled(self.repo, id, Kind::Commit).await?, wanted: false }
+    }
+    let route = Route { points: [first] + others }
+    let begun = walk::start(revision::source_of(self.repo), route).await?
+    let steps = history::all(History { walk: begun, choice: Choice { most } }).await?
+    for step in steps { Entry { id: step.id, commit: self.commit(step.id).await? } }
+  }
+
+  // The commits both lead to that are the best to merge from. There's one, unless their histories
+  // have nothing in common or have merged each other.
+  f merge_bases(self, one: Oid, other: Oid): Task<Result<[Oid], GitError>> =
+    walk::merge_bases(revision::source_of(self.repo), one, [other]).await?
+
+  // Whether `other` leads to `id`, or is it.
+  f is_ancestor(self, id: Oid, other: Oid): Task<Result<boolean, GitError>> =
+    walk::is_ancestor(revision::source_of(self.repo), id, other).await?
+
+  // Every file, link and submodule in a commit or tree, with its whole path.
+  f files(self, of: Oid): Task<Result<[Found], GitError>> {
+    let top = peeled(self.repo, of, Kind::Tree).await?
+    let all = tree::list(self.repo.store, top, b"", f(_: Found) = true).await?
+    for found in all where !found.entry.is_folder() { found }
+  }
+
+  // What's in the file `path` of a commit or tree, or `None` if it has no such file.
+  f file(self, of: Oid, path: bytes): Task<Result<Option<bytes>, GitError>> {
+    let top = peeled(self.repo, of, Kind::Tree).await?
+    match tree::at(self.repo.store, top, path).await? {
+      Option::Some(entry) => if entry.kind() is Kind::Blob {
+        Option::Some(self.repo.store.read_kind(entry.id, Kind::Blob).await?)
+      } else {
+        Option::None
+      },
+      Option::None => Option::None,
+    }
+  }
+
+  // Its branches, tags and other refs whose names start with `prefix`, in order. Those that lead
+  // nowhere are left out.
+  f refs(self, prefix: string = "refs/"): Task<Result<[Ref], GitError>> =
+    self.repo.refs.list(prefix).await?.refs
+
+  // The branch that's checked out, even if it has no commits yet, or `None` if there's none.
+  f branch(
+    self,
+  ): Task<Result<Option<string>, GitError>> = match self.repo.refs.read("HEAD").await? {
+    Option::Some(Target::Name(name)) => name.strip_prefix("refs/heads/"),
+    _ => Option::None,
+  }
+}
+
+// What `id` leads to that's of this kind: a tag's commit, or a commit's tree.
+f peeled(repo: Repo, id: Oid, kind: Kind): Task<Result<Oid, GitError>> =
+  match revision::peel(repo.store, id, Option::Some(kind)).await? {
+    Option::Some(own) => own,
+    Option::None =>
+      Result::Err(GitError::Invalid { why: "${id} doesn't lead to a ${kind.name()}" })?,
+  }
+
+use file
+use fixture
+use os
+
+test "a repository gives what git gives" {
+  for hash in [Hash::Sha1, Hash::Sha256] {
+    with let made = fixture::history(hash).await? {
+      let repo = Repository::open(made.path + "/src").await?
+      let git = f(args: [string]) = made.git(args).await?.trim()
+      assert(repo.hash() == hash)
+      assert(repo.branch().await? == Option::Some("main"))
+      assert(repo.work_tree() == Option::Some(git(["rev-parse", "--show-toplevel"]).await?))
+
+      let head = repo.resolve("HEAD").await?
+      let tag = repo.resolve("v1.0").await?
+      assert(head.hex() == git(["rev-parse", "HEAD"]).await?)
+      assert(repo.short(head).await? == git(["rev-parse", "--short", "HEAD"]).await?)
+      assert(repo.find("nothing").await? is Option::None)
+
+      let shown = f(all: [Entry]) =
+        (for one in all { "${one.id} ${one.commit.subject().to_text_lossy()}" }).join("\n")
+      assert(shown(repo.log(head).await?) == git(["log", "--format=%H %s"]).await?)
+      assert(shown(repo.log(head, most=5).await?) == git(["log", "-5", "--format=%H %s"]).await?)
+      assert(
+        shown(repo.log(head, without=[tag]).await?)
+          == git(["log", "--format=%H %s", "v1.0..HEAD"]).await?,
+      )
+
+      let topic = repo.resolve("topic/one").await?
+      let bases = for id in repo.merge_bases(head, topic).await? { id.hex() }
+      assert(bases.join("\n") == git(["merge-base", "HEAD", "topic/one"]).await?)
+      assert(repo.is_ancestor(repo.resolve("HEAD~3").await?, head).await?)
+      assert(!repo.is_ancestor(head, topic).await?)
+
+      // By a commit, a tag or a tree.
+      let files = repo.files(tag).await?
+      let paths = (for found in files { found.path.to_text_lossy() + "\0" }).join("")
+      let ids = (for found in files { found.entry.id.hex() }).join("\n")
+      assert(paths == git(["ls-tree", "-r", "-z", "--name-only", "v1.0"]).await?)
+      assert(ids == git(["ls-tree", "-r", "--object-only", "v1.0"]).await?)
+      assert(repo.file(head, b"README").await? == Option::Some(b"A pond.\n"))
+      assert(repo.file(head, b"src/deep/er/file.txt").await? == Option::Some(b"deep\n"))
+      assert(repo.file(head, b"src").await? is Option::None)
+      assert(repo.file(head, b"src/none").await? is Option::None)
+
+      let refs = for one in repo.refs("refs/heads/").await? { "${one.id} ${one.name}" }
+      assert(
+        refs.join("\n")
+          == git(["for-each-ref", "--format=%(objectname) %(refname)", "refs/heads/"]).await?,
+      )
+    }
+  }
+}
+
+test "a new repository is one for git too" {
+  with let folder = file::temp_folder("git-").await? {
+    for hash in [Hash::Sha1, Hash::Sha256] {
+      let path = "${folder.path}/${hash.name()}/new"
+      let repo = Repository::init(path, hash=hash, branch="trunk").await?
+      assert(repo.branch().await? == Option::Some("trunk"))
+      assert(repo.find("HEAD").await? is Option::None)
+      let id = repo.write(Kind::Blob, b"quack\n").await?
+      assert(repo.read(id).await?.data == b"quack\n")
+
+      let git = os::run("git", ["cat-file", "blob", id.hex()], cwd=path).await?
+      assert(git.ok() && git.text() == "quack\n")
+
+      // It's left as it is the next time.
+      let again = Repository::init(path, hash=hash, branch="other").await?
+      assert(again.branch().await? == Option::Some("trunk") && again.has(id).await?)
+    }
+    let none = Repository::open(folder.path).await
+    assert(none is Result::Err)
+  }
+}

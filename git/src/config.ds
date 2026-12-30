@@ -2,10 +2,13 @@
 // `section.subsection.key`. It can be there several times: the last counts, or all of them do.
 use error::{ GitError, io_if_there }
 use file
+use fs
+use glob
 use os
 use text
 
-pub struct Setting { name: string, value: Option<string> }
+// `file` is the one it's in, if it's in one.
+pub struct Setting { name: string, value: Option<string>, file: string = "" }
 
 pub struct Config { all: [Setting] }
 
@@ -44,7 +47,8 @@ f read(path: string, depth: i32): Task<Result<[Setting], GitError>> {
   let none: [Setting] = []
   match io_if_there(file::read_bytes(path).await)? {
     Option::None => none,
-    Option::Some(data) => for setting in parse(data, path)? |none| |all| {
+    Option::Some(data) => for one in parse(data, path)? |none| |all| {
+      let setting = Setting { ...one, file: path }
       let included = match setting.value {
         Option::Some(value) => if setting.name == "include.path" { value } else { "" },
         Option::None => "",
@@ -71,6 +75,84 @@ f beside(path: string, other: string): string = if other.starts_with("~/") {
     _ => path.slice(0, path.last_index_of("/") + 1) + other,
   }
 }
+
+// Where settings are asked for, which `includeIf` can depend on: the repository's own folder, and the
+// branch that's checked out, or "" if there's none.
+pub struct Around { folder: string, branch: string }
+
+// `config`, with what's in the files that its `includeIf`s name where their conditions hold. Those come
+// right after the `includeIf`, as with `include`. (Which hold is only known once the repository is.)
+pub f settled(config: Config, around: Around): Task<Result<Config, GitError>> {
+  let urls = for { name, value } in config.all where name.starts_with("remote.")
+    && name.ends_with(".url") {
+    match value { Option::Some(url) => url, Option::None => "" }
+  }
+  Config { all: settle(config.all, around, urls, 0).await? }
+}
+
+f settle(
+  all: [Setting],
+  around: Around,
+  urls: [string],
+  depth: i32,
+): Task<Result<[Setting], GitError>> {
+  let none: [Setting] = []
+  for setting in all |none| |all| {
+    let other = match setting.value { Option::Some(value) => value, Option::None => "" }
+    if other == "" || !holds(setting, around, urls).await {
+      all.push(setting)
+    } else {
+      if depth >= MOST_INCLUDES {
+        Result::Err(GitError::Invalid {
+          why: "${setting.file} includes files that include each other",
+        })?
+      }
+      all.push(setting)
+        + settle(
+          read(beside(setting.file, other), depth + 1).await?,
+          around,
+          urls,
+          depth + 1,
+        ).await?
+    }
+  }
+}
+
+// Whether `setting` is an `includeIf.<condition>.path` whose condition holds.
+f holds(setting: Setting, around: Around, urls: [string]): Task<boolean> =
+  if !setting.name.starts_with("includeif.")
+    || !setting.name.ends_with(".path")
+    || setting.name.length() < 16 {
+    false
+  } else {
+    let condition = setting.name.slice(10, setting.name.length() - 5)
+    let colon = condition.index_of(":")
+    let kind = if colon < 0 { "" } else { condition.slice(0, colon) }
+    let pattern = condition.slice(colon + 1)
+    let whole = if pattern.ends_with("/") { pattern + "**" } else { pattern }
+    let fits = f(pattern: string, text: string, any_case: boolean) =
+      glob::compile(pattern.to_bytes(), paths=true, any_case=any_case).matches(text.to_bytes())
+    match kind {
+      "gitdir" | "gitdir/i" => {
+        let from = if whole.starts_with("./") {
+          fs::real(beside(setting.file, ".")).await + whole.slice(1)
+        } else if whole.starts_with("~/") {
+          beside(setting.file, whole)
+        } else if whole.starts_with("/") {
+          whole
+        } else {
+          "**/" + whole
+        }
+        let any_case = kind == "gitdir/i"
+        fits(from, fs::real(around.folder).await, any_case) || fits(from, around.folder, any_case)
+      },
+      "onbranch" => around.branch != "" && fits(whole, around.branch, false),
+      "hasconfig" =>
+        pattern.starts_with("remote.*.url:")
+          && urls.any(f(url) = fits(whole.slice(13), url, false)),
+      _ => false,
+    }
+  }
 
 impl Config {
   // With `other`'s settings, which count over these.

@@ -1,0 +1,95 @@
+// Notes that `git notes` adds to commits, which `git log` shows after their messages.
+use error::{ GitError, fail }
+use object::{ Kind }
+use oid::{ Oid }
+use os
+use repository::{ Repo }
+use revision
+use text
+use tree
+
+// The notes in one ref, called `name`: which object has each commit's.
+pub struct Notes { name: string, of: Map<Oid, Oid> }
+
+pub let NONE = Notes { name: "", of: [:] }
+
+// Those that git shows, unless it's told which.
+pub f shown(repo: Repo): Task<Result<Notes, GitError>> {
+  let of_environment = f(name: string) = match os::env(name) {
+    Option::Some(value) => value,
+    Option::None => "",
+  }
+  if of_environment("GIT_NOTES_DISPLAY_REF") != ""
+    || repo.config.values("notes.displayref").length() > 0 {
+    fail(GitError::Unsupported { what: "notes from more than one ref (`notes.displayRef`)" })?
+  }
+  let name = if of_environment("GIT_NOTES_REF") != "" {
+    of_environment("GIT_NOTES_REF")
+  } else {
+    match repo.config.get("core.notesref") {
+      Option::Some(name) => name,
+      Option::None => "refs/notes/commits",
+    }
+  }
+  let found = if name.starts_with("refs/") { repo.refs.resolve(name).await? } else { Option::None }
+  match found {
+    Option::Some(one) => Notes { name, of: read(repo, one.id).await? },
+    Option::None => NONE,
+  }
+}
+
+// A note's path is the id of what it's about. With many, that's in folders: `ab/cd/ef...`.
+f read(repo: Repo, id: Oid): Task<Result<Map<Oid, Oid>, GitError>> {
+  let top = match revision::peel(repo.store, id, Option::Some(Kind::Tree)).await? {
+    Option::Some(top) => top,
+    Option::None =>
+      Result::Err(GitError::Damaged { what: "a ref of notes", why: "it leads to no tree" })?,
+  }
+  let none: Map<Oid, Oid> = [:]
+  for found in tree::list(repo.store, top, b"", f(_: tree::Found) = true).await? |none| |of|
+    match Oid::parse(found.path.to_text_lossy().replace("/", ""), repo.hash) {
+      Option::Some(commit) => of.set(commit, found.entry.id),
+      Option::None => of,
+    }
+}
+
+impl Notes {
+  // The lines of the note about `id`, each with `before` before it. It's empty if there's none.
+  f about(
+    self,
+    repo: Repo,
+    id: Oid,
+    before: bytes = b"",
+  ): Task<Result<bytes, GitError>> = match self.of.get(id) {
+    Option::Some(own) => {
+      let data = repo.store.read_kind(own, Kind::Blob).await?
+      // (An empty line at the end isn't shown.)
+      let whole = if data.ends_with(b"\n") { data.slice(0, data.length() - 1) } else { data }
+      for line in text::lines(whole) |b""| |all| all + before + line + b"\n"
+    },
+    Option::None => b"",
+  }
+
+  // What comes after a commit: a title, and its note's lines.
+  f section(self, repo: Repo, id: Oid): Task<Result<bytes, GitError>> {
+    let own = self.about(repo, id, b"    ").await?
+    let after = match self.name.strip_prefix("refs/") {
+      Option::Some(after) => after,
+      Option::None => self.name,
+    }
+    let short = match after.strip_prefix("notes/") {
+      Option::Some(short) => short,
+      Option::None => after,
+    }
+    if own.length() == 0 {
+      b""
+    } else {
+      (if self.name == "refs/notes/commits" {
+        "\nNotes:\n"
+      } else {
+        "\nNotes (${short}):\n"
+      }).to_bytes()
+        + own
+    }
+  }
+}

@@ -27,3 +27,29 @@ f write_new(path: string, data: bytes, mode: string): Task<Result<boolean, FileE
     // (Otherwise a power cut could leave the file's new name without what's in it.)
     out.sync_to_disk().await?
   }
+
+// Where the folder or file `path`, which is whole, really is: the same, with no links on the way.
+pub f real(path: string): Task<string> {
+  let start = { at: "", rest: path.split("/"), links: 0i32 }
+  let end = while s.rest.length() > 0 |start| |s| {
+    let (name, rest) = (s.rest[0], s.rest.slice(1))
+    let next = "${s.at}/${name}"
+    if name == "" || name == "." { { ...s, rest } }
+    else if name == ".." { { ...s, at: path::parent(s.at), rest } }
+    else {
+      match file::read_link(next).await {
+        Result::Ok(other) => if s.links > 40 {
+          { ...s, at: next, rest }
+        } else {
+          {
+            at: if other.starts_with("/") { "" } else { s.at },
+            rest: other.split("/") + rest,
+            links: s.links + 1,
+          }
+        },
+        Result::Err(_) => { ...s, at: next, rest },
+      }
+    }
+  }
+  if end.at == "" { "/" } else { end.at }
+}

@@ -59,7 +59,7 @@ pub f run(setup: Setup, args: [string]): Task<Result<i32, GitError | FlagError |
           let mode = object::octal(entry.mode).pad_start(6, "0")
           out.put(
             "${mode} ${entry.kind().name()} ${entry.id}\t".to_bytes()
-              + text::quoted(entry.name)
+              + text::quoted(entry.name, whole=!repo.config.is_on("core.quotepath", true))
               + b"\n",
           )?
         }

@@ -14,7 +14,7 @@ pub enum GitError {
 
 impl Error for GitError {
   f message(self) = match self {
-    GitError::NoRepository { path } => "not a git repository, or in one: ${path}",
+    GitError::NoRepository { path } => "`${path}` isn't a git repository, or in one",
     GitError::NotFound { what } => "${what} isn't there",
     GitError::Ambiguous { text, ids } => "${text} could be any of ${ids.join(", ")}",
     GitError::Invalid { why } => why,

@@ -1,5 +1,6 @@
 use file
 use flags::{ FlagError, Flags }
+use git::convert
 use git::error::{ GitError, io }
 use git::object
 use git::object::{ Kind }
@@ -31,11 +32,16 @@ pub f run(setup: Setup, args: [string]): Task<Result<i32, GitError | FlagError |
     setup.open_if_any().await?
   }
   let hash = match repo { Option::Some(repo) => repo.hash, Option::None => Hash::Sha1 }
+  let own = setup.config().await?
   let first = if given.on("stdin") { [os::stdin().read_to_end().await?] } else { [] }
   let start = for data in first |out::NOTHING| |out|
     out.line(one(repo, hash, kind, data, given.on("write")).await?)?
   let done = for name in given.rest() |start| |out| {
     let data = io(file::read_bytes(name).await)?
+    if kind is Kind::Blob && !given.on("no-filters") {
+      let config = match repo { Option::Some(repo) => repo.config, Option::None => own }
+      convert::check(config, repo, io(os::absolute(name))?, data).await?
+    }
     out.line(one(repo, hash, kind, data, given.on("write")).await?)?
   }
   done.flush()?

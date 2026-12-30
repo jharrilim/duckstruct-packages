@@ -62,9 +62,10 @@ pub f run(setup: Setup, args: [string]): Task<Result<i32, GitError | FlagError |
     given.on("object-only"),
     given.on("long"),
   )
+  let whole = !repo.config.is_on("core.quotepath", true)
   let write = f(out: Out, path: bytes, entry: TreeEntry) {
     let own = relative(path, from.to_bytes())
-    let shown = if zero { own } else { text::quoted(own) }
+    let shown = if zero { own } else { text::quoted(own, whole=whole) }
     let id = if least > 0 { repo.store.short(entry.id, least).await? } else { entry.id.hex() }
     let kind = entry.kind()
     let size = if !long {
