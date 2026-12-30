@@ -70,6 +70,8 @@ use status
 use status::{ Status }
 use store
 use store::delta
+use store::entries
+use store::index_pack
 use store::loose
 use store::pack
 use text

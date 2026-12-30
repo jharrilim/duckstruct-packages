@@ -1,4 +1,5 @@
 // The four kinds of object: what each holds, read from its bytes and written back to them.
+use crypto::{ Hasher }
 use oid::{ Hash, Oid }
 use error::{ GitError, damaged, need }
 use text
@@ -30,6 +31,18 @@ pub f header(kind: Kind, size: number): bytes = "${kind.name()} ${size}\0".to_by
 
 pub f id_of(hash: Hash, kind: Kind, data: bytes): Oid =
   Oid { raw: hash.start().add(header(kind, data.length())).add(data).digest() }
+
+// The same for one that came from elsewhere. Someone can make two objects that have the same SHA-1, to swap one for the
+// other later. Those can be told by looking at one alone, and are an error.
+pub f id_checked(hash: Hash, kind: Kind, data: bytes): Result<Oid, GitError> {
+  let start = match hash { Hash::Sha1 => Hasher::sha1_checked(), Hash::Sha256 => Hasher::sha256() }
+  let all = start.add(header(kind, data.length())).add(data)
+  let id = Oid { raw: all.digest() }
+  if all.is_attack() {
+    damaged("the object ${id}", "it was made to have the same id as another")?
+  }
+  id
+}
 
 // Something in a tree. `mode` says what: see `FOLDER` and those after it.
 pub struct TreeEntry { mode: i32, name: bytes, id: Oid }
@@ -83,6 +96,29 @@ pub f read_tree(data: bytes, hash: Hash): Result<[TreeEntry], GitError> {
 // The bytes of a tree that holds `entries`, whatever order they're in.
 pub f write_tree(entries: [TreeEntry]): bytes = for entry in entries.sort_by(sort_name) |b""| |out|
   out + octal(entry.mode).to_bytes() + b" " + entry.name + b"\0" + entry.id.raw
+
+// `ids` with those of what the tree `data` holds, apart from submodules.
+pub f ids_in_tree(
+  ids: Map<Oid, boolean>,
+  data: bytes,
+  hash: Hash,
+): Result<Map<Oid, boolean>, GitError> {
+  let width = hash.width()
+  let length = data.length()
+  let read = while s.at < length |{ at: 0i32, ids }| |s| {
+    let end = text::find(data, 0u8, s.at)
+    if end < 0 || end + 1 + width > length {
+      damaged("a tree", "it ends partway through an entry")?
+    }
+    let next = end + 1 + width
+    if starts_at(data, s.at, b"160000 ") {
+      { ...s, at: next }
+    } else {
+      { at: next, ids: s.ids.set(Oid { raw: data.slice(end + 1, next) }, true) }
+    }
+  }
+  read.ids
+}
 
 f sort_name(entry: TreeEntry): bytes = if entry.is_folder() {
   entry.name + b"/"

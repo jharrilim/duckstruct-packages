@@ -62,11 +62,16 @@ impl Lock {
   }
 }
 
-// The `.lock` files that are ours now.
-let no_locks: [string] = []
-let held: Shared<[string]> = shared(no_locks)
+// The files that are there only while we work: locks, and what isn't all there yet.
+let none: [string] = []
+let held: Shared<[string]> = shared(none)
 
-// Takes away the locks we have, for when the program is told to stop. Otherwise nobody could change those files.
+pub f ours(path: string): boolean = held.change(f(all) = (all.push(path), true))
+
+pub f not_ours(path: string): boolean =
+  held.change(f(all) = (for one in all where one != path { one }, true))
+
+// Takes those away, for when the program is told to stop. Otherwise nobody could change what's locked.
 pub f let_go(): Task<boolean> {
   for path in held.get() { let _ = file::remove(path).await }
   true
@@ -84,11 +89,11 @@ pub f locked<T, E>(path: string, work: f(Lock): Task<Result<T, E>>): Task<Result
       Result::Err(GitError::File { error })?
     },
   }
-  held.change(f(all) = (all.push(beside), true))
+  ours(beside)
   let done = work(Lock { path }).await
   // (It's gone already if the file was replaced.)
   let _ = file::remove(beside).await
-  held.change(f(all) = (for one in all where one != beside { one }, true))
+  not_ours(beside)
   done?
 }
 
