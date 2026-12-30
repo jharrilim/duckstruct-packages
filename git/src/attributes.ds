@@ -35,13 +35,14 @@ pub let NONE = Attributes { first: [], folders: [:], last: [], names: ["binary":
 
 // Those for the files in `folders`, each of which is "" or ends in `/`. A file's own `.gitattributes` are the
 // ones in the working tree, or else in the index. With `first_index`, it's the other way round, as when
-// checking files out.
+// checking files out. Then those that `gone` has and `index` hasn't are about to be removed, and don't count.
 pub f read(
   repo: Repo,
   top: string,
   index: Index,
   folders: [bytes],
   first_index: boolean = false,
+  gone: Index = index::EMPTY,
 ): Task<Result<Attributes, GitError>> {
   let any_case = repo.config.is_on("core.ignorecase", false)
   let own = match repo.config.get_path("core.attributesfile") {
@@ -54,7 +55,8 @@ pub f read(
   let from = Attributes { ...users.all, first: system.lines + users.lines }
   let inside = for folder in with_outer(folders) |from| |all| {
     let path = folder + b".gitattributes"
-    let on_disk = if first_index && index.get(path) is Option::Some {
+    let on_disk = if first_index
+      && (index.get(path) is Option::Some || gone.get(path) is Option::Some) {
       Option::None
     } else {
       whole_if_there("${top}/".to_bytes() + path).await

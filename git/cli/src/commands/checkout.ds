@@ -1,0 +1,367 @@
+use file
+use flags::{ FlagError, Flags }
+use git::checkout
+use git::checkout::{ Outcome, Refused }
+use git::error::{ GitError }
+use git::head
+use git::head::{ Head, Spot }
+use git::index
+use git::object
+use git::object::{ Kind }
+use git::oid::{ Oid }
+use git::pathspec
+use git::refs::{ Ref }
+use git::repository::{ Repo }
+use git::revision
+use os
+use root::src::args::{ Usage }
+use root::src::out
+use root::src::out::{ Out }
+use root::src::paths
+use root::src::setup::{ Setup }
+use root::src::tracking
+
+pub f flags(): Flags =
+  Flags::new("dgit checkout", "Goes to another branch, or to a commit, with the files it has.")
+    .switch("quiet", "q", "Say nothing, unless it can't")
+    .switch("force", "f", "Throw away what's been changed, and what's in the way")
+    .switch("detach", "d", "To the commit alone, even if it's given as a branch")
+    .switch("ignore-other-worktrees", "", "Even if the branch is checked out elsewhere")
+    .positional(
+      "name",
+      "The branch or commit, or `-` for the last one. Without one, what's there stays",
+    )
+
+pub f run(
+  setup: Setup,
+  args: [string],
+): Task<Result<i32, GitError | FlagError | ProcessError | Usage>> {
+  let end = match args.position(f(arg) = arg == "--") { Option::Some(at) => at, Option::None => -1 }
+  let before = if end < 0 { args } else { args.slice(0, end) }
+  for arg in before where arg.starts_with("-b") || arg.starts_with("-B") {
+    Result::Err(GitError::Unsupported { what: "making a branch (`checkout ${arg}`)" })?
+  }
+  let given = flags().parse(before)?
+  let named = given.rest()
+  let repo = setup.open().await?
+  let top = paths::top(repo)?
+  let from = head::find(repo).await?
+  let name = if named.length() == 0 { "HEAD" } else { named[0] }
+  let after = if end < 0 { 0 } else { args.length() - end - 1 }
+  let to = if name == "HEAD" {
+    match from.commit {
+      Option::Some(commit) => Option::Some(Spot { name, branch: "", commit }),
+      Option::None => if named.length() == 0 {
+        Result::Err(GitError::Invalid { why: "You are on a branch yet to be born" })?
+      } else {
+        Option::None
+      },
+    }
+  } else {
+    head::spot(repo, name).await?
+  }
+  match to {
+    Option::Some(to) => if named.length() > 1 || after > 0 {
+      Result::Err(no_files())?
+    } else {
+      go(repo, top, from, to, Way {
+        quiet: given.on("quiet"),
+        forced: given.on("force"),
+        alone: given.on("detach"),
+        anywhere: given.on("ignore-other-worktrees"),
+      }).await?
+    },
+    Option::None => {
+      if named.length() > 1 || after > 0 { Result::Err(no_files())? }
+      if given.on("detach") {
+        Result::Err(GitError::Invalid {
+          why: "git checkout: --detach does not take a path argument '${name}'",
+        })?
+      }
+      not_there(repo, top, name).await?
+    },
+  }
+}
+
+f no_files(): GitError = GitError::Unsupported { what: "checking out files by name" }
+
+// `name` is no commit: git would take it for a remote's branch, or for a file.
+f not_there(repo: Repo, top: string, name: string): Task<Result<i32, GitError>> {
+  let theirs = for one in repo.refs.list("refs/remotes/").await?.refs where one.name
+    .split("/")
+    .slice(3)
+    .join("/")
+    == name { one.name.slice("refs/remotes/".length()) }
+  if theirs.length() > 0 {
+    Result::Err(GitError::Unsupported { what: "making a branch from a remote's (`${theirs[0]}`)" })?
+  }
+  let named = pathspec::read([name], repo.prefix, top)?
+  let index = index::open(repo.index, repo.hash).await?
+  if index.entries.any(f(entry) = named.matches(entry.path)) { Result::Err(no_files())? }
+  os::eprint("error: pathspec '${name}' did not match any file(s) known to git")
+  1
+}
+
+struct Way { quiet: boolean, forced: boolean, alone: boolean, anywhere: boolean }
+
+f go(
+  repo: Repo,
+  top: string,
+  from: Head,
+  to: Spot,
+  way: Way,
+): Task<Result<i32, GitError | ProcessError>> {
+  // (`HEAD` alone is to stay where we are.)
+  let moves = way.alone || to.name != "HEAD"
+  if to.branch != "" && !way.alone && !way.anywhere && to.branch != from.branch {
+    match head::elsewhere(repo, to.branch).await? {
+      Option::Some(place) => Result::Err(GitError::Invalid {
+        why: "'${to.name}' is already used by worktree at '${place}'",
+      })?,
+      Option::None => 0,
+    }
+  }
+  let note = head::note(repo, from, to)?
+  head::can_end(repo).await?
+  let done = checkout::switch(
+    repo,
+    top,
+    match from.commit {
+      Option::Some(id) => Option::Some(tree_of(repo, id).await?),
+      Option::None => Option::None,
+    },
+    tree_of(repo, to.commit).await?,
+    forced=way.forced,
+  ).await?
+  if done.refused != checkout::NOTHING {
+    refuse(done.refused)?
+    1
+  } else {
+    for { path, was_submodule } in done.left {
+      let (what, why) =
+        if was_submodule { ("rmdir", "Directory not empty") } else { ("unlink", "Is a directory") }
+      warn("warning: unable to ${what} '".to_bytes() + path + "': ${why}".to_bytes())?
+    }
+    if !way.quiet {
+      (for one in done.changes |out::NOTHING| |out|
+        out.put(one.letter.to_bytes() + b"\t" + paths::shown(repo, one.path, "") + b"\n")?).flush()?
+      if from.branch == "" { say_where_from(repo, from, to).await? }
+    }
+    if moves { head::move(repo, to, note, alone=way.alone).await? }
+    if !way.quiet && moves { say_where_to(repo, from, to, way.alone).await? }
+    let ended = head::end(repo).await?
+    if !way.quiet {
+      for what in ended { os::eprint("warning: cancelling a ${what} in progress") }
+      let branch = if to.branch != "" { to.branch } else if moves { "" } else { from.branch }
+      if branch != "" { say_tracking(repo, branch).await? }
+    }
+    0
+  }
+}
+
+f tree_of(repo: Repo, commit: Oid): Task<Result<Oid, GitError>> =
+  object::read_links(repo.store.read_kind(commit, Kind::Commit).await?, repo.hash)?.tree
+
+f warn(text: bytes): Result<boolean, ProcessError> {
+  os::stderr().write_bytes(text + b"\n")?
+  true
+}
+
+// Why it did nothing.
+f refuse(why: Refused): Result<boolean, ProcessError> {
+  let list = f(paths: [bytes]) = for path in paths |b""| |all| all + b"\t" + path + b"\n"
+  let say = f(paths: [bytes], what: string, hint: string) = if paths.length() > 0 {
+    warn("error: ${what}\n".to_bytes() + list(paths) + hint.to_bytes())?
+  } else {
+    true
+  }
+  if why.conflicts.length() > 0 {
+    for path in why.conflicts { os::stdout().write_bytes(path + b": needs merge\n")? }
+    warn(b"error: you need to resolve your current index first")?
+  } else {
+    let local = "Your local changes to the following files would be overwritten by checkout:"
+    let keep = "Please commit your changes or stash them before you switch branches."
+    let other = f(what: string) =
+      "The following untracked working tree files would be ${what} by checkout:"
+    let move = "Please move or remove them before you switch branches."
+    say(why.staged, local, keep)?
+    say(why.changed, local, keep)?
+    say(why.folders, "Updating the following directories would lose untracked files in them:", "")?
+    say(why.here, "Refusing to remove the current working directory:", "")?
+    say(why.written, other("overwritten"), move)?
+    say(why.removed, other("removed"), move)?
+    warn(b"Aborting")?
+  }
+}
+
+// A commit as one line has it.
+f brief(repo: Repo, id: Oid): Task<Result<bytes, GitError>> {
+  let commit = object::read_commit(repo.store.read_kind(id, Kind::Commit).await?, repo.hash)?
+  "${repo.store.short(id, repo.digits).await?} ".to_bytes() + commit.subject()
+}
+
+let SHOWN = 4
+
+// What we were on, if that was no branch. Commits that no branch has are easily lost.
+f say_where_from(repo: Repo, from: Head, to: Spot): Task<Result<boolean, GitError | ProcessError>> {
+  let old = match from.commit { Option::Some(id) => id, Option::None => to.commit }
+  if old != to.commit {
+    let lost = head::left_behind(repo, old, to.commit).await?
+    let count = lost.length()
+    if count == 0 {
+      warn(b"Previous HEAD position was " + brief(repo, old).await?)?
+    } else {
+      let first = for step in lost.slice(0, if count > SHOWN { SHOWN } else { count }) {
+        b"  " + brief(repo, step.id).await? + b"\n"
+      }
+      let rest = if count > SHOWN { " ... and ${count - SHOWN} more.\n" } else { "" }
+      let what = if count == 1 { "1 commit" } else { "${count} commits" }
+      let start =
+        "Warning: you are leaving ${what} behind, not connected to\nany of your branches:\n\n"
+      warn(start.to_bytes() + (for line in first |b""| |all| all + line) + rest.to_bytes())?
+      if repo.config.is_on("advice.detachedhead", true) {
+        let short = repo.store.short(old, repo.digits).await?
+        let them = if count == 1 { "it" } else { "them" }
+        os::eprint("If you want to keep ${them} by creating a new branch, this may be a good time\nto do so with:\n\n git branch <new-branch-name> ${short}\n")
+      }
+    }
+  }
+  true
+}
+
+let ALONE = "
+You are in 'detached HEAD' state. You can look around, make experimental
+changes and commit them, and you can discard any commits you make in this
+state without impacting any branches by switching back to a branch.
+
+If you want to create a new branch to retain commits you create, you may
+do so (now or later) by using -c with the switch command. Example:
+
+  git switch -c <new-branch-name>
+
+Or undo this operation with:
+
+  git switch -
+
+Turn off this advice by setting config variable advice.detachedHead to false
+"
+
+f say_where_to(
+  repo: Repo,
+  from: Head,
+  to: Spot,
+  alone: boolean,
+): Task<Result<boolean, GitError | ProcessError>> {
+  if to.branch != "" && !alone {
+    os::eprint("${if to.branch == from.branch { "Already on" } else { "Switched to branch" }} '${to.name}'")
+  } else {
+    if from.branch != "" && !alone && repo.config.is_on("advice.detachedhead", true) {
+      os::eprint("Note: switching to '${to.name}'.\n${ALONE}")
+    }
+    warn(b"HEAD is now at " + brief(repo, to.commit).await?)?
+  }
+  true
+}
+
+f say_tracking(repo: Repo, name: string): Task<Result<Out, GitError | ProcessError>> {
+  let short = match name.strip_prefix("refs/heads/") {
+    Option::Some(short) => short,
+    Option::None => name,
+  }
+  let branch = tracking::branch(repo, short, repo.refs.resolve(name).await?, true).await?
+  let hints = repo.config.is_on("advice.statushints", true)
+  let say = f(out: Out, text: string): Result<Out, ProcessError> = out.line(text)?
+  let hint = f(out: Out, text: string): Result<Out, ProcessError> =
+    if hints { out.line("  (${text})")? } else { out }
+  match branch.other {
+    Option::Some(other) => tracking::say(out::NOTHING, say, hint, other)?.flush()?,
+    Option::None => out::NOTHING,
+  }
+}
+
+use git::fixture
+use git::fixture::{ Fixture }
+use git::oid::{ Hash }
+
+test "goes where git does, and notes it as git does" {
+  for hash in [Hash::Sha1, Hash::Sha256] {
+    with let ours = fixture::history(hash).await? {
+      with let theirs = fixture::history(hash).await? {
+        let state = f(made: Fixture) {
+          let on = made.git(["rev-parse", "--symbolic-full-name", "HEAD"]).await?
+          let log = made.git(["reflog", "--format=%H %gd %gs"]).await?
+          on
+            + log
+            + made.git(["ls-files", "-s"]).await?
+            + made.git(["status", "--porcelain"]).await?
+        }
+        for made in [ours, theirs] { made.git(["checkout", "-q", "-f", "main"]).await? }
+        assert(state(ours).await? == state(theirs).await?)
+        let setup = Setup { repository: ours.path + "/.git", work_tree: ours.path }
+        for args in [
+          "side",
+          "-",
+          "main~3",
+          "main~3",
+          "HEAD",
+          "side~1",
+          "--detach side",
+          "light",
+          "-",
+          "@{-2}",
+          "side --",
+          "-f main",
+          "main",
+          "--detach",
+          "-d main",
+          "none",
+          "HEAD^{tree}",
+        ] {
+          let args = ["-q"] + args.split(" ")
+          let did = run(setup, args).await
+          let status = match did { Result::Ok(status) => status, Result::Err(_) => 128 }
+          let git = theirs.git(["checkout"] + args).await
+          assert((status == 0) == (git is Result::Ok), args.join(" "))
+          assert(state(ours).await? == state(theirs).await?, args.join(" "))
+        }
+        // What isn't here yet says so, and does nothing.
+        for args in ["-b new", "-Bnew", "-- a", "main a", "-m side"] {
+          assert(run(setup, args.split(" ")).await is Result::Err, args)
+        }
+        assert(state(ours).await? == state(theirs).await?)
+        assert(!file::exists(ours.path + "/.git/HEAD.lock").await)
+      }
+    }
+  }
+}
+
+test "ends a merge, and leaves alone a branch that's checked out elsewhere" {
+  with let made = fixture::history(Hash::Sha1).await? {
+    made.git(["checkout", "-q", "-f", "main"]).await?
+    let setup = Setup { repository: made.path + "/.git", work_tree: made.path }
+    let path = f(name: string) = "${made.path}/.git/${name}"
+    let head = made.git(["rev-parse", "HEAD"]).await?
+    for name in ["MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "SQUASH_MSG", "CHERRY_PICK_HEAD"] {
+      file::write(path(name), head).await?
+    }
+    file::make_folder(path("sequencer")).await?
+    file::write(path("sequencer/todo"), "pick 1\npick 2\n").await?
+    assert(run(setup, ["-q", "side"]).await? == 0)
+    for name in ["MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "SQUASH_MSG", "CHERRY_PICK_HEAD"] {
+      assert(!file::exists(path(name)).await, name)
+    }
+    assert(file::exists(path("sequencer")).await)
+    file::write(path("REVERT_HEAD"), head).await?
+    file::write(path("sequencer/todo"), "revert 2\n").await?
+    assert(run(setup, ["-q", "main"]).await? == 0 && !file::exists(path("sequencer")).await)
+
+    file::write(path("MERGE_AUTOSTASH"), head).await?
+    assert(run(setup, ["-q", "side"]).await is Result::Err)
+    file::remove(path("MERGE_AUTOSTASH")).await?
+    made.git(["worktree", "add", "-q", made.path + "/other", "side"]).await?
+    assert(run(setup, ["-q", "side"]).await is Result::Err)
+    assert(run(setup, ["-q", "--detach", "side"]).await? == 0)
+    assert(run(setup, ["-q", "--ignore-other-worktrees", "side"]).await? == 0)
+    assert(run(setup, ["-q", "main"]).await? == 0)
+  }
+}

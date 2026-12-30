@@ -23,6 +23,7 @@
 // - config.ds      settings
 use add
 use attributes
+use checkout
 use commit
 use config
 use convert
@@ -32,6 +33,7 @@ use error::{ GitError }
 use format
 use fs
 use glob
+use head
 use history
 use history::{ Choice, History }
 use ignore

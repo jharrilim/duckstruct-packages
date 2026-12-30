@@ -387,6 +387,9 @@ pub f sure(top: string, index: Index, from: number): Task<Index> {
   if unsure.length() == 0 {
     index
   } else {
+    // (So that none was changed only just now, as those of a checkout may be.)
+    time::sleep(25).await
+    let now = time::now()
     let infos = infos_of(top, for entry in unsure { entry.path }).await
     let none: Map<bytes, boolean> = [:]
     let doubted = for i in 0..unsure.length() |none| |all| {
@@ -415,7 +418,12 @@ pub f change<T>(
   work: f(Index): Task<Result<(Index, T), GitError>>,
 ): Task<Result<T, GitError>> = fs::locked(repo.index, f(lock: Lock): Task<Result<T, GitError>> {
   let from = time::now()
-  let before = index::open(repo.index, repo.hash).await?
+  let there = index::open(repo.index, repo.hash).await?
+  let before = if there == index::EMPTY {
+    Index { ...there, version: version_of(repo) }
+  } else {
+    there
+  }
   let (after, what) = work(before).await?
   if after != before {
     let settled = settled(repo, top, before, after).await?
@@ -425,6 +433,17 @@ pub f change<T>(
   }
   what
 }).await?
+
+// The version that a new index is to have.
+f version_of(repo: Repo): i32 {
+  let usual = if repo.config.is_on("feature.manyfiles", false) { 4 } else { 2 }
+  match repo.config.get("index.version") {
+    Option::Some("2") => 2,
+    Option::Some("3") => 3,
+    Option::Some("4") => 4,
+    _ => usual,
+  }
+}
 
 // `after` as it has to be before it's written in place of `before`. Once it is, it's the later one, and then
 // files that were too new for `before` no longer seem so. This reads those, and doubts the ones that have changed.
@@ -449,6 +468,23 @@ f settled(repo: Repo, top: string, before: Index, after: Index): Task<Result<Ind
 
 use config::{ Config }
 use fixture
+
+test "makes a new index of the version that's asked for" {
+  for (version, wanted) in [("", 2), ("4", 4), ("3", 2), ("7", 2)] {
+    with let made = fixture::empty(Hash::Sha1).await? {
+      if version != "" { made.git(["config", "index.version", version]).await? }
+      let repo = repository::find(made.path, Config { all: [] }).await?
+      let id = repo.store.write(Kind::Blob, b"quack\n").await?
+      change(repo, made.path, f(index: Index): Task<Result<(Index, i32), GitError>> {
+        repo.store.has(id).await?
+        let entry = Entry { path: b"a", mode: object::FILE, id }
+        (index.with([b"a": [entry]]), 0)
+      }).await?
+      assert(file::read_bytes(repo.index).await?[7] == (wanted as u8), version)
+      assert(made.git(["ls-files", "-s"]).await? == "100644 ${id} 0\ta\n")
+    }
+  }
+}
 
 test "a file that's written over at once is read, even if it's empty now" {
   for check in ["default", "minimal"] {

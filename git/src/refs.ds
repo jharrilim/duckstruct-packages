@@ -110,7 +110,7 @@ pub struct Note {
 
 impl Refs {
   // Makes `name`, such as `HEAD`, hold `target`, and nothing between: if it held the name of a branch, that
-  // stays as it was. `to` is the object it leads to then.
+  // stays as it was. `to` is the object it leads to then. If it has that id already, there's nothing to note.
   f set(self, name: string, target: Target, to: Oid, note: Note): Task<Result<boolean, GitError>> {
     if !is_valid(name) {
       Result::Err(GitError::Invalid { why: "`${name}` can't be a ref" })?
@@ -120,12 +120,17 @@ impl Refs {
       Target::Name(other) => "ref: ${other}\n",
     }
     fs::locked("${self.folder}/${name}", f(lock: Lock): Task<Result<boolean, GitError>> {
-      let from = match self.resolve(name).await? {
-        Option::Some(old) => old.id,
-        Option::None => self.hash.zero(),
+      if target is Target::Id && self.read(name).await? == Option::Some(target) {
+        false
+      } else {
+        let from = match self.resolve(name).await? {
+          Option::Some(old) => old.id,
+          Option::None => self.hash.zero(),
+        }
+        keep(self, name, from, to, note).await?
+        lock.replace(line.to_bytes()).await?
+        true
       }
-      keep(self, name, from, to, note).await?
-      lock.replace(line.to_bytes()).await?
     }).await?
   }
 }

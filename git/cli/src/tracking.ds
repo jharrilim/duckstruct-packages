@@ -1,0 +1,122 @@
+// How a branch stands next to the one it follows, as `status` and `checkout` say it.
+use git::error::{ GitError }
+use git::history
+use git::history::{ Choice, History }
+use git::oid::{ Oid }
+use git::refs::{ Ref, Target }
+use git::repository::{ Repo }
+use git::revision
+use git::walk
+use git::walk::{ Point, Route }
+use out::{ Out }
+
+// The branch that's checked out, and how it stands next to the one it follows.
+pub struct Branch {
+  name: string, // "" if none is
+  head: Option<Ref>, // `None` if there are no commits yet
+  other: Option<Other>,
+}
+
+pub struct Other {
+  name: string,
+  ahead: i32, // how many commits this one has that the other hasn't: -1 if that wasn't counted
+  behind: i32,
+  same: boolean,
+  gone: boolean, // it isn't there any more
+}
+
+// The one we're on. `head` is what HEAD leads to.
+pub f branch_of(repo: Repo, head: Option<Ref>, counts: boolean): Task<Result<Branch, GitError>> {
+  let name = match repo.refs.read("HEAD").await? {
+    Option::Some(Target::Name(name)) => match name.strip_prefix("refs/heads/") {
+      Option::Some(name) => name,
+      Option::None => name,
+    },
+    _ => "",
+  }
+  branch(repo, name, head, counts).await?
+}
+
+// The branch `name`, or none for "".
+pub f branch(
+  repo: Repo,
+  name: string,
+  head: Option<Ref>,
+  counts: boolean,
+): Task<Result<Branch, GitError>> {
+  let other = match if name == "" { Option::None } else { revision::upstream(repo, name) } {
+    Option::Some(full) => {
+      let short = revision::shortened(repo, full).await?
+      match (repo.refs.resolve(full).await?, head) {
+        (Option::Some(theirs), Option::Some(ours)) => {
+          let is_counted = counts && theirs.id != ours.id
+          Option::Some(Other {
+            name: short,
+            ahead: if is_counted { count(repo, ours.id, theirs.id).await? } else { -1 },
+            behind: if is_counted { count(repo, theirs.id, ours.id).await? } else { -1 },
+            same: theirs.id == ours.id,
+            gone: false,
+          })
+        },
+        (Option::Some(_), Option::None) =>
+          Option::Some(Other { name: short, ahead: -1, behind: -1, same: false, gone: false }),
+        _ => Option::Some(Other { name: short, ahead: -1, behind: -1, same: false, gone: true }),
+      }
+    },
+    Option::None => Option::None,
+  }
+  Branch { name, head, other }
+}
+
+// How many commits `one` leads to that `other` doesn't.
+f count(repo: Repo, one: Oid, other: Oid): Task<Result<i32, GitError>> {
+  let route = Route {
+    points: [Point { id: one, wanted: true }, Point { id: other, wanted: false }],
+  }
+  let begun = walk::start(revision::source_of(repo), route).await?
+  history::all(History { walk: begun, choice: Choice {} }).await?.length()
+}
+
+pub f say(
+  out: Out,
+  say: f(Out, string): Result<Out, ProcessError>,
+  hint: f(Out, string): Result<Out, ProcessError>,
+  other: Other,
+): Result<Out, ProcessError> {
+  let commits = f(count: i32) = "${count} commit${if count == 1 { "" } else { "s" }}"
+  if other.gone {
+    hint(
+      say(out, "Your branch is based on '${other.name}', but the upstream is gone.")?,
+      "use \"git branch --unset-upstream\" to fixup",
+    )?
+  } else if other.same {
+    say(out, "Your branch is up to date with '${other.name}'.")?
+  } else if other.ahead < 0 {
+    hint(
+      say(out, "Your branch and '${other.name}' refer to different commits.")?,
+      "use \"git status --ahead-behind\" for details",
+    )?
+  } else if other.behind == 0 {
+    hint(
+      say(out, "Your branch is ahead of '${other.name}' by ${commits(other.ahead)}.")?,
+      "use \"git push\" to publish your local commits",
+    )?
+  } else if other.ahead == 0 {
+    hint(
+      say(
+        out,
+        "Your branch is behind '${other.name}' by ${commits(other.behind)}, and can be fast-forwarded.",
+      )?,
+      "use \"git pull\" to update your local branch",
+    )?
+  } else {
+    let first = say(out, "Your branch and '${other.name}' have diverged,")?
+    hint(
+      say(
+        first,
+        "and have ${other.ahead} and ${other.behind} different commits each, respectively.",
+      )?,
+      "use \"git pull\" if you want to integrate the remote branch with yours",
+    )?
+  }
+}
