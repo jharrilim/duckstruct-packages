@@ -261,8 +261,7 @@ impl Repository {
         specs: own,
         quiet: true,
       }
-      // (It uses `to` because a program with one that uses nothing makes the compiler crash, unless it's optimized.)
-      let quiet = f(_news: News) = to != ""
+      let quiet = f(_news: News) = true
       let done = push::push(repo, order, credential::nobody, quiet).await?
       if done.wrong.length() > 0 { fail(GitError::Invalid { why: done.wrong.join("\n") })? }
       if done.trouble != "" { fail(GitError::Remote { why: "unpack failed: ${done.trouble}" })? }

@@ -10,8 +10,10 @@ It's for native programs, so it needs a `ds` built with LLVM. It has to be from 
 what [duckstruct#317](https://github.com/jharrilim/duckstruct/pull/317),
 [duckstruct#319](https://github.com/jharrilim/duckstruct/pull/319),
 [duckstruct#321](https://github.com/jharrilim/duckstruct/pull/321),
-[duckstruct#322](https://github.com/jharrilim/duckstruct/pull/322) and
-[duckstruct#323](https://github.com/jharrilim/duckstruct/pull/323) changed isn't on `main` yet.
+[duckstruct#322](https://github.com/jharrilim/duckstruct/pull/322),
+[duckstruct#323](https://github.com/jharrilim/duckstruct/pull/323),
+[duckstruct#328](https://github.com/jharrilim/duckstruct/pull/328) and
+[duckstruct#329](https://github.com/jharrilim/duckstruct/pull/329) changed isn't on `main` yet.
 
 ## Add it
 
