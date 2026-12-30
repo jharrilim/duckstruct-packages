@@ -1,0 +1,115 @@
+// The index that several packs share, in `pack/multi-pack-index`: for each object, which pack it's in and where. With it
+// there's one place to look, however many packs there are.
+//
+// It starts with "MIDX", and a table of where its parts are: the packs' names, how many ids start with each byte or a
+// lower one, the ids in order, and the pack and place of each. Places too far for 4 bytes are in a part of their own.
+use file
+use root::src::error::{ GitError, damaged, io_if_there }
+use root::src::oid::{ Hash, Oid }
+use root::src::store::table
+use root::src::store::table::{ Column, Table }
+use root::src::text
+
+pub struct Several {
+  path: string,
+  packs: [string], // their files' names, without an ending
+  table: Table,
+  far: i64, // where the places are that are too far for 4 bytes: 0 if there are none
+}
+
+// Where an object is: in the pack that's `pack`th.
+pub struct At { pack: i32, place: i64 }
+
+// The one in `folder`, which has packs, if there's one. It's as if it weren't there if it's of a kind we don't know, as
+// all that's in it is in the packs' own indexes too.
+pub f open(folder: string, hash: Hash): Task<Result<Option<Several>, GitError>> {
+  let path = folder + "/multi-pack-index"
+  match io_if_there(file::info(path).await)? {
+    Option::Some(info) => match read(path, info.size as i64, hash).await {
+      Result::Ok(several) => Option::Some(several),
+      Result::Err(GitError::Damaged) => Option::None,
+      Result::Err(error) => Result::Err(error)?,
+    },
+    Option::None => Option::None,
+  }
+}
+
+f read(path: string, size: i64, hash: Hash): Task<Result<Several, GitError>> {
+  let head = table::read_at(path, 0i64, 12i64).await?
+  if head.length() < 12 || head.slice(0, 4) != b"MIDX" {
+    damaged(path, "it isn't an index of several packs")?
+  }
+  let version = if hash == Hash::Sha1 { 1u8 } else { 2u8 }
+  if head[4] != 1u8 || head[5] != version || head[7] != 0u8 {
+    damaged(path, "it's of a version we don't know")?
+  }
+  let parts = head[6] as i32
+  let listed = table::read_at(path, 12i64, ((parts + 1) * 12) as i64).await?
+  if listed.length() != (parts + 1) * 12 { damaged(path, "it ends too early")? }
+  // Where the part `name` starts and ends: nowhere, if there's none.
+  let part = f(name: bytes): Result<(i64, i64), GitError> {
+    let at = while at < parts && listed.slice(12 * at, 12 * at + 4) != name |0i32| |at| at + 1
+    if at == parts {
+      (0i64, 0i64)
+    } else {
+      let (from, to) = (listed.read_u64_be(12 * at + 4), listed.read_u64_be(12 * at + 16))
+      if from > to || to > (size as u64) { damaged(path, "a part of it is past its end")? }
+      (from as i64, to as i64)
+    }
+  }
+  let (names, names_end) = part(b"PNAM")?
+  let (counts, _) = part(b"OIDF")?
+  let (ids, ids_end) = part(b"OIDL")?
+  let (places, places_end) = part(b"OOFF")?
+  let (far, _) = part(b"LOFF")?
+  if [names, counts, ids, places].any(f(at) = at == 0i64) || names_end - names > 100000000i64 {
+    damaged(path, "a part of it isn't there")?
+  }
+  let width = hash.width()
+  let table = table::open(
+    path,
+    hash,
+    size,
+    table::read_at(path, counts, 1024i64).await?,
+    f(_) = (Column { at: ids, width }, Column { at: places, width: 8 }),
+  )?
+  let count = table.count as i64
+  if ids_end - ids != count * (width as i64) || places_end - places != count * 8i64 {
+    damaged(path, "its parts don't fit together")?
+  }
+  let data = table::read_at(path, names, names_end - names).await?
+  let nothing: [string] = []
+  let named = while s.at < data.length() |{ at: 0i32, all: nothing }| |s| {
+    let end = text::find(data, 0u8, s.at)
+    if end < 0 { damaged(path, "a pack's name doesn't end")? }
+    // (There may be more zeros at the end.)
+    let name = data.slice(s.at, end).to_text_lossy()
+    { at: end + 1, all: if end == s.at { s.all } else { s.all.push(name) } }
+  }
+  let packs = for name in named.all {
+    if !name.starts_with("pack-") || name.contains("/") || !name.ends_with(".idx") {
+      damaged(path, "it has a pack of an odd name")?
+    }
+    name.slice(0, name.length() - 4)
+  }
+  if (packs.length() as u32) != head.read_u32_be(8) { damaged(path, "it hasn't all its packs")? }
+  Several { path, packs, table, far }
+}
+
+impl Several {
+  // Where the object `id` is, if it's in one of them.
+  f find(self, id: Oid): Task<Result<Option<At>, GitError>> = match self.table.find(id).await? {
+    Option::Some(about) => {
+      let pack = about.read_u32_be(0)
+      let near = about.read_u32_be(4)
+      if pack >= (self.packs.length() as u32) { damaged(self.path, "it hasn't all its packs")? }
+      let place = if near < 0x80000000u32 || self.far == 0i64 {
+        near as i64
+      } else {
+        table::far(self.path, self.far, near, self.table.size).await?
+      }
+      Option::Some(At { pack: pack as i32, place })
+    },
+    Option::None => Option::None,
+  }
+}

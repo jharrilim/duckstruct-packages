@@ -653,7 +653,7 @@ pub f write(
 
 f raw_id(source: Source, file: diff::File, wanted: Wanted): Task<Result<string, GitError>> {
   let { digits } = wanted.manner
-  let size = if digits > 0 { digits } else { source.repo.digits }
+  let size = if digits > 0 { digits } else { source.repo.digits().await? }
   if wanted.whole_raw { file.id.hex() }
   else if file.id == source.repo.hash.zero() { file.id.hex().slice(0, size) }
   else { source.repo.store.short(file.id, size).await? }

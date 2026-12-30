@@ -77,7 +77,7 @@ pub f picked(repo: Repo, id: Oid, which: i32 = 0): Task<Result<Picked, GitError>
       Option::Some(parents[if which == 0 { 0 } else { which - 1 }])
     },
     is_merge: count > 1,
-    short: repo.store.short(id, repo.digits).await?,
+    short: repo.short(id).await?,
   }
 }
 
@@ -149,7 +149,7 @@ f reverting(repo: Repo, one: Picked, words: Words): Task<Result<bytes, GitError>
     else { AGAIN + title + b"\"" }
   let name = f(id: Oid): Task<Result<bytes, GitError>> = if words.is_short {
     let commit = object::read_commit(repo.store.read_kind(id, Kind::Commit).await?, repo.hash)?
-    let short = repo.store.short(id, repo.digits).await?
+    let short = repo.short(id).await?
     let day = date::shown(commit.author, date::Look { style: date::Style::Short }, 0i64)?
     "${short} (".to_bytes() + commit.subject() + ", ${day})".to_bytes()
   } else {

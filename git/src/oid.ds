@@ -5,6 +5,13 @@ use hex
 
 pub enum Hash { Sha1, Sha256 }
 
+pub struct Oid { raw: bytes }
+
+f zeros(count: i32): Oid = Oid { raw: (for _ in 0..count { 0u8 }).to_bytes() }
+
+let ZERO_SHA1 = zeros(20)
+let ZERO_SHA256 = zeros(32)
+
 impl Hash {
   // The one with this name in a config or a protocol.
   f named(name: string): Option<Hash> = match name {
@@ -31,12 +38,8 @@ impl Hash {
   }
 
   // The id that means there's none.
-  f zero(self): Oid = Oid { raw: zeros(self.width()) }
+  f zero(self): Oid = match self { Hash::Sha1 => ZERO_SHA1, Hash::Sha256 => ZERO_SHA256 }
 }
-
-f zeros(count: i32): bytes = (for _ in 0..count { 0u8 }).to_bytes()
-
-pub struct Oid { raw: bytes }
 
 // What a hex digit is worth: 255 for anything else.
 f digit(byte: u8): u8 =

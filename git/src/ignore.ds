@@ -81,16 +81,20 @@ pub f of_folder(top: string, base: bytes, any_case: boolean): Task<Result<[Rule]
   // (Git doesn't follow a link there.)
   match io_if_there(file::info(path, follow_links=false).await)? {
     Option::Some(info) => if info.kind is FileKind::File {
-      match io_if_there(file::read_bytes(path).await)? {
-        Option::Some(data) => read(data, base, any_case=any_case),
-        Option::None => [],
-      }
+      in_file(top, base, any_case).await?
     } else {
       []
     },
     Option::None => [],
   }
 }
+
+// The same, once it's known that there's a file for them.
+pub f in_file(top: string, base: bytes, any_case: boolean): Task<Result<[Rule], GitError>> =
+  match io_if_there(file::read_bytes("${top}/".to_bytes() + base + b".gitignore").await)? {
+    Option::Some(data) => read(data, base, any_case=any_case),
+    Option::None => [],
+  }
 
 // Whether git takes no notice of `path`, which is from the top of the working tree: if it, or a folder it's
 // in, is ignored.

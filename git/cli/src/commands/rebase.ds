@@ -612,7 +612,7 @@ f listed(
   let { ids, had } = rebase::chosen(repo, top, order.from, upstream, aim.below, takes_all).await?
   if !order.quiet {
     for id in had {
-      let short = repo.store.short(id, repo.digits).await?
+      let short = repo.short(id).await?
       say("warning: skipped previously applied commit ${short}")
     }
   }

@@ -110,7 +110,7 @@ f with_copied(items: [Item], count: i32): Task<Result<[Item], GitError>> {
       let place = match entry.base {
         Base::None => Option::None,
         Base::At(place) => Option::Some(place),
-        Base::Id(id) => spot.pack.find(id)?,
+        Base::Id(id) => spot.pack.find(id).await?,
       }
       let base = match place {
         Option::Some(place) => places.get(name(Spot { ...spot, at: place })),

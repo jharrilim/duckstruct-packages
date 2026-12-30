@@ -105,7 +105,7 @@ pub f fill(done: Cloned): Task<Result<boolean, GitError>> = match (
 ) {
   (Option::Some(top), Option::Some(id)) => {
     let repo = done.repo
-    let tree = object::read_links(repo.store.read_kind(id, Kind::Commit).await?, repo.hash)?.tree
+    let tree = repo.store.links(id).await?.tree
     checkout::switch(repo, top, Option::None, tree).await?.refused == checkout::NOTHING
   },
   _ => true,

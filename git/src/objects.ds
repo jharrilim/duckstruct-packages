@@ -24,7 +24,7 @@ pub f list(
 ): Task<Result<[Listed], GitError>> {
   let nothing: Map<Oid, boolean> = [:]
   let first = for id in edge |nothing| |seen| {
-    let links = object::read_links(store.read_kind(id, Kind::Commit).await?, store.hash)?
+    let links = store.links(id).await?
     without(store, seen, links.tree).await?
   }
   let seen = for one in asked where !one.wanted |first| |seen| match store.about(one.id).await? {

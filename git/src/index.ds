@@ -43,11 +43,21 @@ pub struct Entry {
   intended: boolean = false, // only promised, with `git add --intent-to-add`: nothing's in it yet
 }
 
+// What's known of the trees that entries make: `data` is as the file has it, and it's about `of`. Whoever changes an
+// index needn't think of this, as `Index.known` finds out what's changed since.
+pub struct Trees { of: [Entry], data: bytes }
+
+let NO_TREES = Trees { of: [], data: b"" }
+
+// The tree of a folder, and how many entries are in that, with the folders in it.
+pub struct Known { id: Oid, count: i32 }
+
 pub struct Index {
   version: i32, // 2, 3 or 4
   entries: [Entry], // by path, and then by stage
   written: i64, // when its file was, in nanoseconds: 0 if it has none
   resolved: bytes, // the conflicts that were resolved, as they are in the file
+  trees: Trees = NO_TREES,
 }
 
 pub let EMPTY = Index { version: 2, entries: [], written: 0i64, resolved: b"" }
@@ -118,6 +128,48 @@ impl Index {
       && entry.stage == 0
       && (entry.seen.modified.0 as i64) >= self.written / 1000000000i64
 
+  // Where the entries in the folder `path` start, and where they end.
+  f range(self, path: bytes): (i32, i32) = if path.length() == 0 {
+    (0, self.entries.length())
+  } else {
+    // (`0` is what comes after `/`.)
+    (self.place(path + b"/"), self.place(path + b"0"))
+  }
+
+  // The trees that are known of the folders in which nothing has changed since, by their paths: "", or `src/deep`.
+  f known(self, hash: Hash): Map<bytes, Known> {
+    let { of, data } = self.trees
+    let (count, before) = (self.entries.length(), of.length())
+    let start = { i: 0i32, j: 0i32, all: known_in(data, hash) }
+    let done = while (s.i < count || s.j < before) && s.all.length() > 0 |start| |s| {
+      let first =
+        if s.i >= count { 1i32 }
+        else if s.j >= before { -1i32 }
+        else if self.entries[s.i].path == of[s.j].path { 0i32 }
+        else if self.entries[s.i].path < of[s.j].path { -1i32 }
+        else { 1i32 }
+      if first < 0 {
+        { ...s, i: s.i + 1, all: without(s.all, self.entries[s.i].path) }
+      } else if first > 0 {
+        { ...s, j: s.j + 1, all: without(s.all, of[s.j].path) }
+      } else {
+        let (one, other) = (self.entries[s.i], of[s.j])
+        let is_same =
+          one.id == other.id
+            && one.mode == other.mode
+            && one.stage == other.stage
+            && one.intended == other.intended
+        let all = if is_same { s.all } else { without(s.all, one.path) }
+        { i: s.i + 1, j: s.j + 1, all }
+      }
+    }
+    done.all
+  }
+
+  // With what's known of its trees now.
+  f with_known(self, known: Map<bytes, Known>): Index =
+    Index { ...self, trees: Trees { of: self.entries, data: written_trees(known) } }
+
   // The paths that have conflicts.
   f conflicts(self): [bytes] {
     let none: [bytes] = []
@@ -185,6 +237,102 @@ f with_resolved(resolved: bytes, lost: [Entry], added: [Entry]): bytes {
   }
 }
 
+// Without the folders that `path` is in.
+f without(known: Map<bytes, Known>, path: bytes): Map<bytes, Known> =
+  for folder in folders_of(path) |known.remove(b"")| |all| all.remove(folder)
+
+// More folders in each other than a path has room for.
+let DEEPEST = 2048
+
+// What the extension `TREE` says. For each folder it has a name, how many entries are in it, how many folders come
+// next that are in it, and its tree's id. If the count is -1, the tree isn't known, and there's no id. If that's not how
+// it is, nothing is known: it's only there as a help.
+f known_in(data: bytes, hash: Hash): Map<bytes, Known> {
+  let none: Map<bytes, Known> = [:]
+  if data.length() == 0 {
+    none
+  } else {
+    let read = known_at(data, 0, b"", none, hash, 0)
+    if read.at == data.length() { read.all } else { none }
+  }
+}
+
+// The same for what's at `at` there, which is in the folder `outer`. The next is at `at` in what it gives: -1 if it
+// makes no sense.
+f known_at(
+  data: bytes,
+  at: i32,
+  outer: bytes,
+  all: Map<bytes, Known>,
+  hash: Hash,
+  depth: i32,
+): { at: i32, all: Map<bytes, Known> } {
+  let zero = text::find(data, 0u8, at)
+  let space = if zero < 0 { -1 } else { text::find(data, text::SPACE, zero) }
+  let end = if space < 0 { -1 } else { text::find(data, 10u8, space) }
+  let inside = if end < 0 { Option::None } else { text::decimal(data.slice(space + 1, end)) }
+  match inside {
+    Option::Some(inside) => {
+      let name = data.slice(at, zero)
+      let is_odd = depth > DEEPEST || depth > 0 && (name.length() == 0 || name.contains(b"/"))
+      let path = if outer.length() == 0 { name } else { outer + b"/" + name }
+      let next = end + 1 + hash.width()
+      let start = match text::decimal(data.slice(zero + 1, space)) {
+        Option::Some(count) => if is_odd || next > data.length() || count > 0x7fffffffi64 {
+          { at: -1, all }
+        } else {
+          let id = Oid { raw: data.slice(end + 1, next) }
+          { at: next, all: all.set(path, Known { id, count: count as i32 }) }
+        },
+        Option::None => { at: if is_odd { -1 } else { end + 1 }, all },
+      }
+      (while s.left > 0i64 && s.read.at >= 0 |{ left: inside, read: start }| |s| {
+        left: s.left - 1i64,
+        read: if s.read.at >= data.length() {
+          { ...s.read, at: -1 }
+        } else {
+          known_at(data, s.read.at, path, s.read.all, hash, depth + 1)
+        },
+      }).read
+    },
+    Option::None => { at: -1, all },
+  }
+}
+
+// `known` as the extension has it. The folders that a known one is in are there, too.
+f written_trees(known: Map<bytes, Known>): bytes = if known.length() == 0 {
+  b""
+} else {
+  let none: Map<bytes, boolean> = [:]
+  let paths = for path in known.keys() |none| |all| for folder in folders_of(path) |all.set(
+    path,
+    true,
+  )| |all| all.set(folder, true)
+  let inside: Map<bytes, [bytes]> = [:]
+  let inside = for path in paths.keys().sort() where path.length() > 0 |inside| |all| {
+    let outer = outer_of(path)
+    all.update(outer, [], f(names) = names.push(path))
+  }
+  written_tree(known, inside, b"")
+}
+
+// The folder that the folder `path` is in, or "".
+f outer_of(path: bytes): bytes =
+  match folders_of(path).last() { Option::Some(folder) => folder, Option::None => b"" }
+
+f written_tree(known: Map<bytes, Known>, inside: Map<bytes, [bytes]>, path: bytes): bytes {
+  let outer = outer_of(path)
+  let name = if outer.length() == 0 { path } else { path.slice(outer.length() + 1) }
+  // (Git has the shorter names first.)
+  let inner = inside.get_or(path, []).sort_by(f(path) = path.length())
+  let (count, id) = match known.get(path) {
+    Option::Some(one) => (one.count, one.id.raw),
+    Option::None => (-1, b""),
+  }
+  let start = name + "\0${count} ${inner.length()}\n".to_bytes() + id
+  for one in inner |start| |out| out + written_tree(known, inside, one)
+}
+
 f side_width(sides: [Entry]): i32 = sides[0].id.raw.length()
 
 f octal(mode: i32): string = if mode < 8 { "${mode}" } else { octal(mode >> 3) + "${mode & 7}" }
@@ -240,7 +388,7 @@ pub f folders_of(path: bytes): [bytes] {
 }
 
 // Both of these, which are in order and have no path in common, in order.
-f merged(one: [Entry], other: [Entry]): [Entry] {
+pub f merged(one: [Entry], other: [Entry]): [Entry] {
   let none: [Entry] = []
   let start = { at: 0i32, all: none }
   let done = for entry in one |start| |s| {
@@ -298,8 +446,14 @@ pub f read(data: bytes, hash: Hash, what: string): Result<Index, GitError> {
     }
     { at: next, before: entry.path, stage: entry.stage, all: s.all.push(entry) }
   }
-  let resolved = extensions(data, read.at, end, what)?
-  Index { version: version as i32, entries: read.all, written: 0i64, resolved }
+  let { resolved, trees } = extensions(data, read.at, end, what)?
+  Index {
+    version: version as i32,
+    entries: read.all,
+    written: 0i64,
+    resolved,
+    trees: Trees { of: read.all, data: trees },
+  }
 }
 
 // The entry at `at`, and where the next is. `before` is the path of the one before it.
@@ -371,10 +525,15 @@ f count_at(data: bytes, at: i32, end: i32, what: string): Result<(i32, i32), Git
   (read.value, read.at)
 }
 
-// Goes through the extensions, and gives the one we keep. The others are there to make git quicker, so it
+// Goes through the extensions, and gives those we keep. The others are there to make git quicker, so it
 // does without them: they'd be wrong once the entries change.
-f extensions(data: bytes, from: i32, end: i32, what: string): Result<bytes, GitError> {
-  let read = while s.at < end |{ at: from, resolved: b"" }| |s| {
+f extensions(
+  data: bytes,
+  from: i32,
+  end: i32,
+  what: string,
+): Result<{ resolved: bytes, trees: bytes }, GitError> {
+  let read = while s.at < end |{ at: from, resolved: b"", trees: b"" }| |s| {
     let size = if s.at + 8 > end { 0xffffffffu32 } else { data.read_u32_be(s.at + 4) }
     if (size as i64) > ((end - s.at - 8) as i64) {
       damaged(what, "it ends partway through an extension")?
@@ -390,9 +549,11 @@ f extensions(data: bytes, from: i32, end: i32, what: string): Result<bytes, GitE
       }
       fail(GitError::Unsupported { what: kind })?
     }
-    { at: next, resolved: if name == b"REUC" { data.slice(s.at + 8, next) } else { s.resolved } }
+    let inside = f(old: bytes, own: bytes): bytes =
+      if name == own { data.slice(s.at + 8, next) } else { old }
+    { at: next, resolved: inside(s.resolved, b"REUC"), trees: inside(s.trees, b"TREE") }
   }
-  read.resolved
+  { resolved: read.resolved, trees: read.trees }
 }
 
 // The bytes of its file. Without `summed`, it has zeros where its hash goes.
@@ -439,11 +600,13 @@ pub f write(index: Index, hash: Hash, summed: boolean = true): bytes {
     }
     { out, before: entry.path }
   }
-  let all = if index.resolved.length() > 0 {
-    body.out + b"REUC" + (index.resolved.length() as u32).to_be_bytes() + index.resolved
+  let extension = f(name: bytes, inside: bytes): bytes = if inside.length() == 0 {
+    b""
   } else {
-    body.out
+    name + (inside.length() as u32).to_be_bytes() + inside
   }
+  let trees = if index.trees.data.length() == 0 { b"" } else { written_trees(index.known(hash)) }
+  let all = body.out + extension(b"TREE", trees) + extension(b"REUC", index.resolved)
   all + (if summed { hash.of(all) } else { hash.zero().raw })
 }
 
@@ -455,6 +618,7 @@ f count(value: i32): bytes {
 
 use fixture
 use object
+use path
 
 test "reads and writes what git does, in each version" {
   for hash in [Hash::Sha1, Hash::Sha256] {
@@ -479,8 +643,19 @@ test "reads and writes what git does, in each version" {
             == made.git(["ls-files", "-s", "-z"]).await?.to_bytes(),
         )
         // It's the same but for git's extensions, which come after the entries.
+        // Git doesn't know the top's tree once there's a file that's only promised.
+        let known = index.known(hash)
+        let folders = made.git(["ls-tree", "-r", "-t", "-d", "--name-only", "HEAD"]).await?.lines()
+        assert(known.length() == folders.length() + (if version == 2 { 1 } else { 0 }))
+        for { key, value } in known {
+          let id = made.git(["rev-parse", "HEAD:${key.to_text_lossy()}"]).await?.trim()
+          assert(value.id.hex() == id)
+          let (from, to) = index.range(key)
+          assert(value.count == to - from)
+        }
+        assert(written_trees(known) == index.trees.data)
         let written = write(index, hash)
-        let length = written.length() - hash.width()
+        let length = write(Index { ...index, trees: NO_TREES }, hash).length() - hash.width()
         assert(written.slice(0, length) == data.slice(0, length))
         assert(read(written, hash, path)?.entries == index.entries)
 
@@ -507,6 +682,39 @@ test "a damaged index is an error" {
         let _ = read(changed + Hash::Sha1.of(changed), Hash::Sha1, "it")
       }
       assert(read(data.slice(0, at), Hash::Sha1, "it") is Result::Err)
+    }
+  }
+}
+
+test "knows which trees haven't changed" {
+  with let made = fixture::empty(Hash::Sha1).await? {
+    for path in ["a/b/c", "a/b/d", "a/e", "f/g", "h"] {
+      file::make_folder(path::parent(made.path + "/" + path)).await?
+      file::write(made.path + "/" + path, path).await?
+    }
+    made.git(["add", "."]).await?
+    made.git(["write-tree"]).await?
+    let path = made.path + "/.git/index"
+    let index = open(path, Hash::Sha1).await?
+    let known = f(index: Index): string = (for path in index.known(Hash::Sha1).keys().sort() {
+      "/" + path.to_text_lossy()
+    }).join(" ")
+    assert(known(index) == "/ /a /a/b /f")
+    let changed = f(path: bytes, entries: [Entry]) = known(index.with([path: entries]))
+    let new = f(path: bytes) = changed(path, [one(path)])
+    assert(new(b"h") == "/a /a/b /f" && new(b"a/b/x") == "/f" && new(b"a/x") == "/a/b /f")
+    assert(new(b"a/b/d") == "/f" && changed(b"a/e", []) == "/a/b /f" && new(b"z") == "/a /a/b /f")
+    // One that's all gone isn't known, nor what it was in.
+    assert(changed(b"f/g", []) == "/a /a/b" && new(b"a") == "/f")
+    let kept = Index { ...index, entries: for entry in index.entries { doubted(entry) } }
+    assert(known(kept) == known(index) && known(Index { ...index, entries: [] }) == "")
+    // What makes no sense is as if it weren't there.
+    let { data } = index.trees
+    for at in 0..data.length() {
+      let other = f(data: bytes) = known(Index { ...index, trees: Trees { ...index.trees, data } })
+      assert(other(data.slice(0, at)) == "")
+      other(data.slice(0, at) + b"9" + data.slice(at + 1))
+      other(data.slice(0, at) + b"\0" + data.slice(at))
     }
   }
 }

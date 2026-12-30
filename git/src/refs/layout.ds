@@ -576,7 +576,7 @@ f of_person(
 f id_as(scene: Scene, id: Oid, how: string): Task<Result<bytes, GitError>> = if how == "" {
   id.hex().to_bytes()
 } else if how == "short" {
-  scene.repo.store.short(id, scene.repo.digits).await?.to_bytes()
+  scene.repo.short(id).await?.to_bytes()
 } else {
   match how.strip_prefix("short=") {
     Option::Some(digits) => match digits.to_number() {

@@ -143,8 +143,12 @@ impl Dice {
 
 // One with `count` commits whose parents are any before them, on the branches `0`, `1` and so on: the
 // last is on the last. Several are at the same time, and some at the wrong one.
-pub f tangled(count: i32, seed: i32): Task<Result<Fixture, GitFailed | ProcessError | FileError>> {
-  let made = empty(Hash::Sha1).await?
+pub f tangled(
+  count: i32,
+  seed: i32,
+  hash: Hash = Hash::Sha1,
+): Task<Result<Fixture, GitFailed | ProcessError | FileError>> {
+  let made = empty(hash).await?
   let input = for i in 1..=count |{ text: "", dice: Dice { seed: seed as i64 } }| |s| {
     let (kind, dice) = s.dice.throw(20)
     let parents = if i == 1 || kind == 0 {

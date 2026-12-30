@@ -3,6 +3,7 @@ use attributes
 use attributes::{ Attributes }
 use error::{ GitError, io }
 use file
+use index
 use index::{ Entry, Index }
 use object
 use object::{ Kind, TreeEntry }
@@ -185,14 +186,11 @@ pub f staged(
   paths: Pathspec = pathspec::ALL,
 ): Task<Result<[Pair], GitError>> {
   let is_asked = f(entry: Entry) = status::matches(paths, entry.path, entry.mode)
-  let old = match head {
-    Option::Some(id) => tree::entries(repo.store, id).await?,
-    Option::None => [],
-  }
+  let { old, new } = tree::against(repo.store, head, index).await?
   let rows = status::staged(
     repo,
     for entry in old where is_asked(entry) { entry },
-    for entry in index.entries where is_asked(entry) { entry },
+    for entry in new where is_asked(entry) { entry },
     status::Look { moves: false },
   ).await?
   for row in rows {
@@ -365,12 +363,11 @@ pub f here(
 ): Task<Result<[Pair], GitError>> {
   let zero = repo.hash.zero()
   let is_asked = f(entry: Entry) = status::matches(paths, entry.path, entry.mode)
-  let old = match head {
-    Option::Some(id) => for entry in tree::entries(repo.store, id).await? where is_asked(entry) {
-      entry
-    },
-    Option::None => [],
-  }
+  // (What the tree has that isn't in `old` is as the index has it.)
+  let apart = tree::against(repo.store, head, index).await?
+  let others = (for entry in apart.new { entry.path }).to_set()
+  let same = for entry in index.entries where !others.has(entry.path) { entry }
+  let old = for entry in index::merged(same, apart.old) where is_asked(entry) { entry }
   let nothing: [Pair] = []
   let of = f(entry: Entry) = File { path: entry.path, mode: entry.mode, id: entry.id }
   let gone = f(s: { at: i32, all: [Pair] }, end: Option<bytes>) = while s.at < old.length()

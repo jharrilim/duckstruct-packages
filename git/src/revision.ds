@@ -254,7 +254,7 @@ f parent(repo: Repo, id: Oid, count: i32): Task<Result<Option<Oid>, GitError>> {
 f parents_of(repo: Repo, id: Oid): Task<Result<[Oid], GitError>> = if repo.shallow.has(id) {
   []
 } else {
-  object::read_links(repo.store.read_kind(id, Kind::Commit).await?, repo.hash)?.parents
+  repo.store.links(id).await?.parents
 }
 
 f ancestor(repo: Repo, id: Oid, count: i32): Task<Result<Option<Oid>, GitError>> = (while (
@@ -279,7 +279,7 @@ pub f peel(store: Store, id: Oid, kind: Option<Kind>): Task<Result<Option<Oid>, 
         kind,
       ).await?,
       Kind::Commit => if kind == Option::Some(Kind::Tree) {
-        Option::Some(object::read_links(store.read_kind(id, Kind::Commit).await?, store.hash)?.tree)
+        Option::Some(store.links(id).await?.tree)
       } else {
         Option::None
       },
@@ -605,7 +605,8 @@ pub f prior(repo: Repo, text: string): Task<Result<Option<string>, GitError>> {
     Option::None => 0i32,
   }
   let start = "checkout: moving from "
-  let from = for one in repo.refs.log("HEAD").await? where one.why.starts_with(start.to_bytes()) {
+  let log = if count < 1 { [] } else { repo.refs.log("HEAD").await? }
+  let from = for one in log where one.why.starts_with(start.to_bytes()) {
     let why = one.why.to_text_lossy().slice(start.length())
     let to = why.index_of(" to ")
     if to < 0 { why } else { why.slice(0, to) }

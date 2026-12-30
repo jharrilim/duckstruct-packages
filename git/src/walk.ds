@@ -120,7 +120,8 @@ pub f more(walk: Walk, count: i32): Task<Result<Part, GitError>> {
     walk.at + count
   }
   let route = walk.route
-  let begun = Part { walk: Walk { ...walk, at: end }, steps: walk.ready.slice(walk.at, end) }
+  let ready = for step in walk.ready.slice(walk.at, end) { whole(walk.source, step).await? }
+  let begun = Part { walk: Walk { ...walk, at: end }, steps: ready }
   while part.steps.length() < count && part.walk.waiting.count > 0 |begun| |part| {
     let { step, seen } = narrowed(
       walk.source,
@@ -139,7 +140,7 @@ pub f more(walk: Walk, count: i32): Task<Result<Part, GitError>> {
         steps: if step.same || is_after(step, route.until) {
           part.steps
         } else {
-          part.steps.push(step)
+          part.steps.push(whole(walk.source, step).await?)
         },
       }
     }
@@ -240,13 +241,26 @@ f followed(step: Step, route: Route): [Oid] =
 
 // The commit `id`, and what it leads to.
 pub f step_at(source: Source, id: Oid): Task<Result<Step, GitError>> {
-  let data = source.store.read_kind(id, Kind::Commit).await?
-  let links = object::read_links(data, source.store.hash)?
+  let (links, data) = match source.store.drawn(id).await? {
+    Option::Some(links) => (links, b""),
+    Option::None => {
+      let data = source.store.read_kind(id, Kind::Commit).await?
+      (object::read_links(data, source.store.hash)?, data)
+    },
+  }
   Step {
     id,
     links: if source.shallow.has(id) { Links { ...links, parents: [] } } else { links },
     data: if source.keeps { data } else { b"" },
   }
+}
+
+// `step` with all of its commit, if the source keeps those. (One from a commit graph only has that once it's to be given.)
+f whole(source: Source, step: Step): Task<Result<Step, GitError>> = if source.keeps
+  && step.data.length() == 0 {
+  Step { ...step, data: source.store.read_kind(step.id, Kind::Commit).await? }
+} else {
+  step
 }
 
 // How many more unwanted commits to go through once all that are waiting are unwanted, in case one

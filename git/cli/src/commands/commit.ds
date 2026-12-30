@@ -166,7 +166,8 @@ pub f run(
   if !order.all && named.length() == 0 {
     let (clashes, _) = worktree::change(repo, top, f(index: Index) {
       let current = worktree::compare(repo, top, index, index.entries).await?
-      (worktree::refreshed(index, current), (index.conflicts(), true))
+      let now = with_trees(repo, worktree::refreshed(index, current)).await
+      (now, (index.conflicts(), true))
     }).await?
     if order.shows.length() == 0 { refuse(repo, clashes)? }
     make(setup, repo, repo.index, Option::None, head, under, order, given, who).await?
@@ -179,6 +180,7 @@ pub f run(
         let after =
           add::find(repo, top, before, add::Look { paths, others: false, any: true }).await?.index
         if order.shows.length() == 0 { refuse(repo, after.conflicts())? }
+        let after = with_trees(repo, after).await
         lock.fill(worktree::written(repo, top, before, after, from).await?).await?
         let own = repo.index + ".lock"
         make(setup, repo, own, Option::Some(lock), head, under, order, given, who).await?
@@ -216,6 +218,14 @@ pub f run(
     }).await?
   }
 }
+
+// `index` with the trees that the commit is to have, so that nobody has to make those again. If they can't be made yet,
+// it stays as it is.
+f with_trees(repo: Repo, index: Index): Task<Index> =
+  match tree::write_index(repo.store, index).await {
+    Result::Ok(done) => done.index,
+    Result::Err(_) => index,
+  }
 
 // It's an error if there are conflicts.
 f refuse(repo: Repo, clashes: [bytes]): Result<boolean, GitError | ProcessError> =
@@ -394,7 +404,7 @@ f make(
   let is_first = before is Option::None
   let telling = Telling { for_commit: true, before: old, is_first }
   let tree_now = f(): Task<Result<Oid, GitError>> =
-    tree::write(repo.store, index::open(file, repo.hash).await?.entries).await?
+    tree::write_index(repo.store, index::open(file, repo.hash).await?).await?.id
   let nothing = tree::write(repo.store, []).await?
   let differs = f(tree: Oid): boolean = match before {
     Option::Some(before) => before != tree,
@@ -933,7 +943,7 @@ pub f summary(
   let head = head::find(repo).await?
   let place = if head.branch == "" { "detached HEAD" } else { format::short_name(head.branch) }
   let first = if is_first { " (root-commit)" } else { "" }
-  let short = repo.store.short(id, repo.digits).await?
+  let short = repo.short(id).await?
   let shown = f(one: Person) = one.name + b" <" + one.email + b">"
   let date = date::shown(author, date::Look { style: date::Style::Normal }, date::now())?
   let start =

@@ -188,7 +188,7 @@ f remove(repo: Repo, named: [string], out: Out): Task<Result<(i32, Out), GitErro
   let is_fine = named.all(f(name) = found.any(f(one) = one.0 == name))
   repo.refs.remove(for one in found { "refs/tags/" + one.0 }).await?
   let out = for (name, id) in found |out| |out|
-    out.line("Deleted tag '${name}' (was ${repo.store.short(id, repo.digits).await?})")?
+    out.line("Deleted tag '${name}' (was ${repo.short(id).await?})")?
   (if is_fine { 0 } else { 1 }, out)
 }
 
@@ -296,7 +296,7 @@ hint: Disable this message with \"git config advice.nestedTag false\"")
   if is_annotated { io_if_there(file::remove(own).await)? }
   match was {
     Option::Some(was) => if was != to {
-      out.line("Updated tag '${name}' (was ${repo.store.short(was, repo.digits).await?})")?
+      out.line("Updated tag '${name}' (was ${repo.short(was).await?})")?
     } else {
       out
     },

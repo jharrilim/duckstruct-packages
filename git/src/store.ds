@@ -3,12 +3,16 @@
 use error::{ GitError, io, io_if_there, need }
 use file
 use object
-use object::{ Kind, Object }
+use object::{ Kind, Links, Object }
 use oid::{ Hash, Oid }
 use os
+use store::graph
+use store::graph::{ Graph }
 use store::loose
 use store::pack
 use store::pack::{ About, Pack }
+use store::several
+use store::several::{ Several }
 use text
 use thread::{ shared, Shared }
 
@@ -19,10 +23,22 @@ pub struct Store {
   packs: Shared<Packs>,
   // The objects in files of their own whose ids start with two digits, for those that `short` has looked for.
   alone: Shared<Map<string, [Oid]>>,
+  graph: Shared<Drawn>,
+  has_graph: boolean = true, // whether to go by a commit graph, if there's one
+  has_several: boolean = true, // and by an index that several packs share
 }
 
+// The commit graph, once it's been looked for.
+struct Drawn { looked: boolean, all: [Graph] }
+
 // The packs that were there when they were last looked for.
-struct Packs { looked: boolean, all: [Pack] }
+// `all` hasn't those that share an index, which aren't read before they're needed.
+struct Packs { looked: boolean, all: [Pack], sharing: [Sharing] }
+
+// Packs in `folder` that share an index, and those of them that have been read.
+struct Sharing { folder: string, index: Several, read: Shared<Map<i32, Pack>> }
+
+let NONE_READ: Map<i32, Pack> = [:]
 
 let NONE_YET: Map<string, [Oid]> = [:]
 
@@ -30,8 +46,9 @@ let NONE_YET: Map<string, [Oid]> = [:]
 pub f open(objects: string, hash: Hash): Task<Result<Store, GitError>> = Store {
   hash,
   folders: with_borrowed([objects], 0).await?,
-  packs: shared(Packs { looked: false, all: [] }),
+  packs: shared(Packs { looked: false, all: [], sharing: [] }),
   alone: shared(NONE_YET),
+  graph: shared(Drawn { looked: false, all: [] }),
 }
 
 // `folders`, and those that the ones from `at` on borrow from, which may borrow from others.
@@ -85,6 +102,22 @@ impl Store {
     }
   }
 
+  // What the commit `id` leads to.
+  f links(self, id: Oid): Task<Result<Links, GitError>> = match self.drawn(id).await? {
+    Option::Some(links) => links,
+    Option::None => object::read_links(self.read_kind(id, Kind::Commit).await?, self.hash)?,
+  }
+
+  // The same, if the commit graph has it.
+  f drawn(self, id: Oid): Task<Result<Option<Links>, GitError>> =
+    match graph_of(self).await?.first() {
+      Option::Some(graph) => match graph.find(id) {
+        Option::Some(at) => Option::Some(graph.links(at)?),
+        Option::None => Option::None,
+      },
+      Option::None => Option::None,
+    }
+
   // The kind and size of the object `id`, or `None` if it isn't there.
   f about(self, id: Oid): Task<Result<Option<About>, GitError>> {
     let first = about_once(self, id).await
@@ -111,8 +144,7 @@ impl Store {
     let none: [Oid] = []
     let alone = for folder in self.folders |none| |found|
       found + loose::matching(folder, prefix, self.hash).await?
-    let all = for pack in packs_of(self, prefix == "").await? |alone| |found|
-      found + (if prefix == "" { pack.ids() } else { pack.matching(prefix) })
+    let all = alone + packed_ids(self, prefix, prefix == "").await?
     // An object can be in several places.
     for id in all.sort_by(f(id) = id.raw) |none| |ids|
       if ids.length() > 0 && ids[ids.length() - 1] == id { ids } else { ids.push(id) }
@@ -133,8 +165,8 @@ impl Store {
       },
     }
     let prefix = hex.slice(0, least)
-    let packed = (for pack in packs_of(self, false).await? { pack.matching(prefix) }).flatten()
-    let near = for one in alone + packed where one != id && one.hex().starts_with(prefix) {
+    let near = for one in alone + packed_ids(self, prefix, false).await? where one != id
+      && one.hex().starts_with(prefix) {
       one.hex()
     }
     let digits = for other in near |least| |digits| {
@@ -147,8 +179,9 @@ impl Store {
 
   // How many digits git usually shows ids with: 7, or more if there are many objects in packs.
   f digits(self): Task<Result<i32, GitError>> {
-    let count = for pack in packs_of(self, false).await? |0i32| |count|
-      count + (pack.length() as i32)
+    let packs = packs_of(self, false).await?
+    let own = for pack in packs.all |0i32| |count| count + pack.length()
+    let count = for one in packs.sharing |own| |count| count + one.index.table.count
     let bits = while (count >> n) > 0 |0i32| |n| n + 1
     let half = (bits + 1) / 2
     if half < 7 { 7 } else { half }
@@ -161,6 +194,22 @@ impl Store {
       loose::write(self.folders[0], id, kind, data).await?
     }
     id
+  }
+}
+
+f graph_of(store: Store): Task<Result<[Graph], GitError>> {
+  let now = store.graph.get()
+  if !store.has_graph {
+    []
+  } else if now.looked {
+    now.all
+  } else {
+    let all = match graph::open(store.folders, store.hash).await? {
+      Option::Some(graph) => [graph],
+      Option::None => [],
+    }
+    store.graph.set(Drawn { looked: true, all })
+    all
   }
 }
 
@@ -206,21 +255,71 @@ f is_gone<T>(result: Result<T, GitError>): boolean = match result {
 
 pub f missing(id: Oid): GitError = GitError::NotFound { what: "the object ${id}" }
 
-f place_of(store: Store, id: Oid): Task<Result<Option<Place>, GitError>> =
-  match packed(packs_of(store, false).await?, id)? {
+f place_of(store: Store, id: Oid): Task<Result<Option<Place>, GitError>> {
+  let first = packed(packs_of(store, false).await?, id, store.hash).await
+  match if is_gone(first) { Option::None } else { first? } {
     Option::Some(place) => Option::Some(place),
     Option::None => match loose_folder(store, id).await {
       Option::Some(folder) => Option::Some(Place::Loose { folder }),
-      // Another program may have packed it since the packs were looked for.
-      Option::None => packed(packs_of(store, true).await?, id)?,
+      // Another program may have packed it since the packs were looked for, or put them together.
+      Option::None => packed(packs_of(store, true).await?, id, store.hash).await?,
+    },
+  }
+}
+
+f packed(packs: Packs, id: Oid, hash: Hash): Task<Result<Option<Place>, GitError>> {
+  let none: Option<Place> = Option::None
+  let shared = for one in packs.sharing |none| |found| if found is Option::Some {
+    found
+  } else {
+    match one.index.find(id).await? {
+      Option::Some(at) => {
+        let pack = pack_of(one, at.pack, hash).await?
+        Option::Some(Place::Packed { pack, at: at.place })
+      },
+      Option::None => none,
+    }
+  }
+  if shared is Option::Some {
+    shared
+  } else {
+    for pack in packs.all |none| |found| match pack.find(id).await? {
+      Option::Some(at) => break Option::Some(Place::Packed { pack, at }),
+      Option::None => found,
+    }
+  }
+}
+
+f pack_of(sharing: Sharing, number: i32, hash: Hash): Task<Result<Pack, GitError>> =
+  match sharing.read.read(f(all) = all.get(number)) {
+    Option::Some(pack) => pack,
+    Option::None => {
+      let name = sharing.index.packs[number]
+      let pack = pack::open("${sharing.folder}/${name}", hash).await?
+      sharing.read.change(f(all) = (all.set(number, pack), true))
+      pack
     },
   }
 
-f packed(packs: [Pack], id: Oid): Result<Option<Place>, GitError> =
-  for pack in packs |Option::None| |found| match pack.find(id)? {
-    Option::Some(at) => break Option::Some(Place::Packed { pack, at }),
-    Option::None => found,
+// The ids of what's in packs that start with `prefix`, or all of them for "".
+f packed_ids(store: Store, prefix: string, again: boolean): Task<Result<[Oid], GitError>> {
+  let first = ids_in(packs_of(store, again).await?, prefix).await
+  if is_gone(first) { ids_in(packs_of(store, true).await?, prefix).await? } else { first? }
+}
+
+f ids_in(packs: Packs, prefix: string): Task<Result<[Oid], GitError>> {
+  let own = for pack in packs.all {
+    if prefix == "" { pack.ids().await? } else { pack.matching(prefix).await? }
   }
+  let others = for one in packs.sharing {
+    if prefix == "" {
+      for row in one.index.table.all().await? { row.id }
+    } else {
+      one.index.table.matching(prefix).await?
+    }
+  }
+  own.flatten() + others.flatten()
+}
 
 f loose_folder(
   store: Store,
@@ -229,36 +328,114 @@ f loose_folder(
   if loose::has(folder, id).await { break Option::Some(folder) } else { found }
 
 // The packs, looked for again if `again`. Those that are still there aren't read again.
-f packs_of(store: Store, again: boolean): Task<Result<[Pack], GitError>> {
+f packs_of(store: Store, again: boolean): Task<Result<Packs, GitError>> {
   let now = store.packs.get()
   if now.looked && !again {
-    now.all
+    now
   } else {
-    let none: [Pack] = []
-    let all = for folder in store.folders |none| |all| {
-      let names = match io_if_there(file::list(folder + "/pack").await)? {
+    let start = Packs { looked: true, all: [], sharing: [] }
+    let packs = for folder in store.folders |start| |packs| {
+      let folder = folder + "/pack"
+      let names = match io_if_there(file::list(folder).await)? {
         Option::Some(names) => names,
         Option::None => [],
       }
-      for name in names where name.starts_with("pack-") && name.ends_with(".idx") |all| |all| {
-        let path = "${folder}/pack/${name.slice(0, name.length() - 4)}"
-        match now.all.find(f(pack) = pack.path == path) {
-          Option::Some(pack) => all.push(pack),
-          // (An index without a pack is one that's being removed.)
-          Option::None => if names.contains(name.slice(0, name.length() - 4) + ".pack") {
-            all.push(pack::open(path, store.hash).await?)
-          } else {
-            all
-          },
+      let there = names.to_set()
+      let index = if store.has_several && there.has("multi-pack-index") {
+        several::open(folder, store.hash).await?
+      } else {
+        Option::None
+      }
+      // (It's no use if a pack that it goes by is gone.)
+      let sharing = match index {
+        Option::Some(index) => if index.packs.all(f(name) = there.has(name + ".pack")) {
+          [Sharing { folder, index, read: shared(NONE_READ) }]
+        } else {
+          []
+        },
+        Option::None => [],
+      }
+      let done = (for one in sharing { one.index.packs }).flatten().to_set()
+      let all = for name in names where name.starts_with("pack-")
+        && name.ends_with(".idx") |packs.all| |all| {
+        let name = name.slice(0, name.length() - 4)
+        let path = "${folder}/${name}"
+        // (An index without a pack is one that's being removed.)
+        if done.has(name) || !there.has(name + ".pack") {
+          all
+        } else {
+          match now.all.find(f(pack) = pack.path == path) {
+            Option::Some(pack) => all.push(pack),
+            Option::None => all.push(pack::open(path, store.hash).await?),
+          }
         }
       }
+      Packs { ...packs, all, sharing: packs.sharing + sharing }
     }
-    store.packs.set(Packs { looked: true, all })
-    all
+    store.packs.set(packs)
+    packs
   }
 }
 
 use fixture
+
+test "goes by the index that several packs share" {
+  for hash in [Hash::Sha1, Hash::Sha256] {
+    with let made = fixture::history(hash).await? {
+      made.git(["repack", "-q", "-d"]).await?
+      for name in ["one", "two", "three"] {
+        made.commit("More", name, name + "\n").await?
+        made.git(["repack", "-q", "-d"]).await?
+        if name == "two" { made.git(["multi-pack-index", "write"]).await? }
+      }
+      made.commit("Alone", "alone", "alone\n").await?
+      let expected = made.git(["cat-file", "--batch-all-objects", "--batch-check"]).await?
+      let objects = made.path + "/.git/objects"
+      let check = f(store: Store) {
+        let found = for id in store.matching("").await? {
+          let fresh = open(objects, hash).await?
+          assert(object::id_of(hash, fresh.read(id).await?.kind, fresh.read(id).await?.data) == id)
+          assert(fresh.matching(id.hex().slice(0, 6)).await? == [id])
+          match fresh.about(id).await? {
+            Option::Some(about) => "${id} ${about.kind.name()} ${about.size}\n",
+            Option::None => "",
+          }
+        }
+        assert(found.join("") == expected)
+      }
+      let store = open(objects, hash).await?
+      check(store).await?
+      let packs = packs_of(store, false).await?
+      assert(packs.all.length() == 1 && packs.sharing.length() == 1)
+      assert(packs.sharing[0].index.packs.length() == 3)
+      // It's as if it weren't there if it's damaged in any way, or it's an error, but never stops the program.
+      let path = objects + "/pack/multi-pack-index"
+      file::set_mode(path, "644").await?
+      let data = file::read_bytes(path).await?
+      for at in 0..data.length() where at < 200 || at % 41 == 0 {
+        let bad = data.slice(0, at) + [data[at] ^ 129u8].to_bytes() + data.slice(at + 1)
+        for changed in [bad, data.slice(0, at)] {
+          file::write_bytes(path, changed).await?
+          let store = open(objects, hash).await?
+          for id in match store.matching("").await {
+            Result::Ok(ids) => ids,
+            Result::Err(_) => [],
+          } {
+            let _ = store.read(id).await
+          }
+        }
+      }
+      file::write_bytes(path, data.slice(0, 100)).await?
+      check(open(objects, hash).await?).await?
+      file::write_bytes(path, data).await?
+      // Nor is it used if another program has taken one of its packs away.
+      made.git(["repack", "-q", "-a", "-d"]).await?
+      check(store).await?
+      file::write_bytes(path, data).await?
+      check(open(objects, hash).await?).await?
+    }
+  }
+}
 
 test "finds every object, loose or packed" {
   for hash in [Hash::Sha1, Hash::Sha256] {

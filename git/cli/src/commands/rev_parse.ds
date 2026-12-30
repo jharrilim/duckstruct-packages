@@ -161,7 +161,13 @@ f read(
       },
       "--verify" => Mode { ...mode, verify: true, others: false, flags: false },
       "-q" | "--quiet" => Mode { ...mode, quiet: true },
-      "--short" => Mode { ...mode, digits: repo.digits, verify: true, others: false, flags: false },
+      "--short" => Mode {
+        ...mode,
+        digits: repo.digits().await?,
+        verify: true,
+        others: false,
+        flags: false,
+      },
       "--symbolic" => Mode { ...mode, name: Name::Given },
       "--symbolic-full-name" => Mode { ...mode, name: Name::Whole },
       "--abbrev-ref" | "--abbrev-ref=strict" | "--abbrev-ref=loose" => Mode {

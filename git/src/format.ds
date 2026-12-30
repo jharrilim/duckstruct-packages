@@ -509,8 +509,7 @@ pub f placed(
   _ => if is_first { text } else { end + text },
 }
 
-f short_id(repo: Repo, id: Oid): Task<Result<string, GitError>> =
-  repo.store.short(id, repo.digits).await?
+f short_id(repo: Repo, id: Oid): Task<Result<string, GitError>> = repo.short(id).await?
 
 f headers(
   repo: Repo,

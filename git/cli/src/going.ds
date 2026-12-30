@@ -190,7 +190,7 @@ pub f go(
         Option::None => Option::None,
       }
       let loses = if way.forced { Loss::All } else { Loss::None }
-      let done = checkout::switch(repo, top, old, new, loses).await?
+      let done = checkout::switch(repo, top, old, new, loses, tells=true).await?
       let stops = f(why: Refused) = why.conflicts + why.folders + why.here + why.removed
       match old {
         Option::Some(old) where way.merges
@@ -198,8 +198,7 @@ pub f go(
           && stops(done.refused).length() == 0 => {
           let short = f(name: string): bytes = branch::short(name).to_bytes()
           let base = match from.commit {
-            Option::Some(id) where from.branch == "" =>
-              repo.store.short(id, repo.digits).await?.to_bytes(),
+            Option::Some(id) where from.branch == "" => repo.short(id).await?.to_bytes(),
             _ => short(from.branch),
           }
           let ours = if place.branch == "" { place.name.to_bytes() } else { short(place.branch) }
@@ -374,7 +373,7 @@ pub f say_left(left: [Left]): Result<boolean, ProcessError> {
 // A commit as one line has it.
 pub f brief(repo: Repo, id: Oid): Task<Result<bytes, GitError>> {
   let commit = object::read_commit(repo.store.read_kind(id, Kind::Commit).await?, repo.hash)?
-  "${repo.store.short(id, repo.digits).await?} ".to_bytes() + commit.subject()
+  "${repo.short(id).await?} ".to_bytes() + commit.subject()
 }
 
 let SHOWN = 4
@@ -401,7 +400,7 @@ f say_where_from(
         "Warning: you are leaving ${what} behind, not connected to\nany of your branches:\n\n"
       warn(start.to_bytes() + (for line in first |b""| |all| all + line) + rest.to_bytes())?
       if repo.config.is_on("advice.detachedhead", true) {
-        let short = repo.store.short(old, repo.digits).await?
+        let short = repo.short(old).await?
         let them = if count == 1 { "it" } else { "them" }
         os::eprint("If you want to keep ${them} by creating a new branch, this may be a good time\nto do so with:\n\n git branch <new-branch-name> ${short}\n")
       }

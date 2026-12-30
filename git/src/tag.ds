@@ -71,5 +71,5 @@ f said_of(repo: Repo, id: Oid): Task<Result<string, GitError>> {
     Option::Some(action) => action,
     Option::None => "tag: tagging ",
   }
-  "${start}${repo.store.short(id, repo.digits).await?} (${what})"
+  "${start}${repo.short(id).await?} (${what})"
 }

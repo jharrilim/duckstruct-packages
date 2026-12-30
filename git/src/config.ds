@@ -182,6 +182,9 @@ f holds(setting: Setting, around: Around, urls: [string]): Task<boolean> =
   }
 
 impl Config {
+  // Whether what's in it depends on where it's asked: see `settled`.
+  f has_conditions(self): boolean = self.all.any(f(one) = one.name.starts_with("includeif."))
+
   // With `other`'s settings, which count over these.
   f with(self, other: Config): Config = Config { all: self.all + other.all }
 

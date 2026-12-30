@@ -298,7 +298,7 @@ f begin(
     }
     let steps = for id in ids {
       let commit = object::read_commit(repo.store.read_kind(id, Kind::Commit).await?, repo.hash)?
-      let name = repo.store.short(id, repo.digits).await?
+      let name = repo.short(id).await?
       Step { action: order.action, name, words: pick::title_of(commit) }
     }
     sequence::begin(repo, order, from).await?

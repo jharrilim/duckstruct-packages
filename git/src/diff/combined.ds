@@ -145,7 +145,7 @@ pub f text_of(
 
 f short(source: Source, file: File, manner: Manner): Task<Result<string, GitError>> =
   if manner.whole_ids { file.id.hex() }
-  else { source.repo.store.short(file.id, source.repo.digits).await? }
+  else { source.repo.short(file.id).await? }
 
 f merged(parents: [bytes], result: bytes, is_empty: boolean, look: patch::Look): Merged {
   let own = lines::split(result)

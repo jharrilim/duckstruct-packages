@@ -2,6 +2,8 @@
 use error::{ GitError }
 use file
 use file::{ FileKind }
+use fs
+use fs::{ Listed }
 use ignore
 use ignore::{ Rule }
 use index
@@ -12,6 +14,7 @@ use pathspec::{ Match, Pathspec }
 use repository
 use repository::{ Repo }
 use text
+use worktree
 
 // What to do with files that are ignored: leave them out, list them too, or list them alone. `Matching`
 // lists them as the rules name them, not by a folder that holds nothing else. `Named` lists only what the paths
@@ -46,6 +49,7 @@ struct Walk {
   look: Look,
   any_case: boolean,
   within: bytes, // the folder that all the paths are in, on the way to which there's no need to look around
+  known: Map<bytes,Result<[Listed], FileError>>, // what's in the folders that have to be looked in
 }
 
 struct State { most: i32, found: Others }
@@ -58,6 +62,7 @@ pub f find(repo: Repo, top: string, index: Index, look: Look): Task<Result<Other
     look,
     any_case: repo.config.is_on("core.ignorecase", false),
     within: look.paths.common(),
+    known: listed(top, index, look).await?,
   }
   let rules = if look.standard { ignore::standard(repo).await? } else { [] }
   let start = Others { files: [], ignored: [], closed: [] }
@@ -78,6 +83,32 @@ pub f find(repo: Repo, top: string, index: Index, look: Look): Task<Result<Other
     }).sort(),
     closed: all.closed.sort(),
   }
+}
+
+// What's in the folders that the index has something in, as they're all looked in. It's far quicker to ask for all of
+// them at once.
+f listed(
+  top: string,
+  index: Index,
+  look: Look,
+): Task<Result<Map<bytes,Result<[Listed], FileError>>, GitError>> {
+  let within = look.paths.common()
+  let start: { all: Map<bytes, boolean>, last: bytes } = { all: [b"": true], last: b"" }
+  let folders = for entry in index.entries |start| |s| {
+    let own = worktree::folder_of(entry.path)
+    if own == s.last {
+      s
+    } else {
+      let all = for folder in index::folders_of(entry.path) |s.all| |all|
+        all.set(folder + b"/", true)
+      { all, last: own }
+    }
+  }
+  let wanted = for folder in folders.all.keys() where folder.length() >= within.length()
+    && (folder.length() == 0 || look.paths.may_have(without_slash(folder))) { folder }
+  let found = fs::lists(for folder in wanted { "${top}/".to_bytes() + folder }).await?
+  let none: Map<bytes,Result<[Listed], FileError>> = [:]
+  for i in 0..wanted.length() |none| |all| all.set(wanted[i], found[i])
 }
 
 pub f without_slash(path: bytes): bytes =
@@ -109,35 +140,35 @@ f folder(
   let on_the_way = walk.within.length() > base.length()
   let listed = if on_the_way {
     let next = walk.within.slice(base.length())
-    Result::Ok([next.slice(0, text::find(next, 47u8, 0))])
+    let name = next.slice(0, text::find(next, 47u8, 0))
+    match file::info(whole + name, follow_links=false).await {
+      Result::Ok(info) => Result::Ok([Listed { name, kind: info.kind }]),
+      Result::Err(_) => Result::Ok([]),
+    }
   } else {
-    file::list_bytes(whole).await
+    match walk.known.get(base) {
+      Option::Some(listed) => listed,
+      Option::None => (fs::lists([whole]).await?)[0],
+    }
   }
   match listed {
     Result::Err(_) => State {
       most: NOTHING,
       found: Others { ...found, closed: found.closed.push(base) },
     },
-    Result::Ok(names) => {
-      let own = if walk.look.standard && !is_out {
-        rules + ignore::of_folder(walk.top, base, walk.any_case).await?
-      } else {
-        rules
-      }
-      let names = for name in names where name != b".git" {
-        name
-      }
-      let infos = file::infos(for name in names { whole + name }, follow_links=false).await
-      for i in 0..names.length() |State { most: NOTHING, found }| |s| {
+    Result::Ok(all) => {
+      let has_rules = f(one: Listed) = one.name == b".gitignore" && one.kind is FileKind::File
+      let own =
+        if !walk.look.standard || is_out { rules }
+        else if on_the_way { rules + ignore::of_folder(walk.top, base, walk.any_case).await? }
+        else if all.any(has_rules) { rules + ignore::in_file(walk.top, base, walk.any_case).await? }
+        else { rules }
+      for { name, kind } in all where name != b".git" |State { most: NOTHING, found }| |s| {
         // (Once it's known what the folder is, there's no more to ask.)
         if asking && (s.most == OTHER || is_out && s.most >= IGNORED) {
           s
         } else {
-          match infos[i] {
-            Result::Ok(info) =>
-              one(walk, base + names[i], info.kind, own, is_out, asking, s).await?,
-            Result::Err(_) => s,
-          }
+          one(walk, base + name, kind, own, is_out, asking, s).await?
         }
       }
     },

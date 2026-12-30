@@ -639,7 +639,7 @@ f on(
 ): Task<Result<(i32, Out), GitError | FlagError | ProcessError | Usage>> {
   let { repo, top, ours, how } = job
   let to = job.theirs[0].commit
-  let short = f(id: Oid): Task<Result<string, GitError>> = repo.store.short(id, repo.digits).await?
+  let short = f(id: Oid): Task<Result<string, GitError>> = repo.short(id).await?
   let out = if how.quiet {
     out
   } else {
@@ -816,7 +816,7 @@ f index_tree(repo: Repo, before: Oid): Task<Result<Oid, GitError>> {
   if index.conflicts().length() > 0 {
     before
   } else {
-    tree::write(repo.store, index.entries).await?
+    tree::write_index(repo.store, index).await?.id
   }
 }
 

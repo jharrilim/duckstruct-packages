@@ -27,7 +27,7 @@ pub f put(
       io(file::make_folder(path.slice(0, path.last_index_of("/"))).await)?
       io(file::write(path, "${made.id}\n").await)?
       reset::files(repo, top, from, from.commit, How::Hard).await?
-      out.line("Created autostash: ${repo.store.short(made.id, repo.digits).await?}")?
+      out.line("Created autostash: ${repo.short(made.id).await?}")?
     },
   }
 

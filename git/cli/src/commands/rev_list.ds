@@ -57,7 +57,7 @@ pub f run(
       s.out
     } else {
       for step in part.steps |s.out| |out| {
-        let id = if short { repo.store.short(step.id, repo.digits).await? } else { step.id.hex() }
+        let id = if short { repo.short(step.id).await? } else { step.id.hex() }
         let after = if parents {
           (for parent in step.links.parents { " ${parent}" }).join("")
         } else {

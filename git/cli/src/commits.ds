@@ -325,9 +325,7 @@ pub f write(
     } else {
       parents
     }) {
-      Option::Some(
-        object::read_links(repo.store.read_kind(parent, Kind::Commit).await?, repo.hash)?.tree,
-      )
+      Option::Some(repo.store.links(parent).await?.tree)
     }
     let olds = if olds.length() == 0 { [Option::None] } else { olds }
     let each = for old in olds { diff::trees(repo.store, old, tree, showing.paths).await? }

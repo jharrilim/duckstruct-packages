@@ -42,7 +42,7 @@ pub f done_by(repo: Repo, top: string, ids: [Oid], others: [Oid]): Task<Result<[
 }
 
 f pairs_of(repo: Repo, id: Oid): Task<Result<[Pair], GitError>> {
-  let links = object::read_links(repo.store.read_kind(id, Kind::Commit).await?, repo.hash)?
+  let links = repo.store.links(id).await?
   let old = if links.parents.length() == 0 || repo.shallow.has(id) {
     Option::None
   } else {

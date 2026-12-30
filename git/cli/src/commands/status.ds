@@ -610,7 +610,7 @@ f rebasing(repo: Repo): Task<Result<Option<Rebasing>, GitError>> {
   let read = f(name: string): Task<Result<Option<bytes>, GitError>> =
     io_if_there(file::read_bytes("${repo.folder}/${name}").await)?
   let short = f(id: string): Task<Result<string, GitError>> = match Oid::parse(id, repo.hash) {
-    Option::Some(id) => repo.store.short(id, repo.digits).await?,
+    Option::Some(id) => repo.short(id).await?,
     Option::None => id,
   }
   if file::exists(repo.folder + "/rebase-apply").await {
@@ -665,7 +665,7 @@ f doing(repo: Repo): Task<Result<Doing, GitError>> {
   let merge = whole("MERGE_HEAD").await? != ""
   let rebase = rebasing(repo).await?
   let short = f(id: string): Task<Result<string, GitError>> = match Oid::parse(id, repo.hash) {
-    Option::Some(id) => repo.store.short(id, repo.digits).await?,
+    Option::Some(id) => repo.short(id).await?,
     Option::None => "",
   }
   // More than one commit at a time has a list of them.

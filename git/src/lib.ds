@@ -318,8 +318,7 @@ impl Repository {
     revision::find(self.repo, name).await?
 
   // The start of `id` that's enough to tell it from the others there are.
-  f short(self, id: Oid): Task<Result<string, GitError>> =
-    self.repo.store.short(id, self.repo.digits).await?
+  f short(self, id: Oid): Task<Result<string, GitError>> = self.repo.short(id).await?
 
   // The object `id`, which is checked to be what its id says.
   f read(self, id: Oid): Task<Result<Object, GitError>> = self.repo.store.read(id).await?
@@ -409,7 +408,7 @@ impl Repository {
   // Makes a tree of what's in the index, and gives its id.
   f write_tree(self): Task<Result<Oid, GitError>> {
     let index = index::open(self.repo.index, self.repo.hash).await?
-    tree::write(self.repo.store, index.entries).await?
+    tree::write_index(self.repo.store, index).await?.id
   }
 
   // Makes a commit of a tree, and gives its id. No branch changes. Who made it is as git has it: from the

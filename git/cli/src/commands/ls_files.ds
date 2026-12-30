@@ -72,7 +72,7 @@ pub f run(
   let index = index::open(repo.index, repo.hash).await?
   let from = if given.on("full-name") { "" } else { repo.prefix }
   let least = match given.get("abbrev").to_number() {
-    Option::Some(0) => repo.digits,
+    Option::Some(0) => repo.digits().await?,
     Option::Some(count) => count as i32,
     Option::None => 0,
   }

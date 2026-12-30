@@ -370,7 +370,7 @@ If you are sure you want to delete it, run 'git branch -D ${own}'")
     let was = if one.leads_to != "" {
       one.leads_to
     } else {
-      repo.store.short(one.id, repo.digits).await?
+      repo.short(one.id).await?
     }
     out.line("Deleted ${if is_remote { "remote-tracking " } else { "" }}branch ${name} (was ${was}).")?
   }

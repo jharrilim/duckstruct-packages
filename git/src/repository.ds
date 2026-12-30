@@ -24,11 +24,17 @@ pub struct Repo {
   config: Config,
   store: Store,
   refs: Refs,
-  digits: i32, // how many to show ids with, at least
   shallow: Map<Oid, boolean>, // commits whose parents were left out when it was fetched
 }
 
 impl Repo {
+  // How many digits to show ids with, at least.
+  f digits(self): Task<Result<i32, GitError>> = digits_in(self.config, self.store).await?
+
+  // `id` as it's shown to people, with at least so many digits: with 0, as many as usual.
+  f short(self, id: Oid, least: i32 = 0): Task<Result<string, GitError>> =
+    self.store.short(id, if least > 0 { least } else { self.digits().await? }).await?
+
   // Whether the folder `path`, which is whole, is in the working tree, and not in `.git`.
   f is_in_work_tree(self, path: string): boolean = match self.work_tree {
     Option::Some(top) => is_within(path, top) && !is_within(path, self.folder),
@@ -45,7 +51,7 @@ pub f find(path: string, own: Config): Task<Result<Repo, GitError>> {
   let found = found_from(start).await?
   match found {
     Option::Some(place) => {
-      let repo = at(place.folder, place.work_tree, own).await?
+      let repo = opened(place.folder, place.work_tree, own).await?
       Repo { ...repo, prefix: prefix_in(repo.work_tree, start) }
     },
     Option::None => Result::Err(GitError::NoRepository { path: start })?,
@@ -142,6 +148,11 @@ pub f at(folder: string, work_tree: Option<string>, own: Config): Task<Result<Re
   if !is_repository(folder).await? && !file::exists(folder + "/commondir").await {
     fail(GitError::NoRepository { path: folder })?
   }
+  opened(folder, work_tree, own).await?
+}
+
+// The same, once it's known to be a repository.
+f opened(folder: string, work_tree: Option<string>, own: Config): Task<Result<Repo, GitError>> {
   if file::exists(folder + "/commondir").await {
     fail(GitError::Unsupported { what: "a linked worktree (${folder})" })?
   }
@@ -153,12 +164,17 @@ pub f at(folder: string, work_tree: Option<string>, own: Config): Task<Result<Re
     first
   }
   let refs = refs::open(folder, hash)
-  let replaced = refs.list("refs/replace/").await?
-  if replaced.refs.length() > 0 {
+  if refs.has_any("refs/replace/").await? {
     fail(GitError::Unsupported { what: "replacing objects (`git replace`)" })?
   }
-  let store = store::open(folder + "/objects", hash).await?
-  let config = config::settled(own.with(its), around(folder, refs).await?).await?
+  let shallow = shallow_in(folder, hash).await?
+  // (A commit graph doesn't know which commits are to have no parents.)
+  let store = Store {
+    ...store::open(folder + "/objects", hash).await?,
+    has_several: its.is_on("core.multipackindex", true),
+    has_graph: shallow.length() == 0 && its.is_on("core.commitgraph", true),
+  }
+  let config = with_included(own.with(its), folder, refs).await?
   Repo {
     folder,
     index: folder + "/index",
@@ -167,11 +183,18 @@ pub f at(folder: string, work_tree: Option<string>, own: Config): Task<Result<Re
     hash,
     config,
     store,
-    digits: digits_in(config, store).await?,
     refs,
-    shallow: shallow_in(folder, hash).await?,
+    shallow,
   }
 }
+
+// `config`, with what it includes on conditions that hold here.
+f with_included(config: Config, folder: string, refs: Refs): Task<Result<Config, GitError>> =
+  if config.has_conditions() {
+    config::settled(config, around(folder, refs).await?).await?
+  } else {
+    config
+  }
 
 f around(folder: string, refs: Refs): Task<Result<Around, GitError>> {
   let branch = match refs.read("HEAD").await? {
@@ -230,9 +253,8 @@ f checked(its: Config): Result<Hash, GitError> {
 
 // With `settings`, which count over the repository's own.
 pub f with_settings(repo: Repo, settings: Config): Task<Result<Repo, GitError>> {
-  let own = config::settled(settings, around(repo.folder, repo.refs).await?).await?
-  let config = repo.config.with(own)
-  Repo { ...repo, config, digits: digits_in(config, repo.store).await? }
+  let own = with_included(settings, repo.folder, repo.refs).await?
+  Repo { ...repo, config: repo.config.with(own) }
 }
 
 f digits_in(config: Config, store: Store): Task<Result<i32, GitError>> {

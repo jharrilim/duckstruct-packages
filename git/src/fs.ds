@@ -1,7 +1,7 @@
 // Writing files so that nobody ever sees half of one, and so that two programs don't change one at once.
 use error::{ GitError, io, io_if_there }
 use file
-use file::{ OpenMode }
+use file::{ FileKind, OpenMode }
 use path
 use random
 use thread::{ shared, Shared }
@@ -15,6 +15,42 @@ pub f each<T, R>(all: [T], work: f(T): Task<Result<R, GitError>>): Task<Result<[
     for result in tasks.await { result? }
   }
   done.flatten()
+}
+
+// Something in a folder.
+pub struct Listed { name: bytes, kind: FileKind }
+
+// What's in each of `folders`.
+pub f lists(folders: [bytes]): Task<Result<[Result<[Listed], FileError>], GitError>> {
+  let names = each(
+    folders,
+    f(path: bytes): Task<Result<Result<[bytes], FileError>, GitError>> =
+      Result::Ok(file::list_bytes(path).await),
+  ).await?
+  let none: [bytes] = []
+  let paths = (for i in 0..folders.length() {
+    let start = if folders[i].ends_with(b"/") { folders[i] } else { folders[i] + b"/" }
+    match names[i] {
+      Result::Ok(names) => for name in names { start + name },
+      Result::Err(_) => none,
+    }
+  }).flatten()
+  let infos = file::infos(paths, follow_links=false).await
+  let start: { at: i32, all: [Result<[Listed], FileError>] } = { at: 0, all: [] }
+  (for its in names |start| |s| match its {
+    Result::Ok(names) => {
+      // (One that's gone since isn't there.)
+      let found = for i in 0..names.length() where infos[s.at + i] is Result::Ok {
+        let kind = match infos[s.at + i] {
+          Result::Ok(info) => info.kind,
+          Result::Err(_) => FileKind::Other,
+        }
+        Listed { name: names[i], kind }
+      }
+      { at: s.at + names.length(), all: s.all.push(Result::Ok(found)) }
+    },
+    Result::Err(error) => { ...s, all: s.all.push(Result::Err(error)) },
+  }).all
 }
 
 // Writes `data` to a new file and moves it to `to`, in place of what's there. The file has `mode`,

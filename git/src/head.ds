@@ -229,7 +229,7 @@ pub f was_at(repo: Repo, id: Oid): Task<Result<Was, GitError>> {
       Option::None => "",
     }
     Was {
-      name: if name == "" { repo.store.short(moves[0].to, repo.digits).await? } else { name },
+      name: if name == "" { repo.short(moves[0].to).await? } else { name },
       still: id == moves[0].to,
     }
   }

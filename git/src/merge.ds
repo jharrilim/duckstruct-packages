@@ -62,7 +62,7 @@ f sides(
   } else if from.length() > 1 {
     "merged common ancestors"
   } else {
-    repo.store.short(from[0], repo.digits).await?
+    repo.short(from[0]).await?
   }
   let nothing = Side { tree: repo.hash.zero(), tips: [] }
   let first = if from.length() == 0 { nothing } else { side(repo, from[0]).await? }

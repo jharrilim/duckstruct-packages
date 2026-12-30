@@ -55,7 +55,7 @@ pub f run(setup: Setup, args: [string]): Task<Result<i32, GitError | FlagError |
   let from = if given.on("full-name") { "" } else { prefix }
   let zero = given.on("zero")
   let least = match given.get("abbrev").to_number() {
-    Option::Some(0) => repo.digits,
+    Option::Some(0) => repo.digits().await?,
     Option::Some(count) => count as i32,
     Option::None => 0,
   }

@@ -27,18 +27,24 @@ pub enum Target { Id(Oid), Name(string) }
 // A ref that leads to an object. `peeled` is what a tag's object is of, if that's known already.
 pub struct Ref { name: string, id: Oid, peeled: Option<Oid> = Option::None, leads_to: string = "" }
 
-// `packed-refs`, as it was read, and what says whether it's been changed since. Its refs are in order.
-struct Packed { stamp: Stamp, refs: [Ref], places: Map<string, i32> }
+// `packed-refs`, as it was read, and what says whether it's been changed since. If it says that it's `sorted`, one
+// ref is found in it without reading them all.
+// (`all` has one `All` in it, or none if they haven't been read.)
+struct Packed { stamp: Stamp, data: bytes, sorted: boolean, all: [All] }
+
+// What's in it, in order.
+struct All { refs: [Ref], places: Map<string, i32> }
 
 struct Stamp { modified: i64, changed: i64, inode: u64, size: number }
 
 let NEVER = Stamp { modified: -1i64, changed: -1i64, inode: 0u64, size: -1 }
 
+let NOT_READ = Packed { stamp: NEVER, data: b"", sorted: true, all: [] }
+
 // How many names one ref can lead through.
 let LONGEST = 5
 
-pub f open(folder: string, hash: Hash): Refs =
-  Refs { folder, hash, packed: shared(Packed { stamp: NEVER, refs: [], places: [:] }) }
+pub f open(folder: string, hash: Hash): Refs = Refs { folder, hash, packed: shared(NOT_READ) }
 
 // What `Refs.list` gives: `broken` has the names of those that don't hold an id or a name.
 pub struct Listed { refs: [Ref], broken: [string] }
@@ -50,12 +56,9 @@ impl Refs {
   } else {
     match read_file(self, name).await? {
       Option::Some(target) => Option::Some(target),
-      Option::None => {
-        let packed = packed_of(self).await?
-        match packed.places.get(name) {
-          Option::Some(at) => Option::Some(Target::Id(packed.refs[at].id)),
-          Option::None => Option::None,
-        }
+      Option::None => match packed_one(self, name).await? {
+        Option::Some(id) => Option::Some(Target::Id(id)),
+        Option::None => Option::None,
       },
     }
   }
@@ -68,7 +71,7 @@ impl Refs {
   // Every ref whose name starts with `prefix`, by name.
   f list(self, prefix: string = "refs/"): Task<Result<Listed, GitError>> {
     let packed = packed_of(self).await?
-    let names = files_in(self, "refs", 0).await?
+    let names = files_in(self, folder_of(prefix), 0).await?
     let start = Listed { refs: [], broken: [] }
     let loose = for name in names where name.starts_with(prefix) |start| |all| match self.resolve(
       name,
@@ -89,6 +92,20 @@ impl Refs {
       one
     }
     Listed { ...loose, refs: (loose.refs + others).sort_by(f(one) = one.name) }
+  }
+
+  // Whether there's any ref whose name starts with `prefix`, which ends in `/`.
+  f has_any(self, prefix: string): Task<Result<boolean, GitError>> {
+    let packed = packed_data(self).await?
+    let is_packed = if packed.sorted {
+      match name_at(packed.data, place_in(packed.data, prefix)) {
+        Option::Some(name) => name.starts_with(prefix.to_bytes()),
+        Option::None => false,
+      }
+    } else {
+      packed_of(self).await?.refs.any(f(one) = one.name.starts_with(prefix))
+    }
+    is_packed || files_in(self, folder_of(prefix), 0).await?.length() > 0
   }
 
   // What the ref `name` has been, the newest first. There's none if that isn't being kept.
@@ -450,7 +467,7 @@ f resolved(
 }
 
 f read_file(refs: Refs, name: string): Task<Result<Option<Target>, GitError>> =
-  match whole_file("${refs.folder}/${name}").await {
+  match file::read_bytes("${refs.folder}/${name}").await {
     Result::Ok(data) => Option::Some(target_in(data, name, refs.hash)?),
     Result::Err(error) => match error {
       // `refs/heads/a` is a folder when there's a branch `a/b`.
@@ -458,10 +475,6 @@ f read_file(refs: Refs, name: string): Task<Result<Option<Target>, GitError>> =
       _ => Result::Err(GitError::File { error })?,
     },
   }
-
-// (`file::read_bytes` doesn't say when it's a folder, and `open` does.)
-f whole_file(path: string): Task<Result<bytes, FileError>> =
-  with let from = file::open(path).await? { from.read_to_end().await? }
 
 f target_in(data: bytes, name: string, hash: Hash): Result<Target, GitError> {
   let what = "the ref ${name}"
@@ -487,6 +500,12 @@ f target_in(data: bytes, name: string, hash: Hash): Result<Target, GitError> {
   }
 }
 
+// The folder that all whose names start with `prefix` are in.
+f folder_of(prefix: string): string {
+  let end = prefix.last_index_of("/")
+  if end < 0 { "refs" } else { prefix.slice(0, end) }
+}
+
 // The names of the refs that have files in `folder`, or in a folder in it.
 f files_in(refs: Refs, folder: string, depth: i32): Task<Result<[string], GitError>> {
   let none: [string] = []
@@ -494,34 +513,121 @@ f files_in(refs: Refs, folder: string, depth: i32): Task<Result<[string], GitErr
     Option::Some(names) => names,
     Option::None => [],
   }
-  for raw in names |none| |all| {
-    let name = match raw.to_text() {
+  let named = for raw in names {
+    match raw.to_text() {
       Result::Ok(value) => "${folder}/${value}",
       Result::Err(_) =>
         Result::Err(GitError::Unsupported { what: "a ref whose name isn't UTF-8" })?,
     }
-    // (A `.lock` is there while its ref is being changed. It isn't valid as a name, nor is `.DS_Store`.)
-    if !is_valid(name) {
-      all
-    } else {
-      match io_if_there(file::info("${refs.folder}/${name}").await)? {
-        Option::Some(info) => match info.kind {
-          FileKind::Folder => if depth > 100 {
-            all
-          } else {
-            all + files_in(refs, name, depth + 1).await?
-          },
-          FileKind::File => all.push(name),
-          _ => all,
-        },
-        Option::None => all, // it's gone since
+  }
+  // (A `.lock` is there while its ref is being changed. It isn't valid as a name, nor is `.DS_Store`.)
+  let valid = for name in named where is_valid(name) { name }
+  let infos = file::infos(for name in valid { "${refs.folder}/${name}" }).await
+  for i in 0..valid.length() |none| |all| match io_if_there(infos[i])? {
+    Option::Some(info) => match info.kind {
+      FileKind::Folder => if depth > 100 {
+        all
+      } else {
+        all + files_in(refs, valid[i], depth + 1).await?
+      },
+      FileKind::File => all.push(valid[i]),
+      _ => all,
+    },
+    Option::None => all, // it's gone since
+  }
+}
+
+// What the ref `name` has in `packed-refs`, if it's there.
+f packed_one(refs: Refs, name: string): Task<Result<Option<Oid>, GitError>> {
+  let packed = packed_data(refs).await?
+  match packed.all.first() {
+    Option::Some(all) => match all.places.get(name) {
+      Option::Some(at) => Option::Some(all.refs[at].id),
+      Option::None => Option::None,
+    },
+    Option::None => if packed.sorted {
+      let at = place_in(packed.data, name)
+      if name_at(packed.data, at) == Option::Some(name.to_bytes()) {
+        let line = packed.data.slice(at, text::line_end(packed.data, at))
+        match read_packed(line, refs.hash)?.first() {
+          Option::Some(one) => Option::Some(one.id),
+          Option::None => Option::None,
+        }
+      } else {
+        Option::None
       }
+    } else {
+      packed_of(refs).await?
+      packed_one(refs, name).await?
+    },
+  }
+}
+
+// Where the line of the first ref is, in `data`, which is sorted, that isn't before `name`.
+f place_in(data: bytes, name: string): i32 {
+  let name = name.to_bytes()
+  let found = while s.low < s.high |{ low: past_notes(data), high: data.length() }| |s| {
+    // (What a tag is of is on a line of its own, after the tag's.)
+    let line = line_start(data, s.low, s.low + (s.high - s.low) / 2)
+    let start = if data[line] == 94u8 && line > s.low {
+      line_start(data, s.low, line - 1)
+    } else {
+      line
     }
+    let end = text::line_end(data, start)
+    match name_at(data, start) {
+      Option::Some(own) => if own < name {
+        let next = if end + 1 < data.length() && data[end + 1] == 94u8 {
+          text::line_end(data, end + 1)
+        } else {
+          end
+        }
+        { low: next + 1, high: s.high }
+      } else {
+        { low: s.low, high: start }
+      },
+      // (That's a damaged one. It's found to be when it's read.)
+      Option::None => { low: end + 1, high: s.high },
+    }
+  }
+  if found.low > data.length() { data.length() } else { found.low }
+}
+
+// Where the first line is that isn't about the file itself.
+f past_notes(data: bytes): i32 = while at < data.length() && data[at] == 35u8 |0i32| |at| {
+  text::line_end(data, at) + 1
+}
+
+// Where the line starts that has the byte at `at`, but at least `from`.
+f line_start(data: bytes, from: i32, at: i32): i32 = while at > from
+  && data[at - 1] != 10u8 |at| |at| at - 1
+
+// The name on the line at `at`: an id and a space are before it.
+f name_at(data: bytes, at: i32): Option<bytes> {
+  let line = data.slice(at, text::line_end(data, at))
+  let space = text::find(line, 32u8, 0)
+  if space < 0 { Option::None } else { Option::Some(text::trimmed(line.slice(space + 1))) }
+}
+
+// All that's in `packed-refs`.
+f packed_of(refs: Refs): Task<Result<All, GitError>> {
+  let packed = packed_data(refs).await?
+  match packed.all.first() {
+    Option::Some(all) => all,
+    Option::None => {
+      let refs_in = (read_packed(packed.data, refs.hash)?).sort_by(f(one) = one.name)
+      let all = All {
+        refs: refs_in,
+        places: for one in refs_in |[:]| |places, at| places.set(one.name, at),
+      }
+      refs.packed.set(Packed { ...packed, all: [all] })
+      all
+    },
   }
 }
 
 // `packed-refs`, read again only if it's been changed.
-f packed_of(refs: Refs): Task<Result<Packed, GitError>> {
+f packed_data(refs: Refs): Task<Result<Packed, GitError>> {
   let path = refs.folder + "/packed-refs"
   let stamp = match io_if_there(file::info(path).await)? {
     Option::Some(info) => Stamp {
@@ -540,12 +646,10 @@ f packed_of(refs: Refs): Task<Result<Packed, GitError>> {
       Option::Some(data) => data,
       Option::None => b"",
     }
-    let all = (read_packed(data, refs.hash)?).sort_by(f(one) = one.name)
-    let packed = Packed {
-      stamp,
-      refs: all,
-      places: for one in all |[:]| |places, at| places.set(one.name, at),
-    }
+    // (It starts with `# pack-refs with: peeled fully-peeled sorted `.)
+    let first = data.slice(0, text::line_end(data, 0))
+    let sorted = data.length() == 0 || first.starts_with(b"# ") && first.contains(b" sorted")
+    let packed = Packed { stamp, data, sorted, all: [] }
     refs.packed.set(packed)
     packed
   }
@@ -654,6 +758,41 @@ test "lists refs as git does, packed or not" {
         }
       }
     }
+  }
+}
+
+test "finds one packed ref without reading them all" {
+  with let made = fixture::history(Hash::Sha1).await? {
+    // Tags have a line more, with what they're of.
+    for i in 0..40 {
+      made.git(["branch", "b${i}"]).await?
+      made.git(["tag", "-m", "x", "t${i}"]).await?
+    }
+    made.git(["pack-refs", "--all"]).await?
+    let path = made.path + "/.git/packed-refs"
+    let whole = file::read_bytes(path).await?
+    let unsorted = b"# pack-refs with: peeled \n" + whole.slice(text::line_end(whole, 0) + 1)
+    let bare = whole.slice(text::line_end(whole, 0) + 1)
+    let expected = open(made.path + "/.git", Hash::Sha1).list().await?.refs
+    assert(expected.length() > 84)
+    for data in [whole, unsorted, bare] {
+      file::write_bytes(path, data).await?
+      let refs = open(made.path + "/.git", Hash::Sha1)
+      for one in expected {
+        assert(packed_one(refs, one.name).await? == Option::Some(one.id))
+        assert(packed_one(refs, one.name + "0").await? == Option::None || one.name.contains("s/"))
+      }
+      for name in ["refs/a", "refs/heads/b", "refs/heads/b100", "refs/tags/t9a", "refs/z", "HEAD"] {
+        assert(packed_one(refs, name).await? == Option::None, name)
+      }
+      assert(refs.has_any("refs/tags/").await? && refs.has_any("refs/heads/topic/").await?)
+      assert(!refs.has_any("refs/replace/").await? && !refs.has_any("refs/z/").await?)
+      assert(!refs.has_any("refs/heads/b1/").await?)
+    }
+    file::write_bytes(path, b"").await?
+    assert(open(made.path + "/.git", Hash::Sha1).read("refs/heads/b1").await? == Option::None)
+    made.git(["update-ref", "refs/replace/${expected[0].id}", expected[0].id.hex()]).await?
+    assert(open(made.path + "/.git", Hash::Sha1).has_any("refs/replace/").await?)
   }
 }
 

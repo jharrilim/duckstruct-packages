@@ -295,7 +295,7 @@ f line_for(
 }
 
 f between(repo: Repo, one: Updated, dots: string): Task<Result<string, GitError>> {
-  let short = f(id: Oid): Task<Result<string, GitError>> = repo.store.short(id, repo.digits).await?
+  let short = f(id: Oid): Task<Result<string, GitError>> = repo.short(id).await?
   "${short(one.from).await?}${dots}${short(one.to).await?}"
 }
 

@@ -84,7 +84,7 @@ f known_at(repo: Repo, objects: [Listed], edge: [Oid]): Task<Result<[Listed], Gi
   let none: [Listed] = []
   let count = if edge.length() > MOST_LOOKED_IN { MOST_LOOKED_IN } else { edge.length() }
   let done = for id in edge.slice(0, count) |none| |all| {
-    let top = object::read_links(store.read_kind(id, Kind::Commit).await?, store.hash)?.tree
+    let top = store.links(id).await?.tree
     let found = tree::list(store, top, b"", f(one: Found) = paths.has(one.path)).await?
     all.push(Listed { id: top, path: b"" })
       + (for one in found where one.entry.mode != object::SUBMODULE && paths.has(one.path) {

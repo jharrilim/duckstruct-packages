@@ -195,11 +195,7 @@ f short(
 ): Task<Result<string, GitError>> = if manner.whole_ids {
   id.hex()
 } else {
-  source.repo.store.short(id, if manner.digits > 0 {
-    manner.digits
-  } else {
-    source.repo.digits
-  }).await?
+  source.repo.short(id, least=manner.digits).await?
 }
 
 // Whether what's in a file isn't text: as its attributes say, or else if there's a 0 byte near its start.

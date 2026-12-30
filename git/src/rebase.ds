@@ -108,7 +108,7 @@ pub f is_on(
     false
   } else {
     (while s.is_line && s.at != onto |{ at: from, is_line: true }| |s| {
-      let links = object::read_links(repo.store.read_kind(s.at, Kind::Commit).await?, repo.hash)?
+      let links = repo.store.links(s.at).await?
       if links.parents.length() == 1 {
         { ...s, at: links.parents[0] }
       } else {

@@ -286,9 +286,9 @@ f said(
   let fine = for one in done.refs where one.outcome.is_fine() && !is_same(one) { one }
   let not = for one in done.refs where !one.outcome.is_fine() { one }
   let shown = if done.stopped || look.quiet && is_fine { [] } else { same + fine + not }
-  let digits = for one in shown |repo.digits| |most| {
+  let digits = for one in shown |repo.digits().await?| |most| {
     let long = for id in [one.from, one.to] |most| |most| {
-      let own = repo.store.short(id, repo.digits).await?.length()
+      let own = repo.short(id).await?.length()
       if own > most { own } else { most }
     }
     long
@@ -343,8 +343,7 @@ f row(repo: Repo, one: Pushed, porcelain: boolean, width: i32): Task<Result<stri
     "reference"
   }
   let between = f(dots: string): Task<Result<string, GitError>> {
-    let short = f(id: Oid): Task<Result<string, GitError>> =
-      repo.store.short(id, repo.digits).await?
+    let short = f(id: Oid): Task<Result<string, GitError>> = repo.short(id).await?
     "${short(one.from).await?}${dots}${short(one.to).await?}"
   }
   let (code, what, why) = match one.outcome {

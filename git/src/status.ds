@@ -74,15 +74,9 @@ pub f find(repo: Repo, top: string, head: Option<Oid>, look: Look): Task<Result<
   let current = worktree::compare(repo, top, index, index.entries).await?
   let is_asked = f(entry: Entry) =
     look.paths.is_all() || matches(look.paths, entry.path, entry.mode)
-  let none: [Entry] = []
-  let old = match head {
-    Option::Some(id) => for entry in tree::entries(repo.store, id).await? where is_asked(entry) {
-      entry
-    },
-    Option::None => none,
-  }
-  let staged =
-    staged(repo, old, for entry in index.entries where is_asked(entry) { entry }, look).await?
+  let apart = tree::against(repo.store, head, index).await?
+  let of = f(entries: [Entry]) = for entry in entries where is_asked(entry) { entry }
+  let staged = staged(repo, of(apart.old), of(apart.new), look).await?
   let changed = changed(repo, top, index, current, is_asked, look).await?
   let others = if look.untracked is Untracked::None {
     Others { files: [], ignored: [], closed: [] }
@@ -97,7 +91,7 @@ pub f find(repo: Repo, top: string, head: Option<Oid>, look: Look): Task<Result<
   Status {
     rows: joined(staged, changed),
     others,
-    index: worktree::refreshed(index, current),
+    index: worktree::refreshed(index, current).with_known(apart.known),
     from,
     fresher: worktree::is_stale(index, current),
   }

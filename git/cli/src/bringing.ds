@@ -64,7 +64,7 @@ pub f bring(repo: Repo, top: string, ask: Bring): Task<Result<i32, GitError | Pr
     if !ask.quiet { for path in done.passed { say("warning: path", path, " is unmerged")? } }
     if ask.counts && ask.files {
       let from = match ask.from {
-        Option::Some(place) => repo.store.short(place.tree, repo.digits).await?,
+        Option::Some(place) => repo.short(place.tree).await?,
         Option::None => "the index",
       }
       let merged = done.merged

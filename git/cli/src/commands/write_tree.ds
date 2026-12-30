@@ -15,7 +15,7 @@ pub f run(setup: Setup, args: [string]): Task<Result<i32, GitError | FlagError>>
   let given = flags().parse(args)?
   let repo = setup.open().await?
   let index = index::open(repo.index, repo.hash).await?
-  let id = tree::write(repo.store, index.entries, whole=!given.on("missing-ok")).await?
+  let id = tree::write_index(repo.store, index, whole=!given.on("missing-ok")).await?.id
   let prefix = given.get("prefix")
   if prefix == "" {
     print(id.hex())

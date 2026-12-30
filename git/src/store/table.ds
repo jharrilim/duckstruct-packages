@@ -1,0 +1,263 @@
+// Ids in a file, in order, each with something about it, as a pack's index has them, or the one that several packs share.
+// Only the parts that are asked for are read, until that's so many that it's quicker to read it all.
+use file
+use hex
+use root::src::error::{ GitError, damaged, io }
+use root::src::oid::{ Hash, Oid }
+use thread::{ shared, Shared }
+
+pub struct Table {
+  path: string,
+  size: i64, // of the file
+  width: i32, // of an id
+  upto: [i32], // for each byte, how many ids start with it or a lower one
+  count: i32,
+  ids: Column,
+  rows: Column, // what's about each id
+  shift: i32, // see `part`
+  parts: Shared<Parts>,
+}
+
+// Where something is for each id: at `at` for the first, and `width` further on for each one after that.
+pub struct Column { at: i64, width: i32 }
+
+// The ids from the `first` on, and what's about them, as they are in the file.
+struct Part { first: i32, ids: bytes, rows: bytes }
+
+struct Parts { read: Map<i32, Part>, all: [bytes] }
+
+let NOTHING_READ: Map<i32, Part> = [:]
+
+// After this many parts, it's all read.
+let MOST_PARTS = 12
+
+// The table whose counts are 1,024 bytes from `start` on, of a file of `size`. An id is at the end of what its column has
+// for it.
+pub f open(
+  path: string,
+  hash: Hash,
+  size: i64,
+  counts: bytes,
+  columns: f(i64): (Column, Column),
+): Result<Table, GitError> {
+  if counts.length() != 1024 { damaged(path, "it ends too early")? }
+  let given = counts.read_u32s_be(0, 256)
+  let is_in_order = for n in given |{ ok: true, last: 0u32 }| |s| {
+    ok: s.ok && n >= s.last && n < 0x80000000u32,
+    last: n,
+  }
+  if !is_in_order.ok { damaged(path, "its parts don't fit together")? }
+  let upto = for n in given { n as i32 }
+  let count = upto[255]
+  let (ids, rows) = columns(count as i64)
+  for column in [ids, rows] {
+    if column.at < 0i64 || column.at + (count as i64) * (column.width as i64) > size {
+      damaged(path, "its parts don't fit together")?
+    }
+  }
+  Table {
+    path,
+    size,
+    width: hash.width(),
+    upto,
+    count,
+    ids,
+    rows,
+    shift: if count < 4096 { 8 } else if count < 65536 { 4 } else { 0 },
+    parts: shared(Parts { read: NOTHING_READ, all: [] }),
+  }
+}
+
+// The `count` bytes from `at` on of the file `path`.
+pub f read_at(path: string, at: i64, count: i64): Task<Result<bytes, GitError>> =
+  with let from = io(file::open(path).await)? {
+    io(from.read_at(at as f64, count as f64).await)?
+  }
+
+// The place that `near` stands for, which was too far for its 4 bytes: it's in the list of those from `list` on.
+pub f far(path: string, list: i64, near: u32, size: i64): Task<Result<i64, GitError>> {
+  let at = list + ((near & 0x7fffffffu32) as i64) * 8i64
+  let data = if at + 8i64 > size { b"" } else { read_at(path, at, 8i64).await? }
+  if data.length() != 8 { damaged(path, "an object's place is past its end")? }
+  data.read_u64_be(0) as i64
+}
+
+impl Table {
+  // How many ids start with a byte below `first`.
+  f before(self, first: i32): i32 = if first == 0 { 0 } else { self.upto[first - 1] }
+
+  // The part with the ids that start with `byte`. Those that only differ in the last `shift` bits of it are in one part.
+  f part(self, byte: i32): Task<Result<Part, GitError>> {
+    let number = byte >> self.shift
+    match self.parts.read(f(parts) = parts.read.get(number)) {
+      Option::Some(part) => part,
+      Option::None => {
+        let first = self.before(number << self.shift)
+        let end = self.before((number + 1) << self.shift)
+        let part = if self.parts.read(f(parts) = parts.read.length() < MOST_PARTS) {
+          let { path, ids, rows } = self
+          let from = f(column: Column): i64 = column.at + (first as i64) * (column.width as i64)
+          let size = f(column: Column): i64 = ((end - first) as i64) * (column.width as i64)
+          let read = with let from_file = io(file::open(path).await)? {
+            let own = io(from_file.read_at(from(ids) as f64, size(ids) as f64).await)?
+            if rows == ids {
+              (own, own)
+            } else {
+              (own, io(from_file.read_at(from(rows) as f64, size(rows) as f64).await)?)
+            }
+          }
+          let (own, others) = read
+          if (own.length() as i64) != size(ids) || (others.length() as i64) != size(rows) {
+            damaged(path, "it ends too early")?
+          }
+          Part { first, ids: own, rows: others }
+        } else {
+          let data = self.whole().await?
+          let of = f(column: Column): bytes {
+            let start = column.at as i32
+            data.slice(start + first * column.width, start + end * column.width)
+          }
+          Part { first, ids: of(self.ids), rows: of(self.rows) }
+        }
+        self.parts.change(f(parts) = (Parts { ...parts, read: parts.read.set(number, part) }, true))
+        part
+      },
+    }
+  }
+
+  // The whole file.
+  f whole(self): Task<Result<bytes, GitError>> {
+    match self.parts.read(f(parts) = parts.all.first()) {
+      Option::Some(data) => data,
+      Option::None => {
+        let data = io(file::read_bytes(self.path).await)?
+        if (data.length() as i64) != self.size { damaged(self.path, "it isn't as long as it was")? }
+        self.parts.change(f(parts) = (Parts { ...parts, all: [data] }, true))
+        data
+      },
+    }
+  }
+
+  // The id that's `at`th in the part.
+  f id_in(self, part: Part, at: i32): bytes {
+    let end = (at + 1) * self.ids.width
+    part.ids.slice(end - self.width, end)
+  }
+
+  // How many ids of the part come before `id`, which may be only the start of one.
+  f rank(self, part: Part, id: bytes): i32 {
+    let first = id[0] as i32
+    let (low, _) = while low < high |(
+      self.before(first) - part.first,
+      self.before(first + 1) - part.first,
+    )| |(low, high)| {
+      let middle = low + (high - low) / 2
+      if self.id_in(part, middle) < id { (middle + 1, high) } else { (low, middle) }
+    }
+    low
+  }
+
+  // What's about `id`, if it's here.
+  f find(self, id: Oid): Task<Result<Option<bytes>, GitError>> {
+    let part = self.part(id.raw[0] as i32).await?
+    let at = self.rank(part, id.raw)
+    let start = at * self.rows.width
+    if start < part.rows.length() && self.id_in(part, at) == id.raw {
+      Option::Some(part.rows.slice(start, start + self.rows.width))
+    } else {
+      Option::None
+    }
+  }
+
+  // The ids that start with `prefix`, which is in hex, and has at least 2 digits.
+  f matching(self, prefix: string): Task<Result<[Oid], GitError>> {
+    let start = match hex::decode(prefix.slice(0, prefix.length() / 2 * 2)) {
+      Result::Ok(value) => value,
+      Result::Err(_) => b"",
+    }
+    let none: [Oid] = []
+    if start.length() == 0 {
+      none
+    } else {
+      let part = self.part(start[0] as i32).await?
+      let first = { at: self.rank(part, start), found: none }
+      (while s.at * self.ids.width < part.ids.length() |first| |s| {
+        let id = Oid { raw: self.id_in(part, s.at) }
+        if !id.raw.starts_with(start) { break }
+        {
+          at: s.at + 1,
+          found: if id.hex().starts_with(prefix) { s.found.push(id) } else { s.found },
+        }
+      }).found
+    }
+  }
+
+  // All the ids, in order, each with what's about it.
+  f all(self): Task<Result<[Row], GitError>> {
+    let data = self.whole().await?
+    let (ids, rows) = (self.ids.at as i32, self.rows.at as i32)
+    for at in 0..self.count {
+      let (end, start) = (ids + (at + 1) * self.ids.width, rows + at * self.rows.width)
+      Row {
+        id: Oid { raw: data.slice(end - self.width, end) },
+        about: data.slice(start, start + self.rows.width),
+      }
+    }
+  }
+}
+
+pub struct Row { id: Oid, about: bytes }
+
+test "finds the same however much of it is read" {
+  for hash in [Hash::Sha1, Hash::Sha256] {
+    with let folder = file::temp_folder().await? {
+      let path = folder.path + "/table"
+      for count in [0, 1, 300, 5000, 66000] {
+        // How many there are, rows of 3 bytes, and then the ids.
+        let ids = (for i in 0..count { hash.of("${i}".to_bytes()) }).sort()
+        let row = f(at: i32): bytes = [1u8, (at / 256) as u8, (at % 256) as u8].to_bytes()
+        let none: [u32] = []
+        let upto = for byte in 0..256 |{ at: 0i32, all: none }| |s| {
+          let at = while at < count && (ids[at][0] as i32) == byte |s.at| |at| at + 1
+          { at, all: s.all.push(at as u32) }
+        }
+        let counts = upto.all.to_be_bytes()
+        let rows = for at in 0..count |b""| |out| out + row(at % 65536)
+        let data = for id in ids |counts + rows| |out| out + id
+        file::write_bytes(path, data).await?
+        let made = f(): Result<Table, GitError> = open(
+          path,
+          hash,
+          data.length() as i64,
+          counts,
+          f(count: i64) = (
+            Column { at: 1024i64 + count * 3i64, width: hash.width() },
+            Column { at: 1024i64, width: 3 },
+          ),
+        )?
+        let table = made()?
+        assert(table.count == count)
+        for i in 0..count where count < 1000 || i % 97 == 0 {
+          assert(table.find(Oid { raw: ids[i] }).await? == Option::Some(row(i % 65536)))
+          let near = Oid { raw: hash.of(ids[i]) }
+          assert(table.find(near).await? is Option::None)
+          // (A new one each time, so that it's only read in part.)
+          let fresh = made()?
+          let hex = ids[i].to_hex()
+          for digits in [2, 3, 6] where count < 1000 || i % 40 == 0 {
+            let same = for id in ids where id.to_hex().starts_with(hex.slice(0, digits)) {
+              Oid { raw: id }
+            }
+            assert(fresh.matching(hex.slice(0, digits)).await? == same)
+          }
+        }
+        assert(
+          table.all().await? == for i in 0..count {
+            Row { id: Oid { raw: ids[i] }, about: row(i % 65536) }
+          },
+        )
+        assert(table.find(hash.zero()).await? is Option::None)
+      }
+    }
+  }
+}

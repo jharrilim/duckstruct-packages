@@ -73,7 +73,7 @@ pub f one(job: Job, id: Oid): Task<Result<i32, GitError | FlagError | ProcessErr
       }
       failed(action, why="error: your index file is unmerged.")?
     }
-    Option::Some(tree::write(repo.store, index.entries).await?)
+    Option::Some(tree::write_index(repo.store, index).await?.id)
   }
   let one = match pick::picked(repo, id, which=order.which).await {
     Result::Ok(one) => one,

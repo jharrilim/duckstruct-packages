@@ -35,7 +35,7 @@ pub f go(repo: Repo, top: string, from: Oid, to: Oid, look: Look): Task<Result<C
       others: false,
       any: true,
     }).await?.index
-    let work = tree::write(repo.store, all.entries).await?
+    let work = tree::write_index(repo.store, all).await?.id
     let merged = trees::merge(repo, top, [from, to, work], look).await?
     let (after, outcome) =
       checkout::step(repo, top, all, Option::Some(work), merged.tree, Loss::None).await?
@@ -43,16 +43,10 @@ pub f go(repo: Repo, top: string, from: Oid, to: Oid, look: Look): Task<Result<C
       (index, Carried { outcome, warnings: [] })
     } else {
       // (What's the same in the files as in `to` stays: that knows what the file is like.)
-      let entries = for entry in tree::entries(repo.store, to).await? {
-        match after.get(entry.path) {
-          Option::Some(own) => if own.id == entry.id && own.mode == entry.mode {
-            own
-          } else {
-            entry
-          },
-          Option::None => entry,
-        }
-      }
+      let { old, new } = tree::against(repo.store, Option::Some(to), after).await?
+      let others = (for entry in new { entry.path }).to_set()
+      let same = for entry in after.entries where !others.has(entry.path) { entry }
+      let entries = index::merged(same, old)
       let pairs = diff::trees(repo.store, Option::Some(to), Option::Some(merged.tree)).await?
       let changes = for pair in pairs {
         Local {

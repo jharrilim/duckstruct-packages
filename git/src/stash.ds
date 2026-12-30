@@ -94,8 +94,8 @@ pub f make(repo: Repo, top: string, from: Head, look: Look): Task<Result<Option<
     for path in (found.files + found.ignored).distinct().sort() where !path.ends_with(b"/") { path }
   }
   let (staged, tree) = (
-    tree::write(repo.store, index.entries).await?,
-    tree::write(repo.store, after.entries).await?,
+    tree::write_index(repo.store, index).await?.id,
+    tree::write_index(repo.store, after).await?.id,
   )
   let is_changed = if look.paths.is_all() {
     staged != before || tree != before || tree != staged
@@ -115,7 +115,7 @@ pub f make(repo: Repo, top: string, from: Head, look: Look): Task<Result<Option<
       Option::Some(name) => name,
       Option::None => "(no branch)",
     }
-    let short = repo.store.short(base, repo.digits).await?
+    let short = repo.short(base).await?
     let place = "${branch}: ${short} ".to_bytes() + subject
     let words = if look.words == "" {
       b"WIP on " + place
@@ -231,7 +231,7 @@ pub f read(repo: Repo, text: string): Task<Result<Stash, GitError>> {
     Option::Some(commit) => commit,
     Option::None => Result::Err(odd)?,
   }
-  let links = object::read_links(repo.store.read_kind(commit, Kind::Commit).await?, repo.hash)?
+  let links = repo.store.links(commit).await?
   if links.parents.length() < 2 { fail(odd)? }
   let tree = f(at: i32): Task<Result<Oid, GitError>> =
     checkout::tree_of(repo, links.parents[at]).await?
@@ -304,7 +304,7 @@ pub f apply(
   if index.conflicts().length() > 0 {
     fail(GitError::Invalid { why: "cannot apply a stash in the middle of a merge" })?
   }
-  let now = tree::write(repo.store, index.entries).await?
+  let now = tree::write_index(repo.store, index).await?.id
   let is_same = stash.base_tree == now
   let ours = if is_same { b"Version stash was based on" } else { b"Updated upstream" }
   let look = merge::look_of(repo.config, ours, b"Stashed changes")?
@@ -343,17 +343,16 @@ pub f apply(
         landing::land(repo, top, Option::Some(now), merged).await?
       }
       if merged.is_clean && went.refused == checkout::NOTHING {
-        let old = tree::entries(repo.store, now).await?
         worktree::change(repo, top, f(index: Index): Task<Result<(Index, boolean), GitError>> {
           let after = reset::to_tree(repo, index, Option::Some(staged)).await?
           if has_index {
             (after, true)
           } else {
             let none: Map<bytes, [Entry]> = [:]
+            let { old, new } = tree::against(repo.store, Option::Some(now), index).await?
             let there = Index { ...index::EMPTY, entries: old }
-            let new = for entry in index.entries where there.get(
-              entry.path,
-            ) is Option::None |none| |all| all.set(entry.path, [entry])
+            let new = for entry in new where there.get(entry.path) is Option::None |none| |all|
+              all.set(entry.path, [entry])
             (if new.length() == 0 { after } else { after.with(new) }, true)
           }
         }).await?
@@ -379,10 +378,10 @@ f bring_others(repo: Repo, top: string, tree: Oid): Task<Result<[bytes], GitErro
   let infos = worktree::infos_of(top, for entry in entries { entry.path }).await
   let index = index::open(repo.index, repo.hash).await?
   let whole = checkout::without_conflicts(index)
-  let current = worktree::compare(repo, top, whole, whole.entries).await?
   let writes = for i in 0..entries.length() where infos[i] is Option::None { entries[i] }
   let plan = Plan { kept: whole.entries, writes, removals: [], staged: [], gone: [] }
-  checkout::apply(repo, top, index, current, plan, true).await?
+  let here = checkout::looked(repo, top, whole, plan.touched()).await?
+  checkout::apply(repo, top, index, here, plan, true).await?
   for i in 0..entries.length() where infos[i] is Option::Some { entries[i].path }
 }
 
@@ -395,7 +394,10 @@ pub f unstage(repo: Repo, top: string, from: Head, made: Made): Task<Result<bool
   let is_done =
     worktree::change(repo, top, f(index: Index): Task<Result<(Index, boolean), GitError>> {
       let whole = checkout::without_conflicts(index)
-      let current = worktree::compare(repo, top, whole, whole.entries).await?
+      let paths = for { old, new } in pairs {
+        if new.path.length() > 0 { new.path } else { old.path }
+      }
+      let here = checkout::looked(repo, top, whole, paths).await?
       let read = f(id: Oid): Task<Result<bytes, GitError>> =
         repo.store.read_kind(id, Kind::Blob).await?
       let none: [Entry] = []
@@ -403,8 +405,8 @@ pub f unstage(repo: Repo, top: string, from: Head, made: Made): Task<Result<bool
       let done = for pair in pairs |start| |s| {
         let { old, new } = pair
         let path = if new.path.length() > 0 { new.path } else { old.path }
-        let now = match index.get(path) {
-          Option::Some(entry) => current[index.place(path)],
+        let now = match here.get(path) {
+          Option::Some(now) => now,
           Option::None => worktree::Current { mode: 0, same: false, seen: Option::None },
         }
         let is_same = now.same || new.mode == 0 && now.mode == 0
@@ -440,7 +442,7 @@ pub f unstage(repo: Repo, top: string, from: Head, made: Made): Task<Result<bool
           staged: [],
           gone: [],
         }
-        checkout::apply(repo, top, index, current, plan, true).await?
+        checkout::apply(repo, top, index, here, plan, true).await?
         (reset::to_tree(repo, index, Option::Some(before)).await?, true)
       }
     }).await?

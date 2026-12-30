@@ -36,10 +36,9 @@ pub f to_tree(
   paths: Pathspec = pathspec::ALL,
   intends: boolean = false,
 ): Task<Result<Index, GitError>> {
-  let theirs = match to {
-    Option::Some(id) => tree::matching(repo.store, id, paths).await?,
-    Option::None => [],
-  }
+  // (What's the same in both stays.)
+  let apart = tree::against(repo.store, to, index).await?
+  let theirs = for entry in apart.old where status::matches(paths, entry.path, entry.mode) { entry }
   let nothing: Map<bytes, Entry> = [:]
   let new = for entry in theirs |nothing| |all| all.set(entry.path, entry)
   // (A path can't be both a file and a folder: the tree's counts.)
@@ -59,7 +58,7 @@ pub f to_tree(
     repo.hash.zero()
   }
   let none: Map<bytes, [Entry]> = [:]
-  let gone = for entry in index.entries where !new.has(entry.path)
+  let gone = for entry in apart.new where !new.has(entry.path)
     && status::matches(paths, entry.path, entry.mode) |none| |all| all.set(entry.path, if intends
     && is_free(entry.path) {
     let id = empty_file
@@ -68,14 +67,15 @@ pub f to_tree(
     []
   })
   let changes = for entry in theirs |gone| |all| match index.get(entry.path) {
-    Option::Some(own) => if own.mode == entry.mode && own.id == entry.id && !own.intended {
-      all
-    } else {
-      all.set(entry.path, [Entry { ...entry, skipped: own.skipped }])
-    },
+    Option::Some(own) => all.set(entry.path, [Entry { ...entry, skipped: own.skipped }]),
     Option::None => all.set(entry.path, [entry]),
   }
-  if changes.keys().length() == 0 { index } else { index.with(changes) }
+  if changes.length() == 0 {
+    index
+  } else {
+    let after = index.with(changes)
+    after.with_known(tree::against(repo.store, to, after).await?.known)
+  }
 }
 
 // A file that's not as the index has it: `M`, `D`, `T`, `A`, or `U` for a conflict.

@@ -43,38 +43,30 @@ pub struct Restored {
 }
 
 pub f restore(repo: Repo, top: string, look: Look): Task<Result<Restored, GitError>> {
-  let theirs = match look.from {
-    Option::Some(id) => tree::matching(repo.store, id, look.paths).await?,
-    Option::None => [],
-  }
   worktree::change(repo, top, f(index: Index): Task<Result<(Index, Restored), GitError>> {
     // (What's the same in the index as in the tree stays: that knows what the file is like.)
-    let nothing: Map<bytes, Entry> = [:]
-    let given = for entry in theirs |nothing| |all| match index.get(entry.path) {
-      Option::Some(own) => if own.mode == entry.mode && own.id == entry.id && !own.intended {
-        all.set(entry.path, own)
-      } else {
-        all.set(entry.path, Entry { ...entry, skipped: own.skipped })
+    let (theirs, ours) = match look.from {
+      Option::Some(id) => {
+        let { old, new } = tree::against(repo.store, Option::Some(id), index).await?
+        (old, new)
       },
-      Option::None => all.set(entry.path, entry),
+      Option::None => ([], []),
     }
+    let is_meant = f(entry: Entry): boolean = status::matches(look.paths, entry.path, entry.mode)
     let none: Map<bytes, [Entry]> = [:]
-    let added = for entry in theirs |none| |all| match given.get(entry.path) {
-      Option::Some(entry) => if index.get(entry.path) == Option::Some(entry) {
-        all
-      } else {
-        all.set(entry.path, [entry])
-      },
-      Option::None => all,
+    let added = for entry in theirs where is_meant(entry) |none| |all| match index.get(entry.path) {
+      Option::Some(own) => all.set(entry.path, [Entry { ...entry, skipped: own.skipped }]),
+      Option::None => all.set(entry.path, [entry]),
     }
-    let now = if added.keys().length() == 0 { index } else { index.with(added) }
-    let has = f(entry: Entry): boolean = look.from is Option::None || given.has(entry.path)
+    let now = if added.length() == 0 { index } else { index.with(added) }
+    // What the index has, and the tree hasn't.
+    let only_ours = (for entry in ours where !added.has(entry.path) { entry.path }).to_set()
+    let has = f(entry: Entry): boolean =
+      look.from is Option::None || is_meant(entry) && !only_ours.has(entry.path)
     let there = for entry in now.entries where !entry.skipped && (look.removes || has(entry)) {
       entry
     }
-    let meant = for entry in there where status::matches(look.paths, entry.path, entry.mode) {
-      entry
-    }
+    let meant = for entry in there where is_meant(entry) { entry }
     let missing = look.paths.idle(for entry in there {
       if entry.mode == object::SUBMODULE { entry.path + b"/" } else { entry.path }
     })
@@ -124,13 +116,7 @@ f written(
   done: Restored,
 ): Task<Result<(Index, Restored), GitError>> {
   let whole = checkout::without_conflicts(now)
-  // (What's really there counts, even if we've been told to take it for unchanged.)
-  let current = worktree::compare(
-    repo,
-    top,
-    whole,
-    for entry in whole.entries { Entry { ...entry, assumed: false, skipped: false } },
-  ).await?
+  let here = checkout::looked(repo, top, whole, for entry in meant { entry.path }).await?
   let is_there = f(path: bytes): boolean = kept.stages(path).length() > 0
   let sides = for entry in meant where entry.stage == look.side
     && look.side > 0
@@ -147,7 +133,7 @@ f written(
     && !sides.any(f(one) = one.path == entry.path) { entry.path }
   let writes = for entry in meant where entry.stage == 0
     && is_there(entry.path)
-    && is_other(entry, current[whole.place(entry.path)]) { entry }
+    && is_other(entry, here.get(entry.path)) { entry }
   let gone = for entry in meant where entry.stage == 0 && !is_there(entry.path) { entry.path }
   let removals = gone + lost.distinct()
   let touched: Map<bytes, boolean> = [:]
@@ -160,7 +146,7 @@ f written(
     staged: [],
     gone: [],
   }
-  let applied = checkout::apply(repo, top, now, current, plan, true).await?
+  let applied = checkout::apply(repo, top, now, here, plan, true).await?
   if applied.refused != checkout::NOTHING {
     (index, Restored { refused: applied.refused })
   } else {
@@ -230,8 +216,10 @@ f mixed(
 }
 
 // Whether the file has to be written. One that only looks changed is, too, as git does it.
-f is_other(entry: Entry, current: Current): boolean =
-  !current.same || current.seen is Option::Some || entry.seen == index::NEVER
+f is_other(entry: Entry, current: Option<Current>): boolean = match current {
+  Option::Some(now) => !now.same || now.seen is Option::Some || entry.seen == index::NEVER,
+  Option::None => true,
+}
 
 use config::{ Config }
 use fixture
