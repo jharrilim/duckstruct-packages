@@ -1,0 +1,207 @@
+// Merging what's in a file, as its `merge` attribute says: line by line, by taking one side as a whole, as with
+// pictures, or with a program of the user's own.
+use root::src::attributes::{ Attributes, Value }
+use root::src::config::{ Config }
+use root::src::convert
+use root::src::error::{ GitError, fail, io }
+use root::src::fs
+use file
+use file::{ TempFile }
+use root::src::oid::{ Hash }
+use os
+use os::{ Exit, Stdio }
+use root::src::merge::texts
+use root::src::merge::texts::{ Favor, Names }
+
+// How to merge files.
+pub struct Manner {
+  config: Config,
+  attributes: Attributes,
+  hash: Hash,
+  top: string, // where programs are to run
+  look: texts::Look,
+  is_inner: boolean = false, // whether it's only to have something that both sides were made from
+  renormalizes: boolean = false, // whether to change all three as if they'd just been checked out and added
+}
+
+pub enum Ending { Clean, Conflicts, Binary }
+
+pub struct Whole { data: bytes, ending: Ending }
+
+pub struct Texts { base: bytes, ours: bytes, theirs: bytes }
+
+// How to merge a kind of file. `Own` is for a program that the settings have by that name.
+enum Driver { Lines, Union, Binary, Own(string) }
+
+pub f merge(
+  manner: Manner,
+  path: bytes,
+  texts: Texts,
+  names: Names,
+  longer: i32 = 0, // how much longer than usual markers are to be
+): Task<Result<Whole, GitError>> {
+  let said = manner.attributes.of(path)
+  let driver = driver_of(manner, match said.get("merge") {
+    Option::Some(value) => value,
+    Option::None => Option::None,
+  })
+  let marker = match said.get("conflict-marker-size") {
+    Option::Some(Option::Some(Value::Text(size))) => match size.to_number() {
+      Option::Some(size) => if size >= 1 { size as i32 } else { 7 },
+      Option::None => 7,
+    },
+    _ => 7,
+  }
+  let look = texts::Look { ...manner.look, names, marker: marker + longer }
+  let texts = if manner.renormalizes {
+    let change = convert::for_path(manner.config, manner.attributes, path)
+    let again = f(data: bytes) = convert::renormalized(change, path, data, manner.hash)
+    Texts { base: again(texts.base)?, ours: again(texts.ours)?, theirs: again(texts.theirs)? }
+  } else {
+    texts
+  }
+  match driver {
+    Driver::Lines => by_lines(manner, texts, look),
+    Driver::Union => by_lines(manner, texts, texts::Look { ...look, favor: Favor::Both }),
+    Driver::Binary => as_whole(manner, texts),
+    Driver::Own(name) => by_program(manner, name, path, texts, look.marker).await?,
+  }
+}
+
+f driver_of(manner: Manner, value: Option<Value>): Driver {
+  let named = f(name: string): Driver {
+    let own = manner.config.get("merge.${name}.driver")
+    match name {
+      _ where own is Option::Some => Driver::Own(name),
+      "binary" => Driver::Binary,
+      "union" => Driver::Union,
+      _ => Driver::Lines,
+    }
+  }
+  let found = match value {
+    Option::Some(Value::On) => Driver::Lines,
+    Option::Some(Value::Off) => Driver::Binary,
+    Option::Some(Value::Text(name)) => named(name),
+    Option::None => match manner.config.get("merge.default") {
+      Option::Some(name) => named(name),
+      Option::None => Driver::Lines,
+    },
+  }
+  // A program may say what's to be used instead of it for what both sides were made from.
+  match found {
+    Driver::Own(name) => if manner.is_inner {
+      match manner.config.get("merge.${name}.recursive") {
+        Option::Some(other) => named(other),
+        Option::None => found,
+      }
+    } else {
+      found
+    },
+    _ => found,
+  }
+}
+
+f by_lines(manner: Manner, texts: Texts, look: texts::Look): Whole = if [
+  texts.base,
+  texts.ours,
+  texts.theirs,
+].any(texts::is_binary) {
+  as_whole(manner, texts)
+} else {
+  let merged = texts::merge(texts.base, texts.ours, texts.theirs, look)
+  Whole {
+    data: merged.text,
+    ending: if merged.conflicts > 0 { Ending::Conflicts } else { Ending::Clean },
+  }
+}
+
+f as_whole(manner: Manner, texts: Texts): Whole = if manner.is_inner {
+  Whole { data: texts.base, ending: Ending::Clean }
+} else {
+  match manner.look.favor {
+    Favor::Theirs => Whole { data: texts.theirs, ending: Ending::Clean },
+    Favor::Ours => Whole { data: texts.ours, ending: Ending::Clean },
+    _ => Whole { data: texts.ours, ending: Ending::Binary },
+  }
+}
+
+// Runs the program with the three in files. It leaves what it made of them in the second.
+f by_program(
+  manner: Manner,
+  name: string,
+  path: bytes,
+  texts: Texts,
+  marker: i32,
+): Task<Result<Whole, GitError>> {
+  let command = match manner.config.get("merge.${name}.driver") {
+    Option::Some(command) => command,
+    Option::None => "",
+  }
+  with let base = io(file::temp_file("merge-").await)? {
+    with let ours = io(file::temp_file("merge-").await)? {
+      with let theirs = io(file::temp_file("merge-").await)? {
+        for (one, data) in [(base, texts.base), (ours, texts.ours), (theirs, texts.theirs)] {
+          io(file::write_bytes(one.path, data).await)?
+        }
+        let filled = filled(command, f(letter: string): Option<string> = match letter {
+          "O" => Option::Some(base.path),
+          "A" => Option::Some(ours.path),
+          "B" => Option::Some(theirs.path),
+          "L" => Option::Some("${marker}"),
+          "P" => Option::Some(quoted(path.to_text_lossy())),
+          "%" => Option::Some("%"),
+          _ => Option::None,
+        })
+        let child = os::spawn(
+          "sh",
+          ["-c", filled],
+          cwd=if manner.top == "" { "." } else { manner.top },
+          stdin=Stdio::Null,
+          stdout=Stdio::Inherit,
+        )
+        let ended = match child {
+          Result::Ok(child) => with let child = child { child.wait().await },
+          Result::Err(error) => Result::Err(error),
+        }
+        let status = match ended {
+          Result::Ok(Exit::Success) => 0,
+          Result::Ok(Exit::Code { code }) => code as i32,
+          _ => 129,
+        }
+        if status > 128 {
+          fail(GitError::Invalid { why: "failed to execute internal merge" })?
+        }
+        Whole {
+          data: io(file::read_bytes(ours.path).await)?,
+          ending: if status == 0 { Ending::Clean } else { Ending::Conflicts },
+        }
+      }
+    }
+  }
+}
+
+// `command` with what `%` and a letter stand for.
+f filled(command: string, value: f(string): Option<string>): string {
+  let letters = command.chars()
+  (while s.at < letters.length() |{ at: 0i32, all: "" }| |s| {
+    let next = if letters[s.at] == "%" && s.at + 1 < letters.length() {
+      value(letters[s.at + 1])
+    } else {
+      Option::None
+    }
+    match next {
+      Option::Some(text) => { at: s.at + 2, all: s.all + text },
+      Option::None => { at: s.at + 1, all: s.all + letters[s.at] },
+    }
+  }).all
+}
+
+// As the shell takes it for one word.
+f quoted(text: string): string = "'${text.replace("'", "'\\''").replace("!", "'\\!'")}'"
+
+// Whether the two are the same but for what's changed as files are added and checked out.
+pub f is_alike(manner: Manner, path: bytes, one: bytes, other: bytes): Result<boolean, GitError> {
+  let change = convert::for_path(manner.config, manner.attributes, path)
+  let again = f(data: bytes) = convert::renormalized(change, path, data, manner.hash)
+  again(one)? == again(other)?
+}

@@ -1,0 +1,122 @@
+// Merging two commits: what each side changed since they parted. If they parted more than once, as when each has been
+// merged into the other, the commits where they did are merged first, and it goes on from what that gives.
+use checkout
+use config
+use config::{ Config }
+use error::{ GitError, fail }
+use merge::renames
+use merge::texts
+use merge::trees
+use merge::trees::{ Along, Look, Merged }
+use oid::{ Oid }
+use repository::{ Repo }
+use revision
+use walk
+
+// A side of a merge. It has the commit alone in `tips`, or more if it's a merge itself that no commit was made of.
+pub struct Side { tree: Oid, tips: [Oid] }
+
+pub f side(repo: Repo, commit: Oid): Task<Result<Side, GitError>> =
+  Side { tree: checkout::tree_of(repo, commit).await?, tips: [commit] }
+
+// Where `theirs` parted from `ours`: the oldest first.
+pub f bases(repo: Repo, ours: [Oid], theirs: Oid): Task<Result<[Oid], GitError>> =
+  walk::merge_bases(revision::source_of(repo), theirs, ours).await?.reverse()
+
+// `look.names.base` is only for a merge of trees: here it's what they parted from. `from` has that if it's known.
+pub f commits(
+  repo: Repo,
+  top: string,
+  ours: Oid,
+  theirs: Oid,
+  look: Look,
+  from: Option<[Oid]> = Option::None,
+): Task<Result<Merged, GitError>> {
+  let from = match from {
+    Option::Some(from) => from,
+    Option::None => bases(repo, [ours], theirs).await?,
+  }
+  sides(repo, top, side(repo, ours).await?, side(repo, theirs).await?, from, look, 0).await?
+}
+
+f sides(
+  repo: Repo,
+  top: string,
+  ours: Side,
+  theirs: Side,
+  from: [Oid],
+  look: Look,
+  depth: i32,
+): Task<Result<Merged, GitError>> {
+  let names = look.names
+  let name = if from.length() == 0 {
+    "empty tree"
+  } else if from.length() > 1 {
+    "merged common ancestors"
+  } else {
+    repo.store.short(from[0], repo.digits).await?
+  }
+  let nothing = Side { tree: repo.hash.zero(), tips: [] }
+  let first = if from.length() == 0 { nothing } else { side(repo, from[0]).await? }
+  let inner = Look {
+    ...look,
+    names: texts::Names {
+      ...names,
+      ours: b"Temporary merge branch 1",
+      theirs: b"Temporary merge branch 2",
+    },
+  }
+  let base = for commit in from.slice(1) |first| |base| {
+    let next = side(repo, commit).await?
+    let parted = bases(repo, base.tips, commit).await?
+    let merged = sides(repo, top, base, next, parted, inner, depth + 1).await?
+    Side { tree: merged.tree, tips: base.tips.push(commit) }
+  }
+  let look = Look { ...look, names: texts::Names { ...names, base: name.to_bytes() } }
+  trees::merge(repo, top, [base.tree, ours.tree, theirs.tree], look, depth=depth).await?
+}
+
+// How the settings say to merge.
+pub f look_of(config: Config, ours: bytes, theirs: bytes): Result<Look, GitError> {
+  let usual = Look { names: texts::Names { ours, base: b"", theirs } }
+  let first = f(
+    names: [string],
+  ): Option<string> = for name in names |Option::None| |found| match found {
+    Option::Some(_) => found,
+    Option::None => config.get(name),
+  }
+  let most = match first(["merge.renamelimit", "diff.renamelimit"]) {
+    Option::Some(value) => match config::number_in(value) {
+      Option::Some(number) => if number > 0i64 && number < 100000i64 {
+        number as i32
+      } else {
+        usual.moves.most
+      },
+      Option::None => {
+        fail(GitError::Invalid {
+          why: "bad numeric config value '${value}' for 'merge.renamelimit': invalid unit",
+        })?
+        0
+      },
+    },
+    Option::None => usual.moves.most,
+  }
+  Look {
+    ...usual,
+    style: texts::style_of(config)?,
+    finds_moves: match first(["merge.renames", "diff.renames"]) {
+      Option::Some(value) =>
+        ["copy", "copies"].contains(value.to_lowercase()) || config::is_true(value),
+      Option::None => true,
+    },
+    moves: renames::Look { ...usual.moves, most },
+    along: match config.get("merge.directoryrenames") {
+      Option::Some(value) =>
+        if value.to_lowercase() == "conflict" { Along::Asks }
+        else if config::is_true(value) { Along::Goes }
+        else { Along::Stays },
+      Option::None => Along::Asks,
+    },
+    renormalizes: config.is_on("merge.renormalize", false),
+  }
+}

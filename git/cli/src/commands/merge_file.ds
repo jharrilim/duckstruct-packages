@@ -1,0 +1,77 @@
+use file
+use flags::{ FlagError, Flags }
+use git::error::{ GitError, io }
+use git::merge::texts
+use git::merge::texts::{ Favor, Names, Style }
+use os
+use root::src::setup::{ Setup }
+
+pub f flags(): Flags = Flags::new(
+  "dgit merge-file",
+  "Merges what was changed in two files that were made from the same one, into the first",
+)
+  .switch("stdout", "p", "Print it, and leave the file as it is")
+  .switch("quiet", "q", "Don't say what's wrong with the files")
+  .switch("diff3", "", "Show conflicts with what both were made from")
+  .switch("zdiff3", "", "The same, without what's the same on both sides at the ends")
+  .switch("ours", "", "Take the first's lines where there's a conflict")
+  .switch("theirs", "", "Take the second's")
+  .switch("union", "", "Take both")
+  .option("marker-size", "", "7", "How long the markers of conflicts are")
+  .many("label", "L", "What to call the files, in turn")
+  .positional("files", "The file, the one that both were made from, and the other")
+
+pub f run(setup: Setup, args: [string]): Task<Result<i32, GitError | FlagError | ProcessError>> {
+  let given = flags().parse(args)?
+  let names = given.rest()
+  if names.length() != 3 {
+    Result::Err(GitError::Invalid { why: "it takes three files: <file> <base> <other>" })?
+  }
+  let config = match setup.open_if_any().await? {
+    Option::Some(repo) => repo.config,
+    Option::None => setup.config().await?,
+  }
+  let labels = given.all("label")
+  let label = f(i: i32): bytes = (if i < labels.length() { labels[i] } else { names[i] }).to_bytes()
+  let data = for name in names { io(file::read_bytes(name).await)? }
+  let binary = data.position(texts::is_binary)
+  match binary {
+    Option::Some(i) => {
+      if !given.on("quiet") { os::eprint("error: Cannot merge binary files: ${names[i]}") }
+      255
+    },
+    Option::None => {
+      let look = texts::Look {
+        style: if given.on("zdiff3") {
+          Style::Zealous
+        } else if given.on("diff3") {
+          Style::Base
+        } else {
+          texts::style_of(config)?
+        },
+        favor: if given.on("ours") {
+          Favor::Ours
+        } else if given.on("theirs") {
+          Favor::Theirs
+        } else if given.on("union") {
+          Favor::Both
+        } else {
+          Favor::None
+        },
+        marker: match given.get("marker-size").to_number() {
+          Option::Some(size) => if size > 0 { size as i32 } else { 7 },
+          Option::None => 7,
+        },
+        names: Names { ours: label(0), base: label(1), theirs: label(2) },
+        joins_empty: true,
+      }
+      let merged = texts::merge(data[1], data[0], data[2], look)
+      if given.on("stdout") {
+        os::stdout().write_bytes(merged.text)?
+      } else {
+        io(file::write_bytes(names[0], merged.text).await)?
+      }
+      if merged.conflicts > 127 { 127 } else { merged.conflicts }
+    },
+  }
+}

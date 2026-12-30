@@ -1,0 +1,164 @@
+// Which lines changed, going by those there are few of, as "histogram" diffs do. (It's an extension of Bram Cohen's
+// "patience" algorithm, which goes by lines there's one of.) Git compares files this way when it merges them.
+//
+// Of all runs of lines that are in both sides, it takes the one with the rarest line in it, or the longest of those,
+// and then does the same before and after that. If every line that's in both is there too often, `classic` compares
+// that part instead.
+
+// Which lines changed: those of the first that were taken out, and those of the second that were put in.
+pub struct Changed { ours: [boolean], theirs: [boolean] }
+
+// A line that's in the first side more often than this is no use.
+let MOST = 64
+
+// A part of both sides: from `a` up to `a_end` of the first, and so on.
+struct Part { a: i32, a_end: i32, b: i32, b_end: i32 }
+
+// Where each line of a part of the first side is: the first place for each number, or -1, and how many there are of it.
+// `next` has the next place with the same number, or -1.
+struct Places { first: [i32], counts: [i32], next: [i32] }
+
+// The best run so far. `count` is how often the rarest line in it is in the first side.
+struct Run { part: Part, count: i32, any: boolean }
+
+// `old` and `new` have a number for each line, which is the same for those that count as the same line.
+pub f changed(old: [i32], new: [i32], classic: f([i32], [i32]): Changed): Changed {
+  let most = most_of(old + new)
+  let nowhere = for _ in 0..most { -1i32 }
+  let begun = {
+    parts: [Part { a: 0, a_end: old.length(), b: 0, b_end: new.length() }],
+    ours: for _ in old { false },
+    theirs: for _ in new { false },
+    places: Places {
+      first: nowhere,
+      counts: for _ in 0..most { 0i32 },
+      next: for _ in old { -1i32 },
+    },
+  }
+  let done = while s.parts.length() > 0 |begun| |s| {
+    let part = s.parts[s.parts.length() - 1]
+    let rest = s.parts.slice(0, s.parts.length() - 1)
+    if part.a == part.a_end || part.b == part.b_end {
+      {
+        ...s,
+        parts: rest,
+        ours: marked(s.ours, part.a, part.a_end),
+        theirs: marked(s.theirs, part.b, part.b_end),
+      }
+    } else {
+      let places = placed(s.places, old, part)
+      let run = best_run(places, old, new, part)
+      let places = cleared(places, old, part)
+      if run.any && run.count > MOST {
+        let inner = classic(old.slice(part.a, part.a_end), new.slice(part.b, part.b_end))
+        {
+          parts: rest,
+          ours: copied(s.ours, inner.ours, part.a),
+          theirs: copied(s.theirs, inner.theirs, part.b),
+          places,
+        }
+      } else if !run.any {
+        {
+          parts: rest,
+          ours: marked(s.ours, part.a, part.a_end),
+          theirs: marked(s.theirs, part.b, part.b_end),
+          places,
+        }
+      } else {
+        let { a, a_end, b, b_end } = run.part
+        let after = Part { ...part, a: a_end, b: b_end }
+        let before = Part { ...part, a_end: a, b_end: b }
+        { ...s, parts: rest.push(after).push(before), places }
+      }
+    }
+  }
+  Changed { ours: done.ours, theirs: done.theirs }
+}
+
+// One more than the largest number.
+pub f most_of(numbers: [i32]): i32 = for number in numbers |0i32| |most|
+  if number >= most { number + 1 } else { most }
+
+f marked(all: [boolean], from: i32, to: i32): [boolean] = for i in from..to |all| |all|
+  all.set(i, true)
+
+f copied(all: [boolean], some: [boolean], from: i32): [boolean] =
+  for i in 0..some.length() where some[i] |all| |all| all.set(from + i, true)
+
+f placed(places: Places, old: [i32], part: Part): Places =
+  (while s.i >= part.a |{ i: part.a_end - 1, all: places }| |s| {
+    let number = old[s.i]
+    {
+      i: s.i - 1,
+      all: Places {
+        next: s.all.next.set(s.i, s.all.first[number]),
+        first: s.all.first.set(number, s.i),
+        counts: s.all.counts.set(number, s.all.counts[number] + 1),
+      },
+    }
+  }).all
+
+f cleared(
+  places: Places,
+  old: [i32],
+  part: Part,
+): Places = for i in part.a..part.a_end |places| |all| Places {
+  ...all,
+  first: all.first.set(old[i], -1),
+  counts: all.counts.set(old[i], 0),
+}
+
+f best_run(places: Places, old: [i32], new: [i32], part: Part): Run {
+  let nothing = Run { part: Part { a: 0, a_end: 0, b: 0, b_end: 0 }, count: MOST + 1, any: false }
+  (while s.at < part.b_end |{ at: part.b, best: nothing }| |s| {
+    let number = new[s.at]
+    let first = places.first[number]
+    if first < 0 {
+      { ...s, at: s.at + 1 }
+    } else if places.counts[number] > s.best.count {
+      { at: s.at + 1, best: Run { ...s.best, any: true } }
+    } else {
+      // Each place in the first side that has this line, but for those in a run that's been looked at.
+      let begun = { a: first, next: s.at + 1, best: Run { ...s.best, any: true } }
+      let done = while t.a >= 0 |begun| |t| {
+        let run = around(places, old, new, part, t.a, s.at)
+        let { a, a_end, b_end } = run.part
+        let best = if run.count < t.best.count || a_end - a > t.best.part.a_end - t.best.part.a {
+          run
+        } else {
+          t.best
+        }
+        {
+          a: while next >= 0 && next < a_end |places.next[t.a]| |next| places.next[next],
+          next: if b_end > t.next { b_end } else { t.next },
+          best,
+        }
+      }
+      { at: done.next, best: done.best }
+    }
+  }).best
+}
+
+// The run of lines that are the same around `a` and `b`.
+f around(places: Places, old: [i32], new: [i32], part: Part, a: i32, b: i32): Run {
+  let least = f(count: i32, at: i32) {
+    let other = places.counts[old[at]]
+    if other < count { other } else { count }
+  }
+  let own = places.counts[old[a]]
+  let up = while a - s.by > part.a && b - s.by > part.b && old[a - s.by - 1] == new[b - s.by - 1] |{
+    by: 0i32,
+    count: own,
+  }| |s| { by: s.by + 1, count: least(s.count, a - s.by - 1) }
+  let down = while a + s.by < part.a_end
+    && b + s.by < part.b_end
+    && old[a + s.by] == new[b + s.by] |{
+    by: 1i32,
+    count: up.count,
+  }| |s| { by: s.by + 1, count: least(s.count, a + s.by) }
+  Run {
+    part: Part { a: a - up.by, a_end: a + down.by, b: b - up.by, b_end: b + down.by },
+    count: down.count,
+    any: true,
+  }
+}

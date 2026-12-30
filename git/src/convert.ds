@@ -222,6 +222,12 @@ f with_lf(
   }
 }
 
+// What would be kept of `data` if it was checked out and then added again.
+pub f renormalized(change: Change, path: bytes, data: bytes, hash: Hash): Result<bytes, GitError> {
+  let quiet = Change { ...change, strict: Strict::Quiet }
+  to_git(quiet, path, to_file(quiet, path, data, hash)?)?.data
+}
+
 // What to put in the file `path`, for what's kept of it.
 pub f to_file(change: Change, path: bytes, data: bytes, hash: Hash): Result<bytes, GitError> {
   if change.refused != "" {

@@ -16,6 +16,8 @@ use commands::log
 use commands::ls_files
 use commands::ls_remote
 use commands::ls_tree
+use commands::merge_file
+use commands::merge_tree
 use commands::mv
 use commands::pull
 use commands::push
@@ -54,6 +56,8 @@ Usage: dgit [-C <folder>] [-c <name>=<value>] [--git-dir=<folder>] [--work-tree=
   hash-object   Gives the id a file has as an object, and can keep it
   cat-file      Shows an object, or what it is
   ls-tree       Lists what's in a tree
+  merge-file    Merges what was changed in two files that were made from the same one
+  merge-tree    Merges two commits, and gives the tree that makes
   add           Puts what's in the working tree in the index
   rm            Takes files out of the index and the working tree
   mv            Moves files
@@ -120,6 +124,8 @@ f run(
     "config" => config::run(setup, rest).await?,
     "status" => status::run(setup, rest).await?,
     "rm" => rm::run(setup, rest).await?,
+    "merge-file" => merge_file::run(setup, rest).await?,
+    "merge-tree" => merge_tree::run(setup, rest).await?,
     "mv" => mv::run(setup, rest).await?,
     "show-ref" => show_ref::run(setup, rest).await?,
     "rev-parse" => rev_parse::run(setup, rest).await?,

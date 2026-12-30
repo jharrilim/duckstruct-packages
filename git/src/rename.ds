@@ -70,9 +70,7 @@ pub f find<E>(
         }
         best
       }).flatten()
-      let sorted =
-        guesses.sort_by(f(guess) = -(guess.score * 2 + (if guess.is_named { 1 } else { 0 })))
-      for guess in sorted |by_name| |all| if guess.score < look.least
+      for guess in by_likeness(guesses) |by_name| |all| if guess.score < look.least
         || guess.score == 0
         || all.any(f(move) = move.from == guess.from || move.to == guess.to) {
         all
@@ -83,12 +81,16 @@ pub f find<E>(
   }
 }
 
-struct Guess { from: i32, to: i32, score: i32, is_named: boolean }
+pub struct Guess { from: i32, to: i32, score: i32, is_named: boolean }
+
+// The likeliest first.
+pub f by_likeness(guesses: [Guess]): [Guess] =
+  guesses.sort_by(f(guess) = -(guess.score * 2 + (if guess.is_named { 1 } else { 0 })))
 
 f is_file(mode: i32): boolean = mode & 0xf000 == 0x8000
 
 // For each new file, git keeps the 4 best guesses, and gives up a worse one for a better.
-f kept(best: [Guess], guess: Guess): [Guess] = if best.length() < 4 {
+pub f kept(best: [Guess], guess: Guess): [Guess] = if best.length() < 4 {
   best.push(guess)
 } else {
   let worst = for i in 1..4 |0i32| |worst| if is_better(best[worst], best[i]) { i } else { worst }
@@ -99,7 +101,7 @@ f is_better(one: Guess, other: Guess): boolean =
   one.score > other.score || one.score == other.score && one.is_named && !other.is_named
 
 // Those that are just the same. If several could be, one with the same name comes first.
-f same_files(gone: [Side], new: [Side]): [Move] {
+pub f same_files(gone: [Side], new: [Side]): [Move] {
   let nowhere: Map<Oid, [i32]> = [:]
   let places = for i in 0..gone.length() |nowhere| |all| {
     let others = match all.get(gone[i].id) { Option::Some(others) => others, Option::None => [] }
@@ -146,11 +148,11 @@ f same_names(gone: [Side], new: [Side], left: [i32], exact: [Move]): [(i32, i32)
 }
 
 // How much of a file there is of each kind of line, or of 64 bytes of a longer one.
-struct Counted { size: i32, parts: Map<u32, i32> }
+pub struct Counted { size: i32, parts: Map<u32, i32> }
 
 let MOST = 107927u32
 
-f count(data: bytes): Counted {
+pub f count(data: bytes): Counted {
   let is_text = !data.slice(0, 8000).contains(b"\0")
   let length = data.length()
   let none: Map<u32, i32> = [:]
@@ -189,7 +191,7 @@ f with_part(parts: Map<u32, i32>, one: u32, two: u32, size: i32): Map<u32, i32> 
 f wrap_add(one: u32, other: u32): u32 = (((one as u64) + (other as u64)) & 0xffffffffu64) as u32
 
 // How much of the larger one is in both. It's 0 if that's sure to be less than `least`.
-f score_of(one: Option<Counted>, other: Option<Counted>, least: i32): i32 = match (one, other) {
+pub f score_of(one: Option<Counted>, other: Option<Counted>, least: i32): i32 = match (one, other) {
   (Option::Some(one), Option::Some(other)) => {
     let (small, large) = if one.size < other.size { (one, other) } else { (other, one) }
     if other.size == 0

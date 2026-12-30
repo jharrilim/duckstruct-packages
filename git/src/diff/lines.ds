@@ -3,6 +3,8 @@
 // It finds the fewest it can, as Eugene Myers' algorithm does ("An O(ND) Difference Algorithm and Its
 // Variations"), from both ends at once. As git does, it leaves out lines that surely changed first, gives up on
 // the very fewest when that would take long, and then slides each change to where it reads best.
+use histogram
+use histogram::{ Changed }
 use root::src::text
 
 // Lines that were taken out, from `old` on, and those that were put in there, from `new` on.
@@ -20,6 +22,7 @@ pub enum Spaces { Kept, LineEnds, Trailing, Amount, None }
 
 pub struct Look {
   spaces: Spaces = Spaces::Kept,
+  by_rarest: boolean = false, // whether to go by the lines there are few of: see histogram.ds
   is_least: boolean = false, // the very fewest, however long it takes
   by_indent: boolean = true, // whether to go by how far lines are indented when sliding a change
   minor: boolean = false, // whether to mark changes that are `is_minor`
@@ -35,7 +38,15 @@ pub f split(data: bytes): [bytes] {
 
 pub f changes(old: [bytes], new: [bytes], look: Look = Look {}): [Change] {
   let numbered = numbered(old, new, look.spaces)
-  let { ours, theirs } = searched(numbered, look.is_least)
+  let { ours, theirs } = if look.by_rarest {
+    histogram::changed(
+      numbered.old,
+      numbered.new,
+      f(old: [i32], new: [i32]): Changed = searched(counted(old, new), look.is_least),
+    )
+  } else {
+    searched(numbered, look.is_least)
+  }
   let ours = slid(numbered.old, old, ours, theirs, look.by_indent)
   let theirs = slid(numbered.new, new, theirs, ours, look.by_indent)
   let is_empty = f(line: bytes) = if look.spaces is Spaces::Kept {
@@ -72,15 +83,14 @@ f numbered(old: [bytes], new: [bytes], spaces: Spaces): Numbered {
     }
   let first = give(old, none)
   let second = give(new, first.numbers)
-  let zeros = for _ in 0..second.numbers.length() { 0i32 }
+  counted(first.all, second.all)
+}
+
+f counted(old: [i32], new: [i32]): Numbered {
+  let zeros = for _ in 0..histogram::most_of(old + new) { 0i32 }
   let count = f(all: [i32]) = for number in all |zeros| |counts|
     counts.set(number, counts[number] + 1)
-  Numbered {
-    old: first.all,
-    new: second.all,
-    in_old: count(first.all),
-    in_new: count(second.all),
-  }
+  Numbered { old, new, in_old: count(old), in_new: count(new) }
 }
 
 // What's left of a line without the spaces that don't count.
@@ -109,9 +119,6 @@ pub f key_of(line: bytes, spaces: Spaces): bytes = match spaces {
 
 // Where the spaces at the end of a line begin.
 f end_of(line: bytes): i32 = while i > 0 && text::is_space(line[i - 1]) |line.length()| |i| i - 1
-
-// Which lines changed: those of the first that were taken out, and those of the second that were put in.
-struct Changed { ours: [boolean], theirs: [boolean] }
 
 // About the square root of `n`: a power of 2.
 f root_of(n: i32): i32 = (while s.n > 0 |{ n, found: 1i32 }| |s|

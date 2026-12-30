@@ -274,19 +274,21 @@ pub f read(
   ] {
     if given.get(flag) != "" { fail(GitError::Unsupported { what: "`${name}`" })? }
   }
-  for flag in ["check", "binary", "patience", "histogram", "function-context"] {
+  for flag in ["check", "binary", "patience", "function-context"] {
     if given.on(flag) { fail(GitError::Unsupported { what: "`--${flag}`" })? }
   }
   if setting("diff.external") != "" { fail(GitError::Unsupported { what: "`diff.external`" })? }
   if setting("diff.orderfile") != "" { fail(GitError::Unsupported { what: "`diff.orderFile`" })? }
-  let algorithm = if given.get("diff-algorithm") != "" {
+  let algorithm = if given.on("histogram") {
+    "histogram"
+  } else if given.get("diff-algorithm") != "" {
     given.get("diff-algorithm")
   } else {
     setting("diff.algorithm")
   }
   match algorithm.to_lowercase() {
-    "" | "myers" | "default" | "minimal" => {},
-    "patience" | "histogram" => fail(GitError::Unsupported { what: "`--${algorithm}`" })?,
+    "" | "myers" | "default" | "minimal" | "histogram" => {},
+    "patience" => fail(GitError::Unsupported { what: "`--${algorithm}`" })?,
     _ => fail(GitError::Invalid {
       why: "option diff-algorithm accepts \"myers\", \"minimal\", \"patience\" and \"histogram\"",
     })?,
@@ -316,6 +318,7 @@ pub f read(
     between: number("inter-hunk-context", "diff.interhunkcontext", 0)?,
     lines: lines::Look {
       spaces,
+      by_rarest: algorithm.to_lowercase() == "histogram",
       is_least: given.on("minimal") || algorithm.to_lowercase() == "minimal",
       by_indent: !given.on("no-indent-heuristic")
         && (given.on("indent-heuristic") || config.is_on("diff.indentheuristic", true)),

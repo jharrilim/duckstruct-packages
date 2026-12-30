@@ -1,0 +1,95 @@
+use flags::{ FlagError, Flags }
+use git::error::{ GitError }
+use git::merge
+use git::merge::trees::{ Merged }
+use git::object
+use git::object::{ Kind }
+use git::oid::{ Oid }
+use git::repository::{ Repo }
+use git::revision
+use git::text
+use root::src::out
+use root::src::out::{ Out }
+use root::src::setup::{ Setup }
+
+pub f flags(): Flags = Flags::new(
+  "dgit merge-tree",
+  "Merges two commits, and gives the tree that makes, without changing anything else",
+)
+  .switch("write-tree", "", "This is all it does")
+  .switch("messages", "", "Say what there's to be said, even if there are no conflicts")
+  .switch("no-messages", "", "Don't, even if there are")
+  .switch("null", "z", "End each line with a NUL, and say more of what's said")
+  .switch("name-only", "", "List only the names of files with conflicts")
+  .switch("allow-unrelated-histories", "", "Even if they have nothing in common")
+  .option("merge-base", "", "", "The commit to take for what both were made from")
+  .positional("commits", "The two commits")
+
+pub f run(setup: Setup, args: [string]): Task<Result<i32, GitError | FlagError | ProcessError>> {
+  let given = flags().parse(args)?
+  let names = given.rest()
+  if names.length() != 2 { Result::Err(GitError::Invalid { why: "it takes two commits" })? }
+  let repo = setup.open().await?
+  let commit = f(name: string): Task<Result<Oid, GitError>> = match revision::find(
+    repo,
+    name + "^0",
+  ).await? {
+    Option::Some(id) => id,
+    Option::None => Result::Err(GitError::Invalid { why: "${name} - not something we can merge" })?,
+  }
+  let (ours, theirs) = (commit(names[0]).await?, commit(names[1]).await?)
+  let own = given.get("merge-base")
+  let from = if own != "" {
+    [commit(own).await?]
+  } else {
+    merge::bases(repo, [ours], theirs).await?
+  }
+  if from.length() == 0 && !given.on("allow-unrelated-histories") {
+    Result::Err(GitError::Invalid { why: "refusing to merge unrelated histories" })?
+  }
+  let look = merge::look_of(repo.config, names[0].to_bytes(), names[1].to_bytes())?
+  let top = match repo.work_tree { Option::Some(top) => top, Option::None => "" }
+  let merged = merge::commits(repo, top, ours, theirs, look, from=Option::Some(from)).await?
+  let says = given.on("messages") || !merged.is_clean && !given.on("no-messages")
+  shown(merged, given.on("null"), given.on("name-only"), says)?.flush()?
+  if merged.is_clean { 0 } else { 1 }
+}
+
+f shown(
+  merged: Merged,
+  is_plain: boolean,
+  only_names: boolean,
+  says: boolean,
+): Result<Out, ProcessError> {
+  let end = if is_plain { b"\0" } else { b"\n" }
+  let name = f(path: bytes): bytes = if is_plain { path } else { text::quoted(path) }
+  let first = out::NOTHING.put(merged.tree.hex().to_bytes() + end)?
+  let none: Option<bytes> = Option::None
+  let listed = for { path, mode, id, stage } in merged.conflicts |{ out: first, last: none }| |s| {
+    out: if only_names {
+      if s.last == Option::Some(path) { s.out } else { s.out.put(name(path) + end)? }
+    } else {
+      s.out.put(
+        "${object::octal(mode).pad_start(6, "0")} ${id} ${stage}\t".to_bytes() + name(path) + end,
+      )?
+    },
+    last: Option::Some(path),
+  }
+  if !says {
+    listed.out
+  } else {
+    for one in merged.said |listed.out.put(end)?| |out| if is_plain {
+      let paths = for path in one.paths |b""| |all| all + path + b"\0"
+      out.put(
+        "${one.paths.length()}\0".to_bytes()
+          + paths
+          + one.kind.to_bytes()
+          + b"\0"
+          + one.text
+          + b"\n\0",
+      )?
+    } else {
+      out.put(one.text + b"\n")?
+    }
+  }
+}
