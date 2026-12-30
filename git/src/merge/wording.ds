@@ -321,3 +321,47 @@ f credit(repo: Repo, how: string, people: [Count], role: Role): Result<bytes, Gi
     })
   }
 }
+
+use root::src::config::{ Config }
+use root::src::fixture
+use root::src::oid::{ Hash }
+use os
+use root::src::repository
+
+test "says what's merged as git does" {
+  with let made = fixture::parted(Hash::Sha1).await? {
+    for args in [
+      ["tag", "-a", "-m", "The tag\n\nof easy", "T", "easy"],
+      ["update-ref", "refs/remotes/origin/dev", "left"],
+    ] { made.git(args).await? }
+    let repo = repository::find(made.path, Config { all: [] }).await?
+    let head = revision::resolve(repo, "main").await?
+    for (names, into) in [
+      (["left"], "main"),
+      (["left"], "topic"),
+      (["left", "right"], "main"),
+      (["left", "right", "easy"], "other"),
+      (["T"], "main"),
+      (["T", "easy"], "main"),
+      (["origin/dev"], "main"),
+      (["left~1"], "main"),
+      (["cross/one", "cross/two"], "HEAD"),
+    ] {
+      for most in [0, 1, 20] {
+        let parts = for name in names {
+          part(repo, name, revision::resolve(repo, name).await?).await?
+        }
+        let own = words(repo, head, parts, Look { into: into.to_bytes(), most }).await?
+        let input = for one in parts |b""| |all| all + "${one.id}\t\t".to_bytes() + one.said + b"\n"
+        let git = os::run(
+          "git",
+          ["fmt-merge-msg", "--log=${most}", "--into-name", into],
+          cwd=made.path,
+          env=fixture::ALWAYS,
+          input=input,
+        ).await?
+        assert(own == git.stdout, "${names.join(" ")} ${into} ${most}")
+      }
+    }
+  }
+}

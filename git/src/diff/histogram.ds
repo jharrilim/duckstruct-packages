@@ -162,3 +162,21 @@ f around(places: Places, old: [i32], new: [i32], part: Part, a: i32, b: i32): Ru
     any: true,
   }
 }
+
+test "goes by the rarest line that both have" {
+  let none = f(old: [i32], new: [i32]): Changed =
+    Changed { ours: for _ in old { true }, theirs: for _ in new { true } }
+  let marks = f(old: [i32], new: [i32]): (string, string) {
+    let shown = f(all: [boolean]): string =
+      (for one in all { if one { "x" } else { "." } }).join("")
+    let done = changed(old, new, none)
+    (shown(done.ours), shown(done.theirs))
+  }
+  assert(marks([], []) == ("", ""))
+  assert(marks([1, 2, 3], [1, 2, 3]) == ("...", "..."))
+  assert(marks([1, 2, 3], []) == ("xxx", ""))
+  assert(marks([1, 2, 3], [4, 5]) == ("xxx", "xx"))
+  assert(marks([1, 2, 3], [1, 4, 3]) == (".x.", ".x."))
+  // 5 is there only once, so what's around it counts, though there are more of the others.
+  assert(marks([1, 1, 5, 2], [5, 1, 1, 2]) == ("xx..", ".xx."))
+}

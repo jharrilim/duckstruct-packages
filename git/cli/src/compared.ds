@@ -1,7 +1,9 @@
 // For tests: what a command prints next to what git does.
 use file
 use git::error::{ io_if_there }
-use git::fixture::{ Fixture, GitFailed }
+use git::fixture::{ ALWAYS, Fixture, GitFailed }
+use os
+use os::{ Exit }
 use out::{ Out }
 use path
 use setup::{ Setup }
@@ -61,8 +63,17 @@ f logs(made: Fixture): Task<Result<string, GitFailed | ProcessError>> {
 }
 
 // Settings that have us be who git is in the tests, at the same time.
-pub f as_git(made: Fixture, settings: [string] = []): Setup =
-  setup_for(made, ["user.name=A Goose", "user.email=goose@example.com"] + settings)
+pub f as_git(made: Fixture, settings: [string] = []): Setup = setup_for(
+  made,
+  [
+    "user.name=A Goose",
+    "user.email=goose@example.com",
+    "author.name=A Duck",
+    "author.email=duck@example.com",
+    "commit.gpgSign=false",
+  ]
+    + settings,
+)
 
 // The first line that's different.
 pub f unlike(one: string, other: string): string {
@@ -110,4 +121,128 @@ pub f same_after(
     same(ours, theirs, [args], run).await?
   }
   true
+}
+
+// Does each of `steps` in two repositories that are the same: a command by `run` in the first and by git in the other,
+// what's after `!` by git in both, and `>name text` writes a file in both. The status has to be the same, and so do what's
+// there then and what's printed, if `run` gives that. Commits don't have the same ids, as they're made at other times: so
+// they're called what they are.
+pub f played(
+  ours: Fixture,
+  theirs: Fixture,
+  steps: [string],
+  run: f([string]): Task<Result<(i32, Option<string>), Error>>,
+): Task<Result<boolean, GitFailed | ProcessError | FileError>> {
+  for (i, text) in steps.enumerate() {
+    let step = "${i}: ${text}"
+    let args = words_of(if text.starts_with("!") { text.slice(1) } else { text })
+    if text.starts_with("!") {
+      for made in [ours, theirs] {
+        // (What has conflicts is an error.)
+        made.git(args).await
+      }
+    } else if text.starts_with(">") {
+      let space = text.index_of(" ")
+      for made in [ours, theirs] {
+        let path = "${made.path}/${text.slice(1, space)}"
+        file::make_folder(path::parent(path)).await?
+        file::write(path, text.slice(space + 1).replace("\\n", "\n") + "\n").await?
+      }
+    } else {
+      let (status, said, wrong) = match run(args).await {
+        Result::Ok((status, said)) => (status, said, ""),
+        Result::Err(error) => (128, Option::None, error.message()),
+      }
+      let git = os::run("git", args, cwd=theirs.path, env=ALWAYS).await?
+      let its = match git.exit {
+        Exit::Success => 0,
+        Exit::Code { code } => code as i32,
+        _ => -1,
+      }
+      assert(
+        status == its,
+        "${step}: ${status}, and git's is ${its} ${wrong}${git.stderr.to_text_lossy()}",
+      )
+      match said {
+        Option::Some(printed) => assert(
+          unlike(named(ours, printed).await?, named(theirs, git.stdout.to_text_lossy()).await?)
+            == "",
+          step,
+        ),
+        Option::None => {},
+      }
+    }
+    assert(unlike(whole(ours).await?, whole(theirs).await?) == "", step)
+  }
+  true
+}
+
+// `a 'b c' d` is three.
+f words_of(text: string): [string] = (for (i, part) in text.split("'").enumerate() {
+  if i % 2 == 1 { [part] } else { for word in part.split(" ") where word != "" { word } }
+}).flatten()
+
+let KEPT_IN = [
+  "MERGE_HEAD",
+  "MERGE_MSG",
+  "MERGE_MODE",
+  "SQUASH_MSG",
+  "CHERRY_PICK_HEAD",
+  "REVERT_HEAD",
+  "ORIG_HEAD",
+  "sequencer/head",
+  "sequencer/todo",
+  "sequencer/opts",
+  "rebase-merge/done",
+  "rebase-merge/git-rebase-todo",
+  "rebase-merge/head-name",
+  "rebase-merge/message",
+  "rebase-merge/onto",
+  "rebase-merge/rewritten-list",
+  "rebase-merge/stopped-sha",
+]
+
+// All there is in a repository.
+f whole(made: Fixture): Task<Result<string, GitFailed | ProcessError | FileError>> {
+  let nothing: [string] = []
+  let files = for name in KEPT_IN |nothing| |all| {
+    let path = "${made.path}/.git/${name}"
+    if file::exists(path).await { all + [name, file::read(path).await?] } else { all }
+  }
+  let refs = made.git(["for-each-ref", "--format=%(refname) %(objectname)"]).await?
+  let logs = for name in ["HEAD", "main", "stash"] {
+    match made.git(["log", "-g", "--format=%H %gd %gs", name, "--"]).await {
+      Result::Ok(text) => text,
+      Result::Err(_) => "",
+    }
+  }
+  let index = made.git(["ls-files", "-s"]).await?
+  let status = made.git(["status", "--porcelain=v2", "--branch", "-uall"]).await?
+  let changes = made.git(["diff"]).await?
+  let commits = made.git(["log", "--all", "--reflog", "--format=%P%n%an <%ae>%n%T%n%B%x01"]).await?
+  // (Git may have made one twice, at the same time: that's one commit.)
+  let commits = commits.split("\u{1}\n")
+  let all = refs + logs.join("") + index + status + changes + files.join("\n")
+  let commits = named(made, commits.join("\u{1}")).await?.split("\u{1}").distinct().sort()
+  named(made, all).await? + commits.join("\n")
+}
+
+// `text`, with commits by what they are: their tree, and how what's said of them begins.
+f named(made: Fixture, text: string): Task<Result<string, GitFailed | ProcessError>> {
+  // (One that's gone can't be looked up.)
+  let kept = for line in text.split("\n") {
+    if line.starts_with("Dropped ") {
+      line.slice(0, line.index_of(" ("))
+    } else if line.starts_with("Created autostash: ") {
+      "Created autostash"
+    } else {
+      line
+    }
+  }
+  let all = made.git(["log", "--all", "--reflog", "--format=%H %h %T %s"]).await?
+  for line in all.lines() |kept.join("\n")| |text| {
+    let parts = line.split(" ")
+    let name = "<${parts[2].slice(0, 6)} ${parts[3]}>"
+    text.replace(parts[0], name).replace(parts[1], name)
+  }
 }

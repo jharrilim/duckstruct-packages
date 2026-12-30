@@ -323,3 +323,64 @@ f has_return(lines: [bytes], i: i32): i32 {
   else if lines[i].ends_with(b"\r\n") { 1 }
   else { 0 }
 }
+
+use file
+use root::src::fixture
+use root::src::fixture::{ Dice }
+use root::src::oid::{ Hash }
+use os
+use os::{ Exit }
+
+// Some lines of a few kinds, and the same with some of them changed.
+f thrown(dice: Dice): (string, Dice) {
+  let (count, dice) = dice.throw(14)
+  let made = for _ in 0..count |{ text: "", dice }| |s| {
+    let (line, dice) = s.dice.throw(9)
+    let text = if line == 0 { "\n" } else if line == 1 { "}\n" } else { "line ${line}\n" }
+    { text: s.text + text, dice }
+  }
+  let (is_open, dice) = made.dice.throw(6)
+  (if is_open == 0 { made.text + "end" } else { made.text }, dice)
+}
+
+f altered(text: string, dice: Dice): (string, Dice) {
+  let done = for own in lines::split(text.to_bytes()) |{ text: "", dice }| |s| {
+    let line = own.to_text_lossy()
+    let (what, dice) = s.dice.throw(8)
+    let line = match what { 0 => "", 1 => "new\n", 2 => line + "more\n", _ => line }
+    { text: s.text + line, dice }
+  }
+  (done.text, done.dice)
+}
+
+test "merges texts as git does" {
+  with let made = fixture::empty(Hash::Sha1).await? {
+    let ways = [
+      ([], Look { ...Look {}, joins_empty: true }),
+      (["--diff3"], Look { ...Look {}, joins_empty: true, style: Style::Base }),
+      (["--zdiff3"], Look { ...Look {}, joins_empty: true, style: Style::Zealous }),
+      (["--ours"], Look { ...Look {}, joins_empty: true, favor: Favor::Ours }),
+      (["--theirs"], Look { ...Look {}, joins_empty: true, favor: Favor::Theirs }),
+      (["--union"], Look { ...Look {}, joins_empty: true, favor: Favor::Both }),
+      (["--marker-size=3"], Look { ...Look {}, joins_empty: true, marker: 3 }),
+    ]
+    let names = Names { ours: b"ours", base: b"base", theirs: b"theirs" }
+    for round in 0..60 |Dice { seed: 7i64 }| |dice| {
+      let (base, dice) = thrown(dice)
+      let (ours, dice) = altered(base, dice)
+      let (theirs, dice) = altered(base, dice)
+      for (name, text) in [("ours", ours), ("base", base), ("theirs", theirs)] {
+        file::write("${made.path}/${name}", text).await?
+      }
+      for (flags, look) in ways {
+        let own =
+          merge(base.to_bytes(), ours.to_bytes(), theirs.to_bytes(), Look { ...look, names })
+        let args = ["merge-file", "-p"] + flags + ["ours", "base", "theirs"]
+        let git = os::run("git", args, cwd=made.path, env=fixture::ALWAYS).await?
+        let conflicts = match git.exit { Exit::Code { code } => code as i32, _ => 0 }
+        assert(own.text == git.stdout && own.conflicts == conflicts, "${round} ${flags.join(" ")}")
+      }
+      dice
+    }
+  }
+}

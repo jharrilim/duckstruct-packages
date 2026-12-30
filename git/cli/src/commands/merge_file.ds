@@ -75,3 +75,44 @@ pub f run(setup: Setup, args: [string]): Task<Result<i32, GitError | FlagError |
     },
   }
 }
+
+use file
+use git::fixture
+use git::oid::{ Hash }
+use root::src::compared
+
+test "writes what git does" {
+  with let ours = fixture::empty(Hash::Sha1).await? {
+    with let theirs = fixture::empty(Hash::Sha1).await? {
+      let setup = compared::as_git(ours, ["merge.conflictStyle=diff3"])
+      let flags = ["-c", "merge.conflictStyle=diff3"]
+      let texts = [
+        ("a", "1\nours\n3\n"),
+        ("b", "1\n2\n3\n"),
+        ("c", "1\ntheirs\n3\nfour"),
+        ("d", "\0"),
+      ]
+      for args in [
+        ["a", "b", "c"],
+        ["-q", "--ours", "a", "b", "c"],
+        ["-L", "one", "-L", "two", "--marker-size=20", "a", "b", "c"],
+        ["--zdiff3", "a", "b", "b"],
+        ["-q", "a", "b", "d"],
+      ] {
+        for made in [ours, theirs] {
+          for (name, text) in texts { file::write("${made.path}/${name}", text).await? }
+        }
+        // (Names are from where we are.)
+        let status = run(setup, for arg in args {
+          if texts.any(f(one) = one.0 == arg) { "${ours.path}/${arg}" } else { arg }
+        }).await?
+        let git = compared::tried(theirs, [], flags + ["merge-file"] + args).await
+        assert((status == 0) == git.0, args.join(" "))
+        let read = f(made: fixture::Fixture) =
+          file::read(made.path + "/a").await?.replace(made.path + "/", "")
+        assert(read(ours).await? == read(theirs).await?, args.join(" "))
+      }
+      assert(run(setup, ["a", "b"]).await is Result::Err)
+    }
+  }
+}

@@ -28,6 +28,16 @@ pub f way(repo: Repo, from: Oid, to: Oid): Task<Result<Way, GitError>> {
   }
 }
 
+// What FETCH_HEAD calls the first of those that were fetched to be merged, as in `branch 'main' of` an address.
+pub f said(repo: Repo): Task<Result<bytes, GitError>> =
+  match io_if_there(file::read_bytes(repo.folder + "/FETCH_HEAD").await)? {
+    Option::None => b"",
+    Option::Some(data) => for line in text::lines(data) |b""| |found| {
+      let parts = line.split(b"\t")
+      if found.length() == 0 && parts.length() > 2 && parts[1] == b"" { parts[2] } else { found }
+    },
+  }
+
 // The commits that were fetched to be merged, as FETCH_HEAD says.
 pub f fetched(repo: Repo): Task<Result<[Oid], GitError>> =
   match io_if_there(file::read_bytes(repo.folder + "/FETCH_HEAD").await)? {

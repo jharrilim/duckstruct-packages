@@ -271,3 +271,88 @@ pub f branched(hash: Hash): Task<Result<Fixture, GitFailed | ProcessError | File
   ] { made.git(args).await? }
   made
 }
+
+// One whose branches have gone apart, all from `base`: `left` and `right` have conflicts with each other, and one renamed a
+// folder that the other added to. `right` took away a file that `main` changed. `easy` has nothing to do with any of them,
+// and `again` has a change that's in `right`, too. `cross/one` and `cross/two` have merged each other's beginnings.
+pub f parted(hash: Hash): Task<Result<Fixture, GitFailed | ProcessError | FileError>> {
+  let made = empty(hash).await?
+  let write = f(name: string, content: string) {
+    let path = made.path + "/" + name
+    file::make_folder(path::parent(path)).await?
+    file::write(path, content).await?
+  }
+  let numbers = f(changed: [i32], to: string): string = (for i in 1..=40 {
+    if changed.contains(i) { "${to} ${i}\n" } else { "${i}\n" }
+  }).join("")
+  let save = f(message: string) {
+    made.git(["add", "--all"]).await?
+    made.git(["commit", "-q", "-m", message]).await?
+  }
+  let on = f(branch: string, from: string) = made.git(["checkout", "-q", "-b", branch, from]).await?
+  for name in ["src/a", "src/b", "src/deep/c", "docs/x", "gone"] {
+    write(name, "${name}\none\ntwo\nthree\nfour\nfive\n").await?
+  }
+  write("numbers", numbers([], "")).await?
+  write("both", "one\ntwo\nthree\n").await?
+  write("data", "\0").await?
+  write("news.log", "first\n").await?
+  write(".gitattributes", "*.log merge=union\n").await?
+  save("Base").await?
+  made.git(["tag", "base"]).await?
+
+  write("numbers", numbers([10], "main")).await?
+  write("gone", "gone\none\n2\nthree\nfour\nfive\n").await?
+  save("On main").await?
+
+  on("left", "base").await?
+  made.git(["mv", "src", "lib"]).await?
+  save("Move src").await?
+  write("numbers", numbers([3], "left")).await?
+  write("news.log", "first\nleft\n").await?
+  save("Left\n\nwith a body").await?
+  write("both", "one\nzwei\nthree\n").await?
+  write("data", "left\0").await?
+  save("Left again").await?
+
+  on("right", "base").await?
+  write("numbers", numbers([30], "right")).await?
+  write("news.log", "first\nright\n").await?
+  save("Right").await?
+  write("src/new", "new\n").await?
+  write("src/b", "src/b\none\ntwo\n3\nfour\nfive\n").await?
+  write("both", "one\ndeux\nthree\n").await?
+  write("data", "right\0").await?
+  save("Right again").await?
+  made.git(["rm", "-q", "gone"]).await?
+  save("Without gone").await?
+
+  on("easy", "base").await?
+  write("easy", "easy\n").await?
+  save("Easy").await?
+  write("docs/x", "docs/x\n1\ntwo\nthree\nfour\nfive\n").await?
+  save("Easy docs").await?
+
+  on("again", "base").await?
+  write("again", "again\n").await?
+  save("Again").await?
+  write("numbers", numbers([30], "right")).await?
+  write("news.log", "first\nright\n").await?
+  save("The same as right").await?
+  write("last", "last\n").await?
+  save("Last").await?
+
+  for (name, line) in [("one", 20), ("two", 36)] {
+    on("cross/" + name, "base").await?
+    write("numbers", numbers([line], name)).await?
+    save("Cross ${name}").await?
+    made.git(["tag", name]).await?
+  }
+  made.git(["merge", "-q", "--no-edit", "one"]).await?
+  made.git(["checkout", "-q", "cross/one"]).await?
+  made.git(["merge", "-q", "--no-edit", "two"]).await?
+  write("both", "eins\ntwo\nthree\n").await?
+  save("Cross both").await?
+  made.git(["checkout", "-q", "main"]).await?
+  made
+}

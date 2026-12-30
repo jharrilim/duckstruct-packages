@@ -97,9 +97,12 @@ pub f done(
       match one(repo, rest.slice(1), say).await? {
         Option::Some(own) => {
           let out = out.flush()?
-          let status = go(setup, ["-b", rest[0], own.base.hex()]).await?
+          let status = match go(setup, ["-b", rest[0], own.base.hex()]).await {
+            Result::Ok(status) => status,
+            Result::Err(error) => { say("fatal: ${error.message()}"); 1 },
+          }
           if status != 0 {
-            (status, out)
+            (1, out)
           } else {
             let (status, out) = applied(setup, own, true, false, say, out).await?
             if status == 0 && own.at is Option::Some {
@@ -452,5 +455,109 @@ f show(
         (0, out.put(diff::text_of(setup, look + ids).await?)?)
       }
     },
+  }
+}
+
+use file
+use git::fixture
+use git::oid::{ Hash }
+use root::src::compared
+
+test "puts things aside, and brings them back, as git does" {
+  let steps = [
+    "stash",
+    "stash list",
+    "stash show",
+    "stash pop",
+    ">numbers mine",
+    "stash",
+    "stash list",
+    "stash show",
+    "stash show -p",
+    "stash pop",
+    "!add numbers",
+    ">numbers more",
+    ">new new",
+    "stash push -m words",
+    "stash apply",
+    "!reset -q --hard",
+    "stash apply --index",
+    "!reset -q --hard",
+    "stash pop --index",
+    "stash -u",
+    "stash show -u",
+    "stash show --only-untracked",
+    ">new other",
+    "stash pop",
+    "!clean -fq",
+    "stash pop -q",
+    "stash push numbers",
+    "stash push -k",
+    "stash drop",
+    "stash drop stash@{3}",
+    "stash drop 0",
+    "!reset -q --hard",
+    ">docs/x mine",
+    ">both mine",
+    "!add both",
+    "stash push -S",
+    "stash list",
+    "stash push -- docs",
+    "stash list",
+    "stash clear",
+    "!reset -q --hard",
+    // With a conflict.
+    ">numbers mine",
+    "stash",
+    "!checkout -q left",
+    ">both mine",
+    "stash pop",
+    "!reset -q --hard",
+    "!checkout -q main",
+    ">both mine",
+    "stash",
+    "!checkout -q left",
+    "stash pop",
+    "!reset -q --hard",
+    "stash apply 1",
+    "!reset -q --hard",
+    "stash branch topic",
+    "stash branch topic",
+    "stash list",
+    "stash show",
+    "stash none",
+    "stash push -- none",
+    "stash pop 7",
+    "!checkout -q --orphan alone",
+    "stash",
+  ]
+  with let ours = fixture::parted(Hash::Sha1).await? {
+    with let theirs = fixture::parted(Hash::Sha1).await? {
+      let setup = compared::as_git(ours)
+      let run = f(args: [string]): Task<Result<(i32, Option<string>), Error>> {
+        let (status, out) = done(setup, args.slice(1), f(_: string) {}, out=out::KEPT).await?
+        (status, Option::Some(out.held.to_text_lossy()))
+      }
+      compared::played(ours, theirs, steps, run).await?
+    }
+  }
+}
+
+// (Git 2.43 can't do this itself.)
+test "puts things aside with ids of the other hash, too" {
+  with let made = fixture::parted(Hash::Sha256).await? {
+    let setup = compared::as_git(made)
+    let run = f(args: [string]) =
+      done(setup, args, f(_: string) {}, out=out::KEPT).await?.1.held.to_text_lossy()
+    let status = f() = made.git(["status", "--porcelain"]).await?
+    file::write(made.path + "/numbers", "mine\n").await?
+    file::write(made.path + "/both", "mine\n").await?
+    made.git(["add", "both"]).await?
+    let before = status().await?
+    assert(run([]).await?.starts_with("Saved working directory") && status().await? == "")
+    assert(run(["list"]).await?.starts_with("stash@{0}: WIP on main: "))
+    run(["pop", "--index"]).await?
+    assert(status().await? == before && run(["list"]).await? == "")
+    made.git(["fsck", "--strict", "--no-dangling"]).await?
   }
 }

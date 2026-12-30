@@ -11,6 +11,7 @@ use git::oid::{ Oid }
 use git::repository::{ Repo }
 use git::revision
 use git::text
+use os
 use root::src::out
 use root::src::out::{ Out }
 use root::src::setup::{ Setup }
@@ -29,6 +30,17 @@ pub f flags(): Flags = Flags::new(
   .positional("commits", "The two commits")
 
 pub f run(setup: Setup, args: [string]): Task<Result<i32, GitError | FlagError | ProcessError>> {
+  let (status, out) = done(setup, args).await?
+  out.flush()?
+  status
+}
+
+// It gives the status to end with, and what to print.
+f done(
+  setup: Setup,
+  args: [string],
+  out: Out = out::NOTHING,
+): Task<Result<(i32, Out), GitError | FlagError | ProcessError>> {
   let given = flags().parse(args)?
   let names = given.rest()
   if names.length() != 2 { Result::Err(GitError::Invalid { why: "it takes two commits" })? }
@@ -62,8 +74,8 @@ pub f run(setup: Setup, args: [string]): Task<Result<i32, GitError | FlagError |
     }).await?
   }
   let says = given.on("messages") || !merged.is_clean && !given.on("no-messages")
-  shown(merged, given.on("null"), given.on("name-only"), says)?.flush()?
-  if merged.is_clean { 0 } else { 1 }
+  let status = if merged.is_clean { 0 } else { 1 }
+  (status, shown(merged, given.on("null"), given.on("name-only"), says, out)?)
 }
 
 f shown(
@@ -71,10 +83,11 @@ f shown(
   is_plain: boolean,
   only_names: boolean,
   says: boolean,
+  out: Out,
 ): Result<Out, ProcessError> {
   let end = if is_plain { b"\0" } else { b"\n" }
   let name = f(path: bytes): bytes = if is_plain { path } else { text::quoted(path) }
-  let first = out::NOTHING.put(merged.tree.hex().to_bytes() + end)?
+  let first = out.put(merged.tree.hex().to_bytes() + end)?
   let none: Option<bytes> = Option::None
   let listed = for { path, mode, id, stage } in merged.conflicts |{ out: first, last: none }| |s| {
     out: if only_names {
@@ -103,5 +116,47 @@ f shown(
       out.put(one.text + b"\n")?
     }
     all.put(trees::by_hand(merged.submodules))?
+  }
+}
+
+use git::fixture
+use git::oid::{ Hash }
+use root::src::compared
+
+test "merges any two branches as git does" {
+  for hash in [Hash::Sha1, Hash::Sha256] {
+    with let made = fixture::parted(hash).await? {
+      let names = ["main", "left", "right", "easy", "again", "cross/one", "cross/two"]
+      for settings in [[], ["merge.conflictStyle=diff3", "merge.directoryRenames=true"]] {
+        let setup = compared::setup_for(made, settings)
+        let flags = (for one in settings { ["-c", one] }).flatten()
+        for one in names {
+          for other in names {
+            for more in [[], ["-z"], ["--name-only", "--messages"]] {
+              let args = more + [one, other]
+              let (status, out) = done(setup, args, out=out::KEPT).await?
+              let git = os::run(
+                "git",
+                flags + ["merge-tree", "--write-tree"] + args,
+                cwd=made.path,
+                env=fixture::ALWAYS,
+              ).await?
+              let shown = (settings + args).join(" ")
+              assert((status == 0) == git.ok(), shown)
+              assert(
+                compared::unlike(out.held.to_text_lossy(), git.stdout.to_text_lossy()) == "",
+                shown,
+              )
+            }
+          }
+        }
+        let args = ["--merge-base", "base", "left", "right"]
+        let (_, out) = done(setup, args, out=out::KEPT).await?
+        let git =
+          os::run("git", flags + ["merge-tree"] + args, cwd=made.path, env=fixture::ALWAYS).await?
+        assert(out.held == git.stdout)
+        assert(done(setup, ["main", "none"]).await is Result::Err)
+      }
+    }
   }
 }

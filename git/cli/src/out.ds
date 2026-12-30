@@ -25,7 +25,9 @@ impl Out {
   f line(self, text: string): Result<Out, ProcessError> = self.put((text + "\n").to_bytes())?
 
   // Writes what's left. Someone may be waiting for it.
-  f flush(self): Result<Out, ProcessError> {
+  f flush(self): Result<Out, ProcessError> = if self.is_kept {
+    self
+  } else {
     if self.held.length() > 0 { os::stdout().write_bytes(self.held)? }
     NOTHING
   }

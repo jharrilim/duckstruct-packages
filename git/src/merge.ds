@@ -128,3 +128,40 @@ pub f look_of(config: Config, ours: bytes, theirs: bytes): Result<Look, GitError
     renormalizes: config.is_on("merge.renormalize", false),
   }
 }
+
+use fixture
+use object
+use oid::{ Hash }
+use os
+use repository
+
+// Where the files are the same in both, or have to be decided on, git says the same, too: see the command `merge-tree`.
+test "merges commits as git does, from all that they were made from" {
+  for hash in [Hash::Sha1, Hash::Sha256] {
+    with let made = fixture::parted(hash).await? {
+      let repo = repository::find(made.path, Config { all: [] }).await?
+      for (one, other) in [
+        ("left", "right"),
+        ("right", "left"),
+        ("main", "right"),
+        ("cross/one", "cross/two"),
+        ("cross/two", "cross/one"),
+        ("easy", "left"),
+      ] {
+        let ids = for name in [one, other] { revision::resolve(repo, name).await? }
+        let look = look_of(repo.config, one.to_bytes(), other.to_bytes())?
+        let done = commits(repo, made.path, ids[0], ids[1], look).await?
+        let shown = for entry in done.conflicts {
+          "${object::octal(entry.mode)} ${entry.id} ${entry.stage}\t${entry.path.to_text_lossy()}\n"
+        }
+        let git = os::run(
+          "git",
+          ["merge-tree", "--write-tree", "--no-messages", one, other],
+          cwd=made.path,
+          env=fixture::ALWAYS,
+        ).await?
+        assert(git.ok() == done.is_clean && git.text() == "${done.tree}\n${shown.join("")}", one)
+      }
+    }
+  }
+}

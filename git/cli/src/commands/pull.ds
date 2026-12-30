@@ -571,6 +571,10 @@ test "goes on to what was fetched, and says it as git does" {
                 let lines = for line in ran.stderr
                   .to_text_lossy()
                   .split("\n") where !line.starts_with("POST ") { line }
+                // (What moves the commits prints this itself.)
+                let printed = for line in ran.stdout
+                  .to_text_lossy()
+                  .split("\n") where !line.starts_with("Current branch ") { line }
                 let status = match ran.exit {
                   Exit::Success => 0,
                   Exit::Code { code } => code as i32,
@@ -578,13 +582,67 @@ test "goes on to what was fetched, and says it as git does" {
                 }
                 assert(
                   (own.0, own.1, plain(said.get()))
-                    == (status, ran.stdout.to_text_lossy(), plain(lines.join("\n"))),
+                    == (status, printed.join("\n"), plain(lines.join("\n"))),
                   step,
                 )
                 assert(compared::unlike(state(ours).await?, state(theirs).await?) == "", step)
               }
             }
           }
+        }
+      }
+    }
+  }
+}
+
+test "merges what was fetched, or moves our commits after it, as git does" {
+  with let there = fixture::parted(Hash::Sha1).await? {
+    with let server = served::serve(there.path, Manner {}).await? {
+      with let ours = fixture::parted(Hash::Sha1).await? {
+        with let theirs = fixture::parted(Hash::Sha1).await? {
+          for made in [ours, theirs] {
+            made.git(["remote", "add", "origin", "${server.address}/.git"]).await?
+          }
+          let setup = compared::as_git(ours)
+          let run = f(args: [string]): Task<Result<(i32, Option<string>), Error>> {
+            let (status, _) = done(setup, args.slice(1), f(_: string) {}, out=out::KEPT).await?
+            (status, Option::None)
+          }
+          let steps = [
+            "!config core.editor true",
+            "pull origin easy",
+            "pull origin left",
+            "!reset -q --hard HEAD~1",
+            "pull --no-rebase origin left",
+            "!reset -q --hard HEAD~1",
+            "pull --no-rebase --no-edit origin left",
+            "!reset -q --hard HEAD~1",
+            "pull --rebase origin again",
+            "pull --no-rebase origin right",
+            "!merge --abort",
+            "pull --rebase origin right",
+            "!rebase --abort",
+            "!config pull.rebase true",
+            "pull origin left",
+            "!config branch.main.rebase false",
+            "pull --squash origin again",
+            "!config remote.origin.fetch +refs/heads/*:refs/remotes/origin/*",
+            "!config branch.main.remote origin",
+            "!config branch.main.merge refs/heads/left",
+            "pull",
+            ">numbers mine",
+            "pull --autostash origin cross/one",
+            "pull --rebase --autostash origin cross/two",
+            "pull --rebase origin easy",
+            "pull -Xours origin right",
+            "!reset -q --hard",
+            "pull -s ours origin right",
+            "pull --no-ff origin base",
+            "pull --ff-only origin cross/two",
+            "pull --no-commit origin again",
+            "pull origin easy",
+          ]
+          compared::played(ours, theirs, steps, run).await?
         }
       }
     }

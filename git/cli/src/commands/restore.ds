@@ -112,3 +112,28 @@ test "brings back files as git does" {
     }
   }
 }
+
+test "merges conflicts again as git does" {
+  for hash in [Hash::Sha1, Hash::Sha256] {
+    let steps = [
+      "!checkout -q left",
+      "!merge right",
+      ">both solved",
+      "restore -m both",
+      ">both solved",
+      "restore --conflict=diff3 both",
+      "restore -m data numbers",
+      "restore -m .",
+      "restore -m --staged both",
+      "restore -m -s HEAD both",
+    ]
+    with let ours = fixture::parted(hash).await? {
+      with let theirs = fixture::parted(hash).await? {
+        let setup = compared::as_git(ours)
+        let run = f(args: [string]): Task<Result<(i32, Option<string>), Error>> =
+          (run(setup, args.slice(1)).await?, Option::None)
+        compared::played(ours, theirs, steps, run).await?
+      }
+    }
+  }
+}

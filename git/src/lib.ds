@@ -73,7 +73,20 @@ use hooks
 use ignore
 use index
 use index::{ Index }
+use join
+use join::{ Joined }
 use mailmap
+use merge
+use merge::contents
+use merge::hashed
+use merge::landing
+use merge::renames
+use merge::sides
+use merge::simple
+use merge::texts
+use merge::trees
+use merge::wording
+use merge::wording::{ Part }
 use message
 use move
 use names
@@ -205,11 +218,14 @@ impl Repository {
     (Repository { repo: done.repo }, done.refs)
   }
 
-  // Fetches, and has the branch we're on, and the files, go on to what that is for: what the settings say the branch follows,
-  // or the one thing that `specs` name. It gives the repository as it is after, and the commit we're at. It's an error if
-  // there are commits on both sides, as it can't merge yet, or if a file that's been changed is in the way. `from` is as for
-  // `fetch`, but for the one that the branch follows if it isn't given.
-  f pull(self, from: string = "", specs: [string] = []): Task<Result<(Repository, Oid), GitError>> {
+  // Fetches, and merges what that is for into the branch we're on: what the settings say the branch follows, or the one
+  // thing that `specs` name. It gives the repository as it is after, and what came of it, as `merge` has it. `from` is as
+  // for `fetch`, but for the one that the branch follows if it isn't given.
+  f pull(
+    self,
+    from: string = "",
+    specs: [string] = [],
+  ): Task<Result<(Repository, Joined), GitError>> {
     let top = top_of(self.repo)?
     let name = if from == "" { remote::usual(self.repo).await? } else { from }
     let order = Order {
@@ -223,24 +239,27 @@ impl Repository {
       fail(GitError::Invalid { why: "there are ${all.length()} commits to go on to, not one" })?
     }
     let on = head::find(repo).await?
-    let way = match on.commit {
-      Option::Some(id) => forward::way(repo, id, all[0]).await?,
-      Option::None => Way::On,
-    }
-    if way is Way::Apart {
-      fail(GitError::Unsupported { what: "merging branches that have gone apart" })?
-    }
-    if way is Way::On {
-      reset::remember(repo, on, "pull: updating ORIG_HEAD").await?
-      let why = if on.commit is Option::Some { "pull: Fast-forward" } else { "initial pull" }
-      let { refused } = forward::go(repo, top, on, all[0], why).await?
+    if on.commit is Option::None {
+      let { refused } = forward::go(repo, top, on, all[0], "initial pull").await?
       if refused != checkout::NOTHING { fail(GitError::WouldLose { paths: refused.paths() })? }
+      (Repository { repo }, Joined { commit: all[0], conflicts: [] })
+    } else {
+      let part = Part { id: all[0], said: forward::said(repo).await? }
+      let done = join::join(repo, top, all[0], part, all[0].hex(), "", "pull").await?
+      (Repository { repo }, done)
     }
-    let now = match on.commit {
-      Option::Some(id) => if way is Way::On { all[0] } else { id },
-      Option::None => all[0],
-    }
-    (Repository { repo }, now)
+  }
+
+  // Merges what `name` leads to into the branch we're on, as git does. If that has nothing of its own, it only goes on to
+  // it. It gives where the branch is then, and the files that have conflicts: with any, the branch is where it was. Once
+  // they're solved and added, `make_commit` ends the merge. If it would lose what's been changed, it's a
+  // `GitError::WouldLose`, and nothing is done.
+  f merge(self, name: string, message: string = ""): Task<Result<Joined, GitError>> {
+    let top = top_of(self.repo)?
+    let id = self.resolve(name).await?
+    let part = wording::part(self.repo, name, id).await?
+    let theirs = peeled(self.repo, id, Kind::Commit).await?
+    join::join(self.repo, top, theirs, part, name, message, "merge ${name}").await?
   }
 
   // Sends another repository what it's missing, and has its refs lead to that. `specs` are as git has them: `main`,
@@ -397,24 +416,32 @@ impl Repository {
       message: message.to_bytes(),
     }).await?
 
-  // Makes a commit of what's in the index, has the branch that's checked out go to it, and gives its id. No hooks are
-  // run. It's an error if there's nothing new to commit, or a merge isn't done yet.
+  // Makes a commit of what's in the index, has the branch that's checked out go to it, and gives its id. If there's a merge
+  // under way, it's that merge. No hooks are run. It's an error if there's nothing new to commit, or there are conflicts.
   f make_commit(self, message: string): Task<Result<Oid, GitError>> {
     let head = head::find(self.repo).await?
-    if !(head::under(self.repo).await is Under::Nothing) {
-      fail(GitError::Invalid { why: "a merge or a cherry-pick isn't done yet" })?
+    let under = head::under(self.repo).await
+    if under is Under::Pick {
+      fail(GitError::Invalid { why: "a cherry-pick isn't done yet" })?
+    }
+    let more = for id in head::merged(self.repo).await? {
+      peeled(self.repo, id, Kind::Commit).await?
     }
     let tree = self.write_tree().await?
-    if status::head_tree(self.repo).await? == Option::Some(tree) {
+    if more.length() == 0 && status::head_tree(self.repo).await? == Option::Some(tree) {
       fail(GitError::Invalid { why: "there's nothing new to commit" })?
     }
     let (parents, start) = match head.commit {
-      Option::Some(id) => ([id], "commit"),
+      Option::Some(id) => (
+        [id] + more,
+        if more.length() > 0 { "commit (merge)" } else { "commit" },
+      ),
       Option::None => ([], "commit (initial)"),
     }
     let id = self.commit_tree(tree, parents, message).await?
     let subject = message.trim().split("\n")[0]
     head::advance(self.repo, head, id, "${start}: ${subject}").await?
+    if more.length() > 0 { landing::forget(self.repo).await? }
     id
   }
 
@@ -709,6 +736,62 @@ test "a repository's branches go where they're told" {
   }
 }
 
+test "a repository can merge, and says what has conflicts" {
+  for hash in [Hash::Sha1, Hash::Sha256] {
+    with let made = fixture::branched(hash).await? {
+      made.git(["checkout", "-q", "-f", "main"]).await?
+      let repo = Repository::open(made.path).await?
+      let git = f(args: [string]) = made.git(args).await?.trim()
+      let main = repo.resolve("main").await?
+      repo.make_branch("own").await?
+      repo.checkout("own").await?
+      file::write(made.path + "/own.txt", "own\n").await?
+      repo.add().await?
+      let own = repo.make_commit("Own").await?
+      repo.checkout("main").await?
+      // Going on, and being there already.
+      assert(repo.merge("own").await? == Joined { commit: own, conflicts: [] })
+      assert(repo.merge("own").await? == Joined { commit: own, conflicts: [] })
+      assert(git(["log", "-g", "-1", "--format=%gs"]).await? == "merge own: Fast-forward")
+      repo.reset("HEAD~1", hard=true).await?
+      file::write(made.path + "/more.txt", "more\n").await?
+      repo.add().await?
+      let more = repo.make_commit("More").await?
+      let done = repo.merge("own").await?
+      assert(done.conflicts == [] && done.commit == repo.resolve("main").await?)
+      assert(git(["log", "-1", "--format=%P %B"]).await? == "${more} ${own} Merge branch 'own'")
+      assert(repo.status().await?.rows == [])
+
+      repo.make_branch("other", from=main.hex()).await?
+      repo.checkout("other").await?
+      file::write(made.path + "/own.txt", "other\n").await?
+      assert(match repo.merge("main").await {
+        Result::Err(GitError::WouldLose { paths }) => paths == [b"own.txt"],
+        _ => false,
+      })
+      repo.add().await?
+      let other = repo.make_commit("Other").await?
+      assert(repo.merge("main").await? == Joined { commit: other, conflicts: [b"own.txt"] })
+      assert(
+        file::read(made.path + "/own.txt").await?
+          == "<<<<<<< HEAD\nother\n=======\nown\n>>>>>>> main\n",
+      )
+      assert(
+        repo.make_commit("Both").await is Result::Err && repo.merge("main").await is Result::Err,
+      )
+      file::write(made.path + "/own.txt", "both\n").await?
+      repo.add().await?
+      repo.make_commit("Both").await?
+      assert(git(["log", "-1", "--format=%P %s"]).await? == "${other} ${done.commit} Both")
+      assert(
+        git(["status", "--porcelain"]).await? == ""
+          && !file::exists(made.path + "/.git/MERGE_HEAD").await,
+      )
+      made.git(["fsck", "--strict"]).await?
+    }
+  }
+}
+
 use remote::{ Outcome }
 use remote::served
 use remote::served::{ Manner, Served }
@@ -736,10 +819,10 @@ test "a repository can be cloned, and then fetched from" {
           assert(one.pull().await is Result::Err)
           file::remove(folder.path + "/one/new.txt").await?
           let (one, now) = one.pull().await?
-          assert(now.hex() == new && one.status().await?.rows == [])
+          assert(now.commit.hex() == new && one.status().await?.rows == [])
           assert(file::read(folder.path + "/one/new.txt").await? == "new\n")
           let (one, now) = one.pull("origin", ["side"]).await?
-          assert(now.hex() == new)
+          assert(now.commit.hex() == new)
           made.git(["config", "http.receivepack", "true"]).await?
           one.make_branch("pond").await?
           let refs = one.push("origin", ["pond", "pond:refs/heads/main"]).await?

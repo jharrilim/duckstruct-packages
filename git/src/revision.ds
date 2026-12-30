@@ -1011,3 +1011,17 @@ test "a name with a path says what's wrong with it" {
     }
   }
 }
+
+test "a name is only a place we were before if it says so" {
+  with let made = fixture::empty(Hash::Sha1).await? {
+    made.commit("One", "a", "1\n").await?
+    made.git(["checkout", "-q", "-b", "new13"]).await?
+    made.git(["checkout", "-q", "main"]).await?
+    let repo = repository::find(made.path, Config { all: [] }).await?
+    assert(prior(repo, "@{-1}").await? == Option::Some("new13"))
+    assert(prior(repo, "@{-2}").await? == Option::Some("main"))
+    for name in ["@{-3}", "@{-0}", "@{-}", "new13", "abc1}", "@{1}"] {
+      assert(prior(repo, name).await? is Option::None, name)
+    }
+  }
+}

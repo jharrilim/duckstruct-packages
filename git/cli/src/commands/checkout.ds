@@ -451,10 +451,59 @@ test "ends a merge, and leaves alone a branch that's checked out elsewhere" {
     file::write(path("MERGE_AUTOSTASH"), head).await?
     assert(run(setup, ["-q", "side"]).await? == 0 && !file::exists(path("MERGE_AUTOSTASH")).await)
     assert(made.git(["rev-parse", "stash"]).await? == head)
+    assert(run(setup, ["-q", "main"]).await? == 0)
     made.git(["worktree", "add", "-q", made.path + "/other", "side"]).await?
     assert(run(setup, ["-q", "side"]).await is Result::Err)
     assert(run(setup, ["-q", "--detach", "side"]).await? == 0)
     assert(run(setup, ["-q", "--ignore-other-worktrees", "side"]).await? == 0)
     assert(run(setup, ["-q", "main"]).await? == 0)
+  }
+}
+
+test "takes changes along, and merges conflicts again, as git does" {
+  for hash in [Hash::Sha1, Hash::Sha256] {
+    let steps = [
+      ">numbers mine",
+      "checkout left",
+      "checkout -m left",
+      "!reset -q --hard",
+      ">docs/x mine",
+      "checkout -m easy",
+      "!reset -q --hard",
+      ">docs/x mine",
+      "checkout --conflict=diff3 left",
+      "!checkout -q main",
+      "checkout --conflict=diff3 easy",
+      "!reset -q --hard",
+      "!checkout -q left",
+      ">both mine",
+      "!add both",
+      "checkout -m right",
+      "!reset -q --hard",
+      ">src/new mine",
+      "checkout -m right",
+      "!clean -fdq",
+      "!merge right",
+      "checkout -m -- both",
+      "checkout --conflict=zdiff3 -- both",
+      ">both solved",
+      "checkout -m .",
+      "checkout -m main",
+      "checkout --conflict=none -- both",
+      "!reset -q --hard",
+      "!checkout -q -b new13",
+      "checkout -",
+    ]
+    with let ours = fixture::parted(hash).await? {
+      with let theirs = fixture::parted(hash).await? {
+        let setup = compared::as_git(ours)
+        let run = f(args: [string]): Task<Result<(i32, Option<string>), Error>> {
+          let (status, out) = done(setup, args.slice(1), out=out::KEPT).await?
+          // (If something is in the way, that's printed right away.)
+          (status, if status == 0 { Option::Some(out.held.to_text_lossy()) } else { Option::None })
+        }
+        compared::played(ours, theirs, steps, run).await?
+      }
+    }
   }
 }

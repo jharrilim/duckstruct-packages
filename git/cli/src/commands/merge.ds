@@ -677,6 +677,17 @@ f result(
   let index = index::open(repo.index, repo.hash).await?
   let staged = landing::staged(repo, Option::Some(tree), index).await?
   let nothing: Option<Merged> = Option::None
+  // (What's wrong with them counts first.)
+  let usual = merge::look_of(repo.config, b"HEAD", if theirs.length() > 0 {
+    theirs[0].name.to_bytes()
+  } else {
+    b""
+  })?
+  let look = if ["ours", "octopus"].contains(strategy) {
+    usual
+  } else {
+    merged::with_options(usual, job.how.options)?
+  }
   if strategy == "ours" {
     let own = Merged { tree, is_clean: true, conflicts: [], said: [], submodules: [] }
     (if staged.length() > 0 { nothing } else { Option::Some(own) }, out)
@@ -719,8 +730,6 @@ f result(
     say(merged::staged_words(repo, top, tree, index, "merge").await?)
     (nothing, out)
   } else {
-    let usual = merge::look_of(repo.config, b"HEAD", theirs[0].name.to_bytes())?
-    let look = merged::with_options(usual, job.how.options)?
     let merged =
       merge::commits(repo, top, ours, theirs[0].commit, look, from=Option::Some(bases)).await?
     let went = landing::land(repo, top, Option::Some(tree), merged).await?
@@ -935,4 +944,109 @@ pub f changes(
   }
   let wanted = diffs::read(repo, given, false, ("a/", "b/"), "")?
   diffs::write(out, source, diffs::settled(source, pairs, wanted).await?, wanted).await?
+}
+
+use git::fixture
+use git::oid::{ Hash }
+use root::src::compared
+
+test "merges as git does" {
+  for hash in [Hash::Sha1, Hash::Sha256] {
+    let steps = [
+      "merge easy",
+      "merge easy",
+      "merge easy~1",
+      "merge left",
+      "!reset -q --hard HEAD~1",
+      "merge -n --log -m words left",
+      "!reset -q --hard HEAD~1",
+      "merge --no-commit left",
+      "merge --continue",
+      "!reset -q --hard HEAD~1",
+      // With conflicts, and then what can be done about them.
+      "merge right",
+      "merge easy",
+      "merge --abort",
+      "merge -q right",
+      "merge --quit",
+      "!reset -q --hard",
+      "merge right",
+      ">gone solved",
+      "!add gone",
+      "merge --continue",
+      "merge left",
+      "!checkout -q --theirs both data",
+      "!add -A",
+      "merge --continue",
+      "!reset -q --hard HEAD~2",
+      "merge -X ours left -m ours",
+      "merge -Xtheirs right",
+      "merge --abort",
+      "!reset -q --hard ORIG_HEAD",
+      "merge -s ours right",
+      "!reset -q --hard HEAD~1",
+      "merge --squash left",
+      "merge --squash right",
+      "!reset -q --hard",
+      "merge --ff-only left",
+      "merge --no-ff --no-edit base",
+      "merge --no-ff -m on easy",
+      "!reset -q --hard HEAD~1",
+      // Files in the way, or put aside.
+      ">easy mine",
+      "merge easy",
+      "!add easy",
+      "merge easy",
+      "!reset -q --hard",
+      ">numbers mine",
+      "merge --autostash left",
+      "!reset -q --hard HEAD~1",
+      "!stash drop",
+      ">docs/x mine",
+      "merge --autostash left",
+      "merge --autostash right",
+      "merge --abort",
+      "!reset -q --hard HEAD~1",
+      // Several at once.
+      "merge easy left",
+      "!reset -q --hard HEAD~1",
+      "merge easy right",
+      "merge --abort",
+      "!reset -q --hard",
+      "merge none",
+      "merge",
+      "merge --abort",
+      "merge --continue",
+      "merge -Xnone left",
+      "merge -s none left",
+      "!checkout -q cross/one",
+      "merge cross/two",
+      "!reset -q --hard",
+      "!config merge.ff only",
+      "merge left",
+      "!config merge.ff false",
+      "merge -q one",
+      "!config merge.conflictStyle diff3",
+      "!checkout -q left",
+      "merge right",
+      "!reset -q --hard",
+      "!checkout -q --detach base",
+      "merge easy",
+      "!checkout -q --orphan alone",
+      "!rm -rfq .",
+      "merge easy",
+    ]
+    with let ours = fixture::parted(hash).await? {
+      with let theirs = fixture::parted(hash).await? {
+        let setup = compared::as_git(ours)
+        let run = f(args: [string]): Task<Result<(i32, Option<string>), Error>> {
+          let (status, out) = done(setup, args.slice(1), f(_: string) {}, out=out::KEPT).await?
+          // (What makes the commit then prints it itself.)
+          let text = out.held.to_text_lossy()
+          (status, if args[1] == "--continue" { Option::None } else { Option::Some(text) })
+        }
+        compared::played(ours, theirs, steps, run).await?
+      }
+    }
+  }
 }

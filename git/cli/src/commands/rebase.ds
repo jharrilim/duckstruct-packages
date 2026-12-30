@@ -1028,3 +1028,75 @@ f take_back(job: Job): Task<Result<i32, GitError | FlagError | ProcessError | Us
   end(repo, top).await?
   0
 }
+
+use git::fixture
+use git::oid::{ Hash }
+use root::src::compared
+
+test "moves commits as git does" {
+  for hash in [Hash::Sha1, Hash::Sha256] {
+    let steps = [
+      "!config core.editor true",
+      "rebase easy",
+      "rebase easy",
+      "rebase base",
+      "rebase -q base",
+      "rebase --onto base easy",
+      "!checkout -q left",
+      "rebase easy",
+      "!reset -q --hard ORIG_HEAD",
+      "rebase main easy",
+      "rebase --keep-base main",
+      // One that's there already is left out.
+      "rebase right again",
+      "!reset -q --hard ORIG_HEAD",
+      "rebase --reapply-cherry-picks right again",
+      "!reset -q --hard ORIG_HEAD",
+      // With conflicts.
+      "!checkout -q right",
+      "rebase main",
+      "rebase easy",
+      "rebase --abort",
+      "rebase main",
+      "rebase --skip",
+      "!reset -q --hard ORIG_HEAD",
+      "!branch -f right HEAD",
+      "rebase left",
+      "rebase --continue",
+      ">both solved",
+      "!checkout -q --ours data",
+      "!add -A",
+      "rebase --continue",
+      "rebase --abort",
+      "rebase left",
+      "rebase --quit",
+      "!reset -q --hard",
+      "!checkout -q -f right",
+      "rebase -Xtheirs left",
+      "rebase --abort",
+      "rebase --root --onto easy",
+      "rebase --abort",
+      "rebase --root",
+      ">numbers mine",
+      "rebase easy",
+      "rebase --autostash easy",
+      "!reset -q --hard",
+      "!stash drop",
+      "!checkout -q --detach left",
+      "rebase easy",
+      "rebase none",
+      "rebase main none",
+      "rebase --continue",
+      "rebase",
+      "rebase main cross/one",
+    ]
+    with let ours = fixture::parted(hash).await? {
+      with let theirs = fixture::parted(hash).await? {
+        let setup = compared::as_git(ours)
+        let run = f(args: [string]): Task<Result<(i32, Option<string>), Error>> =
+          (run(setup, args.slice(1)).await?, Option::None)
+        compared::played(ours, theirs, steps, run).await?
+      }
+    }
+  }
+}
