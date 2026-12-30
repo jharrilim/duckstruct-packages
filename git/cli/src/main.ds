@@ -18,7 +18,9 @@ use commands::status
 use commands::write_tree
 use flags::{ FlagError }
 use git::error::{ GitError, io }
+use git::fs
 use os
+use os::{ Signal }
 use setup
 use setup::{ Setup }
 
@@ -93,6 +95,14 @@ f run(
 
 f started(): Task<Result<i32, GitError | FlagError | ProcessError | Usage>> =
   run(os::args(), setup::from_environment()?).await?
+
+// Told to stop, it leaves nothing locked.
+for (signal, number) in [(Signal::Hup, 1), (Signal::Int, 2), (Signal::Term, 15)] {
+  os::on_signal(signal, f(_: Signal) {
+    fs::let_go().await
+    os::exit(128 + number)
+  })
+}
 
 os::exit(match started().await {
   Result::Ok(status) => status,

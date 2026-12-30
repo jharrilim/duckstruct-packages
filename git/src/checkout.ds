@@ -3,10 +3,12 @@
 use attributes
 use convert
 use convert::{ Change }
-use error::{ GitError, damaged, fail, io, io_if_there, need }
+use error::{ GitError, damaged, fail, io, io_if_there }
 use file
 use file::{ FileKind, Info, OpenMode }
 use fs
+use head
+use head::{ Head, Spot }
 use index
 use index::{ Entry, Index }
 use names
@@ -31,7 +33,7 @@ pub struct Refused {
   staged: [bytes], // changed in the index, where the two commits differ
   changed: [bytes], // the same, but in the working tree
   folders: [bytes], // where a file has to be, but what's in them isn't in the index
-  here: [bytes], // the folder we're in, where a file has to be
+  here: [bytes], // a folder that we're in, and that has to go
   written: [bytes], // not in the index, and would be written over
   removed: [bytes], // not in the index, and in neither the other commit
 }
@@ -67,8 +69,50 @@ struct Plan {
   gone: [bytes], // those that only the old commit has. There should be none in the working tree
 }
 
+// Has HEAD, the index and the working tree go from `from`, where HEAD is, to `to`, and puts an end to a merge or
+// a pick that was under way: that's in `ended`, but for a merge. With `alone`, HEAD is on the commit, even if
+// `to` is a branch. `HEAD` as the name of `to` is where we are.
+pub f go(
+  repo: Repo,
+  top: string,
+  from: Head,
+  to: Spot,
+  alone: boolean = false,
+  forced: boolean = false,
+): Task<Result<(Outcome, [string]), GitError>> {
+  let note = head::note(repo, from, to)?
+  head::can_end(repo).await?
+  let old = match from.commit {
+    Option::Some(id) => Option::Some(tree_of(repo, id).await?),
+    Option::None => Option::None,
+  }
+  let done = switch(repo, top, old, tree_of(repo, to.commit).await?, forced=forced).await?
+  if done.refused != NOTHING {
+    (done, [])
+  } else {
+    if alone || to.name != "HEAD" { head::move(repo, to, note, alone=alone).await? }
+    (done, head::end(repo).await?)
+  }
+}
+
+f tree_of(repo: Repo, commit: Oid): Task<Result<Oid, GitError>> =
+  object::read_links(repo.store.read_kind(commit, Kind::Commit).await?, repo.hash)?.tree
+
+impl Refused {
+  // Everything that's in the way, once.
+  f paths(self): [bytes] = distinct(
+    self.conflicts
+      + self.staged
+      + self.changed
+      + self.folders
+      + self.here
+      + self.written
+      + self.removed,
+  )
+}
+
 // Goes from the tree `from`, or none, to `to`. With `forced`, it's all to be as in `to`, whatever has been
-// changed, but still no repository inside is lost.
+// changed, but still no repository inside is lost, nor the folder we're in.
 pub f switch(
   repo: Repo,
   top: string,
@@ -90,14 +134,14 @@ pub f switch(
     if conflicts.length() > 0 && !forced {
       (index, refused(Refused { ...NOTHING, conflicts }))
     } else {
-      go(repo, top, index, conflicts, old, new, forced).await?
+      merge(repo, top, index, conflicts, old, new, forced).await?
     }
   }).await?
 }
 
 f refused(why: Refused): Outcome = Outcome { refused: why, changes: [], left: [] }
 
-f go(
+f merge(
   repo: Repo,
   top: string,
   index: Index,
@@ -334,8 +378,8 @@ f in_the_way(
 
   // A file can't be where there's a folder, unless nothing in that is lost.
   let files = for entry in plan.writes where entry.mode != object::SUBMODULE { entry.path }
-  let here = for path in files where !forced
-    && is_folder(path)
+  let submodules = for path in plan.removals where was_submodule(whole, path) { path }
+  let here = for path in files + submodules where is_folder(path)
     && repo.prefix.to_bytes().starts_with(path + b"/") { path }
   let full = for path in files where is_folder(path) {
     { path, is_empty: !is_full(top, path, was_submodule(whole, path)).await? }
@@ -604,8 +648,22 @@ f locals(
   }
   let gone = for entry in new.entries where kept.get(entry.path) is Option::None
     && written.get(entry.path) is Option::None { Local { letter: "D", path: entry.path } }
-  (there + gone).sort_by(f(one) = one.path)
+  // A submodule's folder may have been there already, with a commit of its own.
+  let inner = for entry in plan.writes where entry.mode == object::SUBMODULE
+    && has_other(repo, top, entry).await? { Local { letter: "M", path: entry.path } }
+  (there + gone + inner).sort_by(f(one) = one.path)
 }
+
+f has_other(repo: Repo, top: string, entry: Entry): Task<Result<boolean, GitError>> =
+  match worktree::submodule_head(top, entry.path, repo.hash).await? {
+    Option::Some(id) => if id != entry.id {
+      true
+    } else {
+      let now = Current { mode: entry.mode, same: true, seen: Option::None }
+      is_dirty(repo, top, entry, now).await?
+    },
+    Option::None => false,
+  }
 
 f is_dirty(repo: Repo, top: string, entry: Entry, now: Current): Task<Result<boolean, GitError>> =
   if entry.mode != object::SUBMODULE {
@@ -617,28 +675,20 @@ f is_dirty(repo: Repo, top: string, entry: Entry, now: Current): Task<Result<boo
   }
 
 use config::{ Config }
+use error::{ need }
 use fixture
 use fixture::{ Fixture }
-use head
 use oid::{ Hash }
 
 f opened(made: Fixture): Task<Result<Repo, GitError>> =
   repository::at(made.path + "/.git", Option::Some(made.path), Config { all: [] }).await?
 
-// Goes to the commit `name` in `made`, as `checkout` does but for what's said.
+// Goes to the commit `name` in `made`.
 f try_it(made: Fixture, name: string, forced: boolean = false): Task<Result<Refused, GitError>> {
   let repo = opened(made).await?
   let from = head::find(repo).await?
   let to = need(head::spot(repo, name).await?, GitError::NotFound { what: name })?
-  let tree = f(id: Oid): Task<Result<Oid, GitError>> =
-    object::read_links(repo.store.read_kind(id, Kind::Commit).await?, repo.hash)?.tree
-  let old = match from.commit {
-    Option::Some(id) => Option::Some(tree(id).await?),
-    Option::None => Option::None,
-  }
-  let done = switch(repo, made.path, old, tree(to.commit).await?, forced=forced).await?
-  if done.refused == NOTHING { head::move(repo, to, head::note(repo, from, to)?).await? }
-  done.refused
+  (go(repo, made.path, from, to, forced=forced).await?).0.refused
 }
 
 test "has the files that git would, and nothing else" {

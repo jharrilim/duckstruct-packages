@@ -3,11 +3,12 @@
 Git repositories for [Duckstruct](https://josephharrisonlim.com/duckstruct/): a library, and a
 program built on it, `dgit`. They're written in Duckstruct, and never run the `git` command.
 
-So far they read any repository, with SHA-1 or SHA-256 ids, and write objects. The index, the working
-tree, fetching and the rest come next: see [the plan](PLAN.md).
+So far they read any repository, with SHA-1 or SHA-256 ids, keep files in it, and check them out. Fetching,
+everyday commits and the rest come next: see [the plan](PLAN.md).
 
 It's for native programs, so it needs a `ds` built with LLVM. It has to be from Duckstruct's `dev` branch, as
-what [duckstruct#317](https://github.com/jharrilim/duckstruct/pull/317) added isn't on `main` yet.
+what [duckstruct#317](https://github.com/jharrilim/duckstruct/pull/317) and
+[duckstruct#319](https://github.com/jharrilim/duckstruct/pull/319) changed isn't on `main` yet.
 
 ## Add it
 
@@ -29,6 +30,15 @@ match repo.file(head, b"README.md").await? {
   Option::Some(text) => print(text.to_text_lossy()),
   Option::None => print("it has no README.md"),
 }
+```
+
+To keep what's in the working tree, and go back to it:
+
+```duckstruct nocheck
+for row in repo.status().await?.rows { print(row.path.to_text_lossy()) }
+repo.add(["src", ":!*.log"]).await?
+let id = repo.commit_tree(repo.write_tree().await?, [head], "Feed the ducks\n").await?
+repo.checkout(id.hex()).await?
 ```
 
 A `Repository` is a handle: what it gives is what's on disk at the time. Threads can share one.
@@ -59,9 +69,16 @@ is damaged, isn't supported or can't be read.
 | `repo.is_ancestor(id, other)` | Whether `other` leads to `id` |
 | `repo.read(id)`, `repo.has(id)` | An object of any kind, and whether it's there |
 | `repo.write(kind, data)` | Keeps an object, and gives its id |
+| | |
+| `repo.status()` | What's been changed, in the index and in the working tree, and what isn't in the index |
+| `repo.add(paths, forced)` | Puts what's in the working tree in the index, and gives what that changed |
+| `repo.write_tree()` | Makes a tree of what's in the index |
+| `repo.commit_tree(tree, parents, message)` | Makes a commit of a tree. No branch changes |
+| `repo.checkout(name, forced)` | Goes to a branch or commit, unless that would lose something |
 
 `hash` is SHA-1, `branch` is `main` and `bare` is `false` unless said otherwise. `log` gives all of them
-without `most`.
+without `most`. `add` takes everything without `paths`. If `checkout` would lose what's been changed, it does
+nothing and gives a `GitError::WouldLose` with the paths. With `forced`, it loses it.
 
 For more, such as other orders of history or `git log`'s formats, use the modules listed at the top of
 [`src/lib.ds`](src/lib.ds).
@@ -83,6 +100,14 @@ That makes `git/cli/output/llvm/dgit`. It takes git's own flags, and prints what
 | `show-ref` | What to list and how, but not `--exists` or `--exclude-existing` |
 | `rev-parse` | Those that name revisions, and those that say where things are |
 | `rev-list` | Which commits and in what order, `--objects`, `--count`, `--parents`, `--timestamp` |
+| `add` | `-A`, `-u`, `-f`, `-N`, `-n`, `-v`, `--chmod` |
+| `rm` | `-r`, `--cached`, `-f`, `-n`, `-q`, `--ignore-unmatch` |
+| `mv` | `-f`, `-k`, `-n`, `-v` |
+| `status` | Both short forms and the long one, `-b`, `-z`, `-u`, `--ignored`, `-M`, `--show-stash` |
+| `ls-files` | What to list and how, but not `--format`, `--eol`, `-k` or `--recurse-submodules` |
+| `write-tree` | `--missing-ok`, `--prefix` |
+| `commit-tree` | `-p`, `-m`, `-F` |
+| `checkout` | `<commit>`, `<branch>` or `-`, with `-q`, `-f`, `--detach`, `--ignore-other-worktrees` |
 | `log` | The same choice of commits, `--format`, `--date`, `--decorate`, `--color`, notes and mailmaps |
 
 `dgit <command> --help` lists them.
@@ -95,13 +120,33 @@ Each of these is an error that says so. None is ignored.
 - **Formats:** `%G?`, `%w()`, `%<()` and `%(trailers)`, those for email, and output that isn't UTF-8.
 - **Notes** from more than one ref (`--notes=<ref>` and `notes.displayRef`).
 - **Names:** `main@{yesterday}`, `main@{push}`, and `:README`, which is in the index.
-- **Adding files** that git would change on the way, by `core.autocrlf`, `.gitattributes` or a filter. It
-  may refuse one that git wouldn't change, if an attribute there is for other files.
+- **Checking out** files by name, `-b`, `-m`, and making a branch from a remote's. Hooks aren't run.
+- **Files** with a filter, as Git LFS has, or in an encoding other than UTF-8 (`working-tree-encoding`).
+- **Submodules:** they're shown, added and left alone, but not checked out, moved or removed.
+- **Large working trees:** sparse checkouts, and an index in more than one file or with folders in it.
+- **Status:** in its long form, during a rebase. `core.ignoreCase` only counts for ignored files.
 - **New repositories** from a template.
 - **Repositories:** linked worktrees, partial clones, reftable, and objects replaced by `git replace`.
 
-It differs from git in a few cases, all rare:
+It differs from git in a few cases, all rare. In these, git goes on and loses something, and `dgit` does nothing
+and says why:
 
+- `checkout`, when there are staged changes in a folder, and the other commit has a file of that name.
+- `checkout`, when there's a link in place of a folder that the other commit has files in.
+- `checkout -f`, when there's a repository where a file has to be.
+- `checkout`, when a file has to be where a folder is that we're somewhere inside.
+
+And in these:
+
+- `add . ':!build'` is fine if `build` is ignored. Git 2.43 complains that it is.
+- `add ':(icase)a'` adds both `a` and `A`, and git only the first of them.
+- `checkout` goes on when a file is staged where the last commit had a folder. Git takes it for one that isn't in
+  the index, and stops.
+- `ls-files --error-unmatch` lists every side of a file with a conflict.
+- In `GIT_AUTHOR_DATE` and the like, a date that isn't one, such as February 30, is an error, and so is one that
+  can be read two ways, such as `02/03/2024`.
+- How much of a moved file is the same counts its last line even if that doesn't end, as in git since 2.44.
+- With more than one reason not to do something, it may give others than git does.
 - With commits whose clocks are wrong, which ones git lists can depend on how the ends are written: `main~2`,
   or its id. `dgit` lists the same for both.
 - With `--topo-order` and `--first-parent` from several starts, and with `--objects` in either of those

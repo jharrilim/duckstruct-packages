@@ -108,7 +108,7 @@ git/
   src/
     lib.ds                 Repository, and what programs use
     error.ds               GitError
-    fs.ds                  replacing a file in one step, and (+) lock files
+    fs.ds                  replacing a file in one step, and lock files
     text.ds                lines, numbers and quoted paths, in bytes
     oid.ds                 ids, and which hash
     object.ds              blobs, trees, commits and tags, to and from bytes
@@ -130,11 +130,21 @@ git/
     format.ds              commits as `git log` shows them
     date.ds, mailmap.ds, notes.ds
     glob.ds                patterns such as `refs/heads/*`
-    convert.ds             which files git changes as it adds them (+ and changing them)
+    convert.ds             what git changes in files as it adds them, and as it checks them out
+    index.ds               the index: versions 2, 3 and 4
+    names.ds               which paths may be in it
+    pattern.ds             the patterns of .gitignore and .gitattributes
+    ignore.ds, attributes.ds
+    pathspec.ds            the paths that commands are given
+    worktree.ds            the index against the working tree
+    untracked.ds           files that aren't in the index
+    rename.ds              which files were moved
+    status.ds              a commit, the index and the working tree
+    add.ds, remove.ds, move.ds
+    checkout.ds            going to another commit
+    head.ds                where HEAD is, and moving it
+    commit.ds, person.ds   making a commit, and who makes it
     fixture.ds             repositories for the tests
-  + index.ds               the index: versions 2, 3 and 4
-  + ignore.ds              .gitignore, and the patterns .gitattributes shares
-  + worktree.ds            checkout and status
   + diff.ds                trees against trees, and lines against lines
   + merge.ds
   + remote.ds              clone, fetch and push
@@ -148,6 +158,8 @@ git/
     src/args.ds            `-3`, and flags that stand for revisions
     src/asked.ds           which commits, as `log` and `rev-list` take them
     src/out.ds             output, gathered up
+    src/paths.ds           paths as they're shown
+    src/tracking.ds        how a branch stands next to the one it follows
     src/commands/*.ds      one for each command, with no git logic in them
 ```
 
@@ -196,6 +208,21 @@ Reading and writing the index, `.gitignore`, trees from the index, and checking 
 - **Commands:** `ls-files`, `status`, `add`, `rm`, `mv`, `write-tree`, `commit-tree`, `checkout <commit>`
 - **Done when:** git says `nothing to commit` in a tree we checked out, `git fsck` finds nothing wrong
   with what we wrote, and `status --porcelain=v2` is the same as git's.
+- **Done.** So it is, in random commits of this repository (SHA-256) and of Duckstruct's (SHA-1, 3,800 files). The
+  rest was compared by running the same commands with both programs in copies of made-up working trees, with
+  conflicts, links, odd names, submodules and folders where files were: 13,000 of `status`, 3,400 of `add`, `rm`
+  and `mv`, and 5,600 of `checkout`. What came of them was the same, but for what the README lists.
+
+| Time, in seconds | git 2.43 | `dgit` |
+|---|---|---|
+| `status`, 100,000 files | 0.1 | 0.7 |
+| `add`, 12,000 new files, in memory | 0.69 | 0.53 |
+| `add`, 1,000 new files, on disk | 0.05 | 0.39 |
+| `checkout` of 20,000 files, on disk | 0.21 | 0.69 |
+| `checkout` that changes 3 of them | 0.12 | 0.21 |
+
+`status` takes more than milestone 7 allows. `add` takes longer on disk as it waits for each file to be there
+for good, so that a power cut can't lose what's been added.
 
 ### 3. Fetch, and run `ds` on it
 

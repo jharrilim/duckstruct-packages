@@ -364,7 +364,8 @@ f remove_empty(top: string, folder: bytes, ours: bytes): Task<boolean> {
 // that files go by can be a little late.)
 pub f is_ending(): boolean {
   let ms = (time::now() as i64) % 1000i64
-  ms < 20i64 || ms > 900i64
+  // (`sure` has it that there's 100 ms left if not. That's a little less by the time it looks.)
+  ms < 20i64 || ms > 870i64
 }
 
 // `index` as it has to be to be written now, if we've read files since `from`, in milliseconds. A file that
@@ -375,7 +376,9 @@ pub f sure(top: string, index: Index, from: number): Task<Index> {
   let second = f(ms: number) = (ms / 1000) as i64
   let last = second(time::now() - 20)
   if is_ending() && index.entries.any(f(entry) = (entry.seen.modified.0 as i64) == last) {
-    time::sleep(140).await
+    // (To well into the next one.)
+    let ms = (time::now() as i64) % 1000i64
+    time::sleep((if ms < 45i64 { 45i64 - ms } else { 1045i64 - ms }) as f64).await
   }
   let now = time::now()
   let (first, over, next) = (second(from - 20), second(now - 20), second(now + 100))

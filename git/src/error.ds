@@ -9,6 +9,7 @@ pub enum GitError {
   Invalid { why: string }, // what was asked for makes no sense
   Damaged { what: string, why: string }, // what's in the repository isn't as git writes it
   Unsupported { what: string }, // something git has, and this doesn't
+  WouldLose { paths: [bytes] }, // nothing was done, as what's there would be lost
   Locked { path: string }, // another program is changing the file `path`
   File { error: FileError },
 }
@@ -21,6 +22,13 @@ impl Error for GitError {
     GitError::Invalid { why } => why,
     GitError::Damaged { what, why } => "${what} is damaged: ${why}",
     GitError::Unsupported { what } => "${what} isn't supported",
+    GitError::WouldLose { paths } => {
+      let names = for path in paths.slice(0, if paths.length() > 3 { 3 } else { paths.length() }) {
+        "`${path.to_text_lossy()}`"
+      }
+      let more = if paths.length() > 3 { " and ${paths.length() - 3} more" } else { "" }
+      "that would lose what's in ${names.join(", ")}${more}"
+    },
     GitError::Locked { path } => "Unable to create '${path}.lock': File exists. Another program seems to be changing the repository. If none is, one may have stopped partway: then remove the file",
     GitError::File { error } => error.message(),
   }

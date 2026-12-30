@@ -121,18 +121,7 @@ f go(
       Option::None => 0,
     }
   }
-  let note = head::note(repo, from, to)?
-  head::can_end(repo).await?
-  let done = checkout::switch(
-    repo,
-    top,
-    match from.commit {
-      Option::Some(id) => Option::Some(tree_of(repo, id).await?),
-      Option::None => Option::None,
-    },
-    tree_of(repo, to.commit).await?,
-    forced=way.forced,
-  ).await?
+  let (done, ended) = checkout::go(repo, top, from, to, alone=way.alone, forced=way.forced).await?
   if done.refused != checkout::NOTHING {
     refuse(done.refused)?
     1
@@ -147,10 +136,8 @@ f go(
         out.put(one.letter.to_bytes() + b"\t" + paths::shown(repo, one.path, "") + b"\n")?).flush()?
       if from.branch == "" { say_where_from(repo, from, to).await? }
     }
-    if moves { head::move(repo, to, note, alone=way.alone).await? }
-    if !way.quiet && moves { say_where_to(repo, from, to, way.alone).await? }
-    let ended = head::end(repo).await?
     if !way.quiet {
+      if moves { say_where_to(repo, from, to, way.alone).await? }
       for what in ended { os::eprint("warning: cancelling a ${what} in progress") }
       let branch = if to.branch != "" { to.branch } else if moves { "" } else { from.branch }
       if branch != "" { say_tracking(repo, branch).await? }
@@ -158,9 +145,6 @@ f go(
     0
   }
 }
-
-f tree_of(repo: Repo, commit: Oid): Task<Result<Oid, GitError>> =
-  object::read_links(repo.store.read_kind(commit, Kind::Commit).await?, repo.hash)?.tree
 
 f warn(text: bytes): Result<boolean, ProcessError> {
   os::stderr().write_bytes(text + b"\n")?

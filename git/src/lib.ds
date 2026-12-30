@@ -15,6 +15,8 @@
 // - index.ds       what the next commit will hold; names.ds says which paths it may have
 // - add.ds         puts what's in the working tree in the index, remove.ds takes files out of both, and
 //                  move.ds moves them
+// - checkout.ds    goes to another commit; head.ds says where `HEAD` is and moves it
+// - commit.ds      makes a commit, and person.ds says who's making it
 // - status.ds      what's different between a commit, the index and the working tree: worktree.ds compares
 //                  those two, untracked.ds finds what's there besides, and rename.ds what was moved
 // - pathspec.ds    the paths that commands are given; ignore.ds and attributes.ds what `.gitignore` and
@@ -22,14 +24,18 @@
 // - convert.ds     what git changes in a file as it adds it, and as it checks it out
 // - config.ds      settings
 use add
+use add::{ Change }
+use add::{ Change }
 use attributes
 use checkout
 use commit
+use commit::{ New }
+use commit::{ New }
 use config
 use convert
 use date
 use error
-use error::{ GitError }
+use error::{ GitError, need }
 use format
 use fs
 use glob
@@ -38,6 +44,7 @@ use history
 use history::{ Choice, History }
 use ignore
 use index
+use index::{ Index }
 use mailmap
 use move
 use names
@@ -49,6 +56,7 @@ use oid
 use oid::{ Hash, Oid }
 use pathspec
 use person
+use person::{ Role }
 use pattern
 use queue
 use refs
@@ -59,6 +67,7 @@ use repository
 use repository::{ Repo }
 use revision
 use status
+use status::{ Status }
 use store
 use store::delta
 use store::loose
@@ -181,6 +190,71 @@ impl Repository {
   f refs(self, prefix: string = "refs/"): Task<Result<[Ref], GitError>> =
     self.repo.refs.list(prefix).await?.refs
 
+  // What's been changed: in the index next to the commit that's checked out, and in the working tree next to
+  // the index, with the files that aren't in the index in `others`.
+  f status(self): Task<Result<Status, GitError>> {
+    let head = status::head_tree(self.repo).await?
+    status::find(self.repo, top_of(self.repo)?, head, status::Look {}).await?
+  }
+
+  // Puts what's in the working tree in the index, for the files and folders `paths`, and takes out those that
+  // are gone. Paths are from the top of the working tree, and can be as `*.md` and `:!docs`. It's an error to
+  // name something that's ignored, unless it's `forced`. It gives what's changed.
+  f add(self, paths: [string] = ["."], forced: boolean = false): Task<Result<[Change], GitError>> {
+    let top = top_of(self.repo)?
+    let named = pathspec::read(paths, "", top)?
+    worktree::change(self.repo, top, f(index: Index): Task<Result<(Index, [Change]), GitError>> {
+      let added = add::find(self.repo, top, index, add::Look { paths: named, forced }).await?
+      if added.ignored.length() > 0 {
+        let first = added.ignored[0].to_text_lossy()
+        Result::Err(GitError::Invalid { why: "`${first}` is ignored" })?
+      }
+      (added.index, added.changes)
+    }).await?
+  }
+
+  // Makes a tree of what's in the index, and gives its id.
+  f write_tree(self): Task<Result<Oid, GitError>> {
+    let index = index::open(self.repo.index, self.repo.hash).await?
+    tree::write(self.repo.store, index.entries).await?
+  }
+
+  // Makes a commit of a tree, and gives its id. No branch changes. Who made it is as git has it: from the
+  // environment, or else from settings. It's an error if they don't say.
+  f commit_tree(self, tree: Oid, parents: [Oid], message: string): Task<Result<Oid, GitError>> =
+    commit::write(self.repo.store, New {
+      tree,
+      parents,
+      author: person::find(self.repo.config, Role::Author)?,
+      committer: person::find(self.repo.config, Role::Committer)?,
+      message: message.to_bytes(),
+    }).await?
+
+  // Goes to the branch or commit `name`, and gives the commit's id. What's been changed stays if both commits
+  // have the same there. If it would be lost, it's a `GitError::WouldLose`, and nothing is done, unless
+  // it's `forced`.
+  f checkout(self, name: string, forced: boolean = false): Task<Result<Oid, GitError>> {
+    let top = top_of(self.repo)?
+    let from = head::find(self.repo).await?
+    let to = need(head::spot(self.repo, name).await?, GitError::NotFound { what: "`${name}`" })?
+    let place = if to.branch == "" || to.branch == from.branch {
+      Option::None
+    } else {
+      head::elsewhere(self.repo, to.branch).await?
+    }
+    match place {
+      Option::Some(other) =>
+        Result::Err(GitError::Invalid { why: "`${name}` is checked out in `${other}`" })?,
+      Option::None => {
+        let refused = (checkout::go(self.repo, top, from, to, forced=forced).await?).0.refused
+        if refused != checkout::NOTHING {
+          Result::Err(GitError::WouldLose { paths: refused.paths() })?
+        }
+        to.commit
+      },
+    }
+  }
+
   // The branch that's checked out, even if it has no commits yet, or `None` if there's none.
   f branch(
     self,
@@ -188,6 +262,11 @@ impl Repository {
     Option::Some(Target::Name(name)) => name.strip_prefix("refs/heads/"),
     _ => Option::None,
   }
+}
+
+f top_of(repo: Repo): Result<string, GitError> = match repo.work_tree {
+  Option::Some(top) => top,
+  Option::None => Result::Err(GitError::Invalid { why: "it's bare: there's no working tree" })?,
 }
 
 // What `id` leads to that's of this kind: a tag's commit, or a commit's tree.
@@ -271,5 +350,54 @@ test "a new repository is one for git too" {
     }
     let none = Repository::open(folder.path).await
     assert(none is Result::Err)
+  }
+}
+
+test "a repository's files can be changed, kept and gone back to" {
+  for hash in [Hash::Sha1, Hash::Sha256] {
+    with let made = fixture::empty(hash).await? {
+      for (name, value) in [("user.name", "A Duck"), ("user.email", "duck@example.com")] {
+        made.git(["config", name, value]).await?
+      }
+      let repo = Repository::open(made.path).await?
+      let path = f(name: string) = made.path + "/" + name
+      file::write(path("a.txt"), "one\n").await?
+      file::write(path("b.txt"), "one\n").await?
+      file::write(path(".gitignore"), "*.o\n").await?
+      file::write(path("a.o"), "\n").await?
+      assert(repo.status().await?.others.files == [b".gitignore", b"a.txt", b"b.txt"])
+      assert(repo.add().await?.length() == 3 && repo.add().await? == [])
+      assert(repo.add(["a.o"]).await is Result::Err && repo.add(["none"]).await is Result::Err)
+      let one = repo.commit_tree(repo.write_tree().await?, [], "One\n").await?
+      assert(repo.checkout(one.hex()).await? == one && repo.branch().await? is Option::None)
+
+      file::write(path("a.txt"), "two\n").await?
+      file::remove(path("b.txt")).await?
+      let rows = for row in repo.status().await?.rows { (row.path, row.staged, row.changed) }
+      assert(
+        rows
+          == [
+            (b"a.txt", Option::None, Option::Some(status::Change::Modified)),
+            (b"b.txt", Option::None, Option::Some(status::Change::Deleted)),
+          ],
+      )
+      let changes = for change in repo.add([":!b.txt"]).await? { change.path }
+      assert(changes == [b"a.txt"] && repo.add().await?.length() == 1)
+      let two = repo.commit_tree(repo.write_tree().await?, [one], "Two\n").await?
+      made.git(["branch", "two", two.hex()]).await?
+      assert(repo.checkout("two").await? == two)
+      assert(repo.branch().await? == Option::Some("two") && repo.status().await?.rows == [])
+
+      file::write(path("a.txt"), "three\n").await?
+      assert(match repo.checkout("HEAD~1").await {
+        Result::Err(GitError::WouldLose { paths }) => paths == [b"a.txt"],
+        _ => false,
+      })
+      assert(file::read(path("a.txt")).await? == "three\n")
+      assert(repo.checkout("HEAD~1", forced=true).await? == one)
+      assert(file::read(path("a.txt")).await? == "one\n" && file::exists(path("b.txt")).await)
+      assert(made.git(["status", "--porcelain"]).await? == "")
+      made.git(["fsck", "--strict"]).await?
+    }
   }
 }
