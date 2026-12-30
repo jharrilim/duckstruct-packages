@@ -87,7 +87,7 @@ pub f read(
   let sorted = sorted(repo, given).await?
   let words = sorted.revisions
   let top = match repo.work_tree { Option::Some(top) => top, Option::None => "" }
-  let paths = pathspec::read(sorted.paths, repo.prefix, top)?
+  let paths = pathspec::read(sorted.paths, repo.prefix, top, whole=true)?
   let named = (for word in words |{ all: none, flip: false }| |s| {
     if word == "\0--not" { { ...s, flip: !s.flip } }
     else {

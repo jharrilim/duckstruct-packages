@@ -82,6 +82,7 @@ pub f say(
   say: f(Out, string): Result<Out, ProcessError>,
   hint: f(Out, string): Result<Out, ProcessError>,
   other: Other,
+  for_commit: boolean = false, // whether it's in the message for one, where nothing is said of merging
 ): Result<Out, ProcessError> {
   let commits = f(count: i32) = "${count} commit${if count == 1 { "" } else { "s" }}"
   if other.gone {
@@ -111,12 +112,14 @@ pub f say(
     )?
   } else {
     let first = say(out, "Your branch and '${other.name}' have diverged,")?
-    hint(
-      say(
-        first,
-        "and have ${other.ahead} and ${other.behind} different commits each, respectively.",
-      )?,
-      "use \"git pull\" if you want to integrate the remote branch with yours",
+    let told = say(
+      first,
+      "and have ${other.ahead} and ${other.behind} different commits each, respectively.",
     )?
+    if for_commit {
+      told
+    } else {
+      hint(told, "use \"git pull\" if you want to integrate the remote branch with yours")?
+    }
   }
 }

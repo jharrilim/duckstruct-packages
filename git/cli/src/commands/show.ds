@@ -40,7 +40,7 @@ pub f shown(
   setup: Setup,
   args: [string],
 ): Task<Result<Shown, GitError | FlagError | ProcessError | Usage>> {
-  let given = match flags().parse(args::prepared(diffs::prepared(args))) {
+  let given = match flags().parse(args::prepared(diffs::prepared(commits::prepared(args)))) {
     Result::Ok(given) => given,
     Result::Err(error) => match error {
       FlagError::Unknown { flag } =>
@@ -51,7 +51,7 @@ pub f shown(
   let repo = setup.open().await?
   let sorted = asked::sorted(repo, given).await?
   let top = match repo.work_tree { Option::Some(top) => top, Option::None => "" }
-  let paths = pathspec::read(sorted.paths, repo.prefix, top)?
+  let paths = pathspec::read(sorted.paths, repo.prefix, top, whole=true)?
   let showing = commits::showing(repo, given, paths, true, Merges::Dense).await?
   let words = if sorted.revisions.length() == 0 { ["HEAD"] } else { sorted.revisions }
   let start = Shown { out: out::NOTHING }

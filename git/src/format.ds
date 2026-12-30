@@ -39,7 +39,12 @@ pub struct Manner {
   paints: Paints = Paints {},
   notes: Option<Notes> = Option::None,
   shows_notes: boolean = false, // after each commit, unless it's in a format of one's own
+  move: Option<Move> = Option::None, // for a commit that's shown as the log of a ref has it
 }
+
+// What was done to a ref: `place` is what the ref has for it, `HEAD@{2}` or `refs/heads/main@{0}`, and `short` the same in
+// short.
+pub struct Move { place: string, short: string, by: Person, why: bytes }
 
 // What refs lead to each commit, for `(HEAD -> main, tag: v1.0)`.
 // `is_on_branch` is whether `HEAD` is, in which case that branch comes after it.
@@ -129,17 +134,6 @@ let FIELDS = [
   "ci",
   "cI",
   "cs",
-]
-
-// What git has, and we don't. It leaves anything else as it is, and so do we.
-let OTHERS = [
-  "G?",
-  "GG",
-  "GS",
-  "GK",
-  "GF",
-  "GP",
-  "GT",
   "gD",
   "gd",
   "gn",
@@ -147,14 +141,10 @@ let OTHERS = [
   "ge",
   "gE",
   "gs",
-  "S",
-  "ah",
-  "ch",
-  "w(",
-  "<",
-  ">",
-  "(",
 ]
+
+// What git has, and we don't. It leaves anything else as it is, and so do we.
+let OTHERS = ["G?", "GG", "GS", "GK", "GF", "GP", "GT", "S", "ah", "ch", "w(", "<", ">", "("]
 
 struct Reading { at: i32, text: string, all: [Piece] }
 
@@ -473,14 +463,30 @@ pub f write(repo: Repo, manner: Manner, id: Oid, commit: Commit): Task<Result<by
   let names = decorated(manner, id, manner.color, " (", ")")
   match manner.format {
     Format::Custom { pieces } => custom(repo, manner, pieces, id, commit).await?,
-    Format::Oneline => (paint(name) + names + " ").to_bytes() + commit.subject() + notes,
+    Format::Oneline => {
+      let what = match manner.move {
+        Option::Some({ place, why }) => "${place}: ".to_bytes() + why,
+        Option::None => commit.subject(),
+      }
+      (paint(name) + names + " ").to_bytes() + what + notes
+    },
     _ => {
       let first = (paint("commit " + name) + names + "\n").to_bytes()
-      let head =
-        first
-          + headers(repo, manner, commit).await?
-          + b"\n"
-          + indented(commit.message, manner.format)
+      let head = first
+        + (match manner.move {
+          Option::Some({ place, by, why }) =>
+            "Reflog: ${place} (".to_bytes()
+              + by.name
+              + b" <"
+              + by.email
+              + b">)\nReflog message: "
+              + why
+              + b"\n",
+          Option::None => b"",
+        })
+        + headers(repo, manner, commit).await?
+        + b"\n"
+        + indented(commit.message, manner.format)
       trimmed_end(head) + b"\n" + notes
     },
   }
@@ -651,6 +657,18 @@ f field(
     "N" => match manner.notes {
       Option::Some(notes) => notes.about(repo, id).await?,
       Option::None => b"%N",
+    },
+    "gD" | "gd" | "gn" | "gN" | "ge" | "gE" | "gs" => match manner.move {
+      Option::Some(move) => match name {
+        "gD" => move.place.to_bytes(),
+        "gd" => move.short.to_bytes(),
+        "gn" => move.by.name,
+        "ge" => move.by.email,
+        "gN" => manner.people.of(move.by).name,
+        "gE" => manner.people.of(move.by).email,
+        _ => move.why,
+      },
+      Option::None => b"",
     },
     _ => {
       let own = if name.starts_with("a") { commit.author } else { commit.committer }

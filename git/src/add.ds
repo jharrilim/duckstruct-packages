@@ -124,15 +124,27 @@ pub f only(
   let is_meant = f(entry: Entry) = status::matches(paths, entry.path, entry.mode)
   let name = f(entry: Entry) =
     if entry.mode == object::SUBMODULE { entry.path + b"/" } else { entry.path }
-  let missing = for item in paths.unused(for entry in index.entries + old { name(entry) }) {
+  let missing = for item in paths.idle(for entry in index.entries + old { name(entry) }) {
     item.given
   }
   if missing.length() > 0 {
     Partial { index, after: index, missing }
   } else {
+    // (One that's no longer in the index is committed all the same, unless there's no such file.)
+    let gone = for entry in old where is_meant(entry) && index.stages(entry.path).length() == 0 {
+      entry
+    }
+    let infos =
+      file::infos(for entry in gone { worktree::place(top, entry.path) }, follow_links=false).await
     let nothing: Map<bytes, [Entry]> = [:]
-    let back = for entry in old where is_meant(entry)
-      && index.stages(entry.path).length() == 0 |nothing| |all| all.set(entry.path, [entry])
+    let back = for (entry, info) in gone.zip(infos) |nothing| |all| match info {
+      Result::Ok(info) => if info.kind is FileKind::Folder && entry.mode != object::SUBMODULE {
+        all
+      } else {
+        all.set(entry.path, [entry])
+      },
+      Result::Err(_) => all,
+    }
     let after = find(repo, top, index.with(back), Look { paths, others: false }).await?.index
     let now = for entry in after.entries where is_meant(entry) { entry }
     let rest = for entry in old where !is_meant(entry) {

@@ -278,10 +278,11 @@ pub f set_all(path: string, name: string, values: [string]): Task<Result<boolean
       Outcome::Done { data } => data,
       _ => data,
     }
-    let first = if values.length() == 1 { data } else { start }
-    let done = for value in values |first| |data| {
-      let change = if values.length() == 1 { Change::SetAll(value) } else { Change::Add(value) }
-      match changed(data, path, name, change)? { Outcome::Done { data } => data, _ => data }
+    let done = for value in values |start| |data| {
+      match changed(data, path, name, Change::Add(value))? {
+        Outcome::Done { data } => data,
+        _ => data,
+      }
     }
     Option::Some(done)
   }).await?

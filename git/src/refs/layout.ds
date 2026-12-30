@@ -28,7 +28,11 @@ pub enum Test { Something, Equals(string), Differs(string) }
 // `%(*authordate:short)`: the `*` is for what a tag is of.
 pub struct Field { name: string, how: string = "", inner: boolean = false }
 
-pub struct Layout { pieces: [Piece], reads: boolean, has_color: boolean }
+pub struct Layout {
+  pieces: [Piece],
+  reads: boolean,
+  color: string, // the last one it names
+}
 
 let NAMES = [
   "refname",
@@ -104,7 +108,7 @@ pub f parse(format: string): Result<Layout, GitError> {
   Layout {
     pieces: read.pieces,
     reads: any(read.pieces, f(one: Field) = !OUTSIDE.contains(one.name) || one.inner),
-    has_color: any(read.pieces, f(one: Field) = one.name == "color"),
+    color: last_color(read.pieces, "reset"),
   }
 }
 
@@ -115,6 +119,15 @@ f any(pieces: [Piece], test: f(Field): boolean): boolean = pieces.any(f(piece) =
   Piece::If { tried, then, otherwise } =>
     any(tried, test) || any(then, test) || any(otherwise, test),
 })
+
+f last_color(pieces: [Piece], start: string): string =
+  for piece in pieces |start| |last| match piece {
+    Piece::Text(_) => last,
+    Piece::Value(field) => if field.name == "color" { field.how } else { last },
+    Piece::Align { inner } => last_color(inner, last),
+    Piece::If { tried, then, otherwise } =>
+      last_color(otherwise, last_color(then, last_color(tried, last))),
+  }
 
 f digit(byte: u8): i32 = if byte >= 48u8 && byte <= 57u8 {
   byte as i32 - 48
@@ -306,7 +319,7 @@ pub f item(repo: Repo, one: Ref, reads: boolean): Task<Result<Item, GitError>> {
 // What a layout says of `item`, without an end to its line.
 pub f shown(scene: Scene, layout: Layout, item: Item): Task<Result<bytes, GitError>> {
   let text = joined(scene, layout.pieces, item).await?
-  if layout.has_color && scene.colors { text + b"\x1b[m" } else { text }
+  if layout.color != "reset" && scene.colors { text + b"\x1b[m" } else { text }
 }
 
 f joined(scene: Scene, pieces: [Piece], item: Item): Task<Result<bytes, GitError>> =

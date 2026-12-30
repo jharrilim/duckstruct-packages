@@ -79,6 +79,9 @@ pub f done(
   args: [string],
   out: Out = out::NOTHING,
 ): Task<Result<(i32, Out), GitError | FlagError | ProcessError | Usage>> {
+  // (For tags only, that's `HEAD` if there's nothing after it.)
+  let is_bare = args.length() > 0 && args[args.length() - 1] == "--points-at"
+  let args = if is_bare { args + ["HEAD"] } else { args }
   let given = flags().parse(for arg in listed::joined(args) { with_lines(arg) })?
   let named = given.rest() + listed::after(given)
   let repo = setup.open().await?

@@ -644,6 +644,9 @@ f long(
   let paint = f(color: string, text: string) = painted(color, colors.none, text)
   let say = f(out: Out, text: string) = out.put((paint(colors.header, text) + "\n").to_bytes())?
   let hint = f(out: Out, text: string) = if hints { say(out, "  (${text})")? } else { out }
+  // (The message for a commit has these, too.)
+  let has_hints = show.repo.config.is_on("advice.statushints", true)
+  let help = f(out: Out, text: string) = if has_hints { say(out, "  (${text})")? } else { out }
 
   let on = match (name, head) {
     ("", Option::Some(head)) => {
@@ -659,7 +662,8 @@ f long(
   }
   let start = telling.out.put((paint(colors.header, "") + on + "\n").to_bytes())?
   let start = match (other, is_first) {
-    (Option::Some(other), false) => tracking::say(start, say, hint, other)?.line("")?,
+    (Option::Some(other), false) =>
+      tracking::say(start, say, help, other, telling.for_commit)?.line("")?,
     _ => start,
   }
 

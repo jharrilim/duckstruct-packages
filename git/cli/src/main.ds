@@ -17,6 +17,7 @@ use commands::ls_files
 use commands::ls_remote
 use commands::ls_tree
 use commands::mv
+use commands::reflog
 use commands::reset
 use commands::restore
 use commands::rev_list
@@ -69,6 +70,7 @@ Usage: dgit [-C <folder>] [-c <name>=<value>] [--git-dir=<folder>] [--work-tree=
   rev-parse     Gives the ids that revisions name, and says where things are
   rev-list      Lists the ids of commits
   log           Shows commits, the latest first
+  reflog        Shows what a branch, or HEAD, has been
 
 `dgit <command> --help` says what each takes."
 
@@ -96,6 +98,7 @@ f run(
     "checkout" => checkout::run(setup, rest).await?,
     "switch" => switch::run(setup, rest).await?,
     "restore" => restore::run(setup, rest).await?,
+    "reflog" => reflog::run(setup, rest).await?,
     "reset" => reset::run(setup, rest).await?,
     "commit" => commit::run(setup, rest).await?,
     "commit-tree" => commit_tree::run(setup, rest).await?,

@@ -11,13 +11,14 @@ use root::src::asked
 use root::src::commits
 use root::src::commits::{ Merges, Shown }
 use root::src::diffs
+use root::src::moves
 use root::src::out
 use root::src::setup::{ Setup }
 
 pub f flags(): Flags = diffs::with_flags(
   commits::with_flags(
     asked::with_flags(Flags::new("dgit log", "Shows commits, the latest first.")),
-  ),
+  ).switch("walk-reflogs", "g", "What the refs have been, as their logs have it, and not history"),
 )
 
 pub f run(
@@ -33,7 +34,7 @@ pub f shown(
   setup: Setup,
   args: [string],
 ): Task<Result<Shown, GitError | FlagError | ProcessError | Usage>> {
-  let given = match flags().parse(args::prepared(diffs::prepared(args))) {
+  let given = match flags().parse(args::prepared(diffs::prepared(commits::prepared(args)))) {
     Result::Ok(given) => given,
     Result::Err(error) => match error {
       FlagError::Unknown { flag } =>
@@ -44,23 +45,27 @@ pub f shown(
   let repo = setup.open().await?
   let request = asked::read(repo, given, "HEAD").await?
   let showing = commits::showing(repo, given, request.paths, false, Merges::None).await?
-  // If only some commits are shown, only those count.
-  let most = if showing.only_changes { request.choice.most } else { -1 }
-  let begun = History {
-    walk: walk::start(Source { ...revision::source_of(repo), keeps: true }, request.route).await?,
-    choice: if most >= 0 { Choice { ...request.choice, most: -1 } } else { request.choice },
-  }
-  let is_enough = f(shown: Shown) = most >= 0 && shown.count >= most
-  (while !s.history.is_done && !is_enough(s.shown) |{
-    history: begun,
-    shown: Shown { out: out::NOTHING },
-  }| |s| {
-    let part = history::more(s.history).await?
-    let shown = for step in part.steps |s.shown| |shown| if is_enough(shown) {
-      shown
-    } else {
-      commits::write(shown, showing, step).await?
+  if given.on("walk-reflogs") {
+    moves::write(repo, given, request, showing, Shown { out: out::NOTHING }).await?
+  } else {
+    // If only some commits are shown, only those count.
+    let most = if showing.only_changes { request.choice.most } else { -1 }
+    let begun = History {
+      walk: walk::start(Source { ...revision::source_of(repo), keeps: true }, request.route).await?,
+      choice: if most >= 0 { Choice { ...request.choice, most: -1 } } else { request.choice },
     }
-    { history: part.history, shown }
-  }).shown
+    let is_enough = f(shown: Shown) = most >= 0 && shown.count >= most
+    (while !s.history.is_done && !is_enough(s.shown) |{
+      history: begun,
+      shown: Shown { out: out::NOTHING },
+    }| |s| {
+      let part = history::more(s.history).await?
+      let shown = for step in part.steps |s.shown| |shown| if is_enough(shown) {
+        shown
+      } else {
+        commits::write(shown, showing, step).await?
+      }
+      { history: part.history, shown }
+    }).shown
+  }
 }

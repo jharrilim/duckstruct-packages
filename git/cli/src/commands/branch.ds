@@ -1,7 +1,7 @@
 use file
 use flags::{ FlagError, Flags, Parsed }
 use git::branch
-use git::branch::{ Follow, Followed }
+use git::branch::{ Follow, Followed, Start }
 use git::config
 use git::config::edit
 use git::error::{ GitError, io }
@@ -130,18 +130,9 @@ pub f done(
         })?
       }
       let to = given.get("set-upstream-to")
-      let start = branch::start_of(repo, to, Follow::Always).await
-      let is_gone = match start {
-        Result::Ok(_) => false,
-        Result::Err(error) => error.message().ends_with("does not exist"),
-      }
-      if is_gone && repo.config.is_on("advice.setupstreamfailure", true) {
-        os::eprint("fatal: the requested upstream branch '${to}' does not exist\n${HOW}")
-        (128, out)
-      } else {
-        let followed = branch::follow(repo, name, start?.from).await?
-        (0, told(out, branch::short(name), followed, given.on("quiet"))?)
-      }
+      let start = start_of(repo, to, Follow::Always).await?
+      let followed = branch::follow(repo, name, start.from).await?
+      (0, told(out, branch::short(name), followed, given.on("quiet"))?)
     },
     "unfollow" => {
       let name = one_of(repo, named, on, "unset upstream of HEAD").await?
@@ -207,9 +198,23 @@ pub f new(
       Option::None => {},
     }
   }
-  let start = branch::start_of(repo, from, follow).await?
+  let start = start_of(repo, from, follow).await?
   let followed = branch::make(repo, ref, start, follow, forced, logs=logs).await?
   Made { name: branch::short(ref), followed, was_there }
+}
+
+f start_of(repo: Repo, name: string, follow: Follow): Task<Result<Start, GitError>> {
+  let start = branch::start_of(repo, name, follow).await
+  let is_gone = match start {
+    Result::Ok(_) => false,
+    Result::Err(error) => error.message().starts_with("the requested upstream branch"),
+  }
+  if is_gone && repo.config.is_on("advice.setupstreamfailure", true) {
+    Result::Err(GitError::Invalid {
+      why: "the requested upstream branch '${name}' does not exist\n${HOW}",
+    })?
+  }
+  start?
 }
 
 // Says what the branch `name` follows now.
@@ -314,7 +319,7 @@ f remove(
   let say = f(why: string) { os::eprint("error: ${why}") }
   let none: [(string, Ref)] = []
   let kept = for name in named |{ all: none, wrong: false }| |s| {
-    let own = match revision::prior(repo, name).await? {
+    let own = match if is_remote { Option::None } else { revision::prior(repo, name).await? } {
       Option::Some(own) => own,
       Option::None => name,
     }

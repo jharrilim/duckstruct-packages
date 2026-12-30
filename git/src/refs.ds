@@ -102,6 +102,15 @@ impl Refs {
   }
 }
 
+impl Refs {
+  // Whether the ref `name` has a log.
+  f has_log(self, name: string): Task<boolean> =
+    is_valid(name) && match file::info("${self.folder}/logs/${name}").await {
+      Result::Ok(info) => info.kind is FileKind::File,
+      Result::Err(_) => false,
+    }
+}
+
 // What's noted in a ref's log when it's changed.
 pub struct Note {
   by: Person,
@@ -155,6 +164,59 @@ pub f in_the_way(refs: Refs, name: string): Task<Result<Option<string>, GitError
 }
 
 impl Refs {
+  // Takes what `drops` says out of the log of `name`: it's given each change, and how many came after it. With `mends`, each
+  // of those left starts from where the one before it ended, and with `puts`, the ref is what the last of them made it, if
+  // it holds an id itself. With `tries`, nothing is changed.
+  f forget(
+    self,
+    name: string,
+    drops: f(Logged, i32): boolean,
+    mends: boolean = false,
+    tries: boolean = false,
+    puts: boolean = false,
+  ): Task<Result<boolean, GitError>> {
+    let path = "${self.folder}/logs/${name}"
+    fs::locked("${self.folder}/${name}", f(ref: Lock): Task<Result<boolean, GitError>> {
+      let lines = match io_if_there(file::read_bytes(path).await)? {
+        Option::Some(data) => text::lines(data),
+        Option::None => [],
+      }
+      let start = { text: b"", last: Option::None }
+      let done = for i in 0..lines.length() |start| |s| {
+        let line = lines[i]
+        let one = logged(line, self.hash, path)?
+        if drops(one, lines.length() - 1 - i) {
+          s
+        } else {
+          let from = match s.last {
+            Option::Some(id) => id,
+            Option::None => self.hash.zero(),
+          }
+          let own = if mends {
+            from.hex().to_bytes() + line.slice(self.hash.width() * 2)
+          } else {
+            line
+          }
+          { text: s.text + own + b"\n", last: Option::Some(one.to) }
+        }
+      }
+      let is_own = match self.read(name).await? {
+        Option::Some(Target::Id(_)) => true,
+        _ => false,
+      }
+      if !tries && lines.length() > 0 {
+        fs::locked(path, f(lock: Lock) = lock.replace(done.text).await?).await?
+        match done.last {
+          Option::Some(id) => if puts && is_own {
+            ref.replace("${id}\n".to_bytes()).await?
+          },
+          Option::None => {},
+        }
+      }
+      true
+    }).await?
+  }
+
   // Makes `name` hold `to`, if it still holds `from`: with `None`, if there's no such ref yet.
   f update(
     self,

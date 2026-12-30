@@ -149,7 +149,7 @@ pub f run(
       let current = worktree::compare(repo, top, index, index.entries).await?
       (worktree::refreshed(index, current), (index.conflicts(), true))
     }).await?
-    refuse(clashes)?
+    if order.shows.length() == 0 { refuse(clashes)? }
     make(setup, repo, repo.index, Option::None, head, under, order, given, who).await?
   } else {
     fs::locked(repo.index, f(lock: Lock) {
@@ -159,7 +159,7 @@ pub f run(
       if order.all || order.adds {
         let after =
           add::find(repo, top, before, add::Look { paths, others: false, any: true }).await?.index
-        refuse(after.conflicts())?
+        if order.shows.length() == 0 { refuse(after.conflicts())? }
         lock.fill(worktree::written(repo, top, before, after, from).await?).await?
         let own = repo.index + ".lock"
         make(setup, repo, own, Option::Some(lock), head, under, order, given, who).await?
@@ -179,6 +179,9 @@ pub f run(
         if part.missing.length() > 0 {
           1
         } else {
+          for path in part.after.conflicts() {
+            os::stdout().write_bytes(path + b": needs merge\n")?
+          }
           lock.fill(worktree::written(repo, top, before, part.after, from).await?).await?
           let own = "${repo.folder}/next-index-${os::pid()}.lock"
           fs::ours(own)
@@ -242,7 +245,6 @@ f order_of(
   ])?
   both([("--reset-author", given.on("reset-author")), ("--author", has("author"))])?
   both([("--squash", has("squash")), ("--fixup", has("fixup"))])?
-  both([("-i/--include", given.on("include")), ("-o/--only", given.on("only")), ("-a/--all", all)])?
   if amends {
     if head.commit is Option::None { wrong("You have nothing to amend.")? }
     if under is Under::Merge { wrong("You are in the middle of a merge -- cannot amend.")? }
@@ -262,14 +264,16 @@ f order_of(
   if amends && repo.config.get("notes.rewriteref") is Option::Some {
     fail(GitError::Unsupported { what: "`notes.rewriteRef`" })?
   }
+  let is_same = has("reuse-message") || has("reedit-message") || amends && !has("fixup")
+  if given.on("reset-author") && !is_same && !(under is Under::Pick) {
+    wrong("--reset-author can be used only with -C, -c or --amend.")?
+  }
+  both([("-i/--include", given.on("include")), ("-o/--only", given.on("only")), ("-a/--all", all)])?
   let from =
     if has("reuse-message") { given.get("reuse-message") }
     else if has("reedit-message") { given.get("reedit-message") }
     else if amends && !has("fixup") { "HEAD" }
     else { "" }
-  if from == "" && given.on("reset-author") && !(under is Under::Pick) {
-    wrong("--reset-author can be used only with -C, -c or --amend.")?
-  }
   if all && named.length() > 0 { wrong("paths '${named[0]} ...' with -a does not make sense")? }
   let is_edited =
     if is_not_edited { false }
@@ -363,7 +367,21 @@ f make(
     Option::None => tree != nothing,
   }
   if order.shows.length() > 0 {
-    let is_ready = differs(tree_now().await?) || under is Under::Merge
+    // (Conflicts aren't something to commit.)
+    let index = index::open(file, repo.hash).await?
+    let clashes = index.conflicts()
+    let old = match before {
+      Option::Some(tree) => if clashes.length() > 0 {
+        tree::entries(repo.store, tree).await?
+      } else {
+        []
+      },
+      Option::None => [],
+    }
+    let sound = for entry in index.entries where entry.stage == 0 { entry }
+    let kept = for entry in old where clashes.contains(entry.path) { entry }
+    let entries = (sound + kept).sort_by(f(entry) = entry.path)
+    let is_ready = differs(tree::write(repo.store, entries).await?) || under is Under::Merge
     status::shown(setup, order.shows, telling).await?.flush()?
     if is_ready { 0 } else { 1 }
   } else {
@@ -388,7 +406,8 @@ f make(
       }
       let who = committer.name + b" <" + committer.email + b">"
       let comment = comment_in(repo)?
-      let text = if order.signs { message::signed(text, who, comment=comment) } else { text }
+      let mark = if comment == "" { "#" } else { comment }
+      let text = if order.signs { message::signed(text, who, comment=mark) } else { text }
       let comment = if comment == "" { free_comment(text)? } else { comment }
       let is_merge = order.amends && commit_of(repo, "HEAD").await?.parents.length() > 1
       let tree = tree_now().await?
@@ -727,7 +746,8 @@ f below(
     ""
   } else {
     (if is_cut { cut } else { "" })
-      + as_comment("\nIt looks like you may be committing a ${doing.0}.\nIf this is not correct, please run\n\tgit update-ref -d ${doing.1}\nand try again.\n\n")
+      + as_comment("\nIt looks like you may be committing a ${doing.0}.\nIf this is not correct, please run\n\tgit update-ref -d ${doing.1}\nand try again.\n")
+      + "\n"
   }
   let lines = if order.may_say_nothing { "" } else { "An empty message aborts the commit.\n" }
   let how = match order.cleanup {
@@ -1036,5 +1056,45 @@ test "runs hooks, which can stop it or change the message" {
     assert(run(setup, ["-q", "--amend", "--no-edit"]).await? == 0)
     let now = made.git(["rev-parse", "HEAD"]).await?.trim()
     assert(file::read(made.path + "/rewritten").await? == "${head.trim()} ${now}\n")
+  }
+}
+
+test "commits only the files it's given" {
+  with let made = fixture::empty(Hash::Sha1).await? {
+    let setup = ours_in(made, ["core.commentChar=auto"])
+    let write = f(name: string, text: string) = file::write("${made.path}/${name}", text).await?
+    let commit = f(args: [string]) = run(setup, ["-q"] + args).await?
+    write("a", "1\n").await?
+    write("b", "1\n").await?
+    made.git(["add", "."]).await?
+    assert(commit(["-m", "One"]).await? == 0)
+    made.git(["checkout", "-q", "-b", "side"]).await?
+    write("b", "2\n").await?
+    assert(commit(["-m", "Two", "b"]).await? == 0)
+    made.git(["checkout", "-q", "-"]).await?
+    write("b", "3\n").await?
+    assert(commit(["-m", "Three", "b"]).await? == 0)
+
+    // With a conflict in another file:
+    assert(made.git(["cherry-pick", "-n", "side"]).await is Result::Err)
+    write("a", "2\n").await?
+    assert(run(setup, ["-q", "-m", "All"]).await is Result::Err)
+    assert(run(setup, ["--short"]).await? == 1)
+    assert(run(setup, ["--short", "-i", "a"]).await? == 0)
+    assert(commit(["-s", "-m", "# Four\nx", "a"]).await? == 0)
+    let said = "# Four\nx\n\nSigned-off-by: B Duck <b@example.com>\n\n"
+    assert(made.git(["log", "-1", "--format=%B"]).await? == said)
+    assert(made.git(["status", "--porcelain"]).await? == "UU b\n")
+    made.git(["checkout", "-q", "-f", "HEAD"]).await?
+
+    // A file that's a folder now:
+    file::remove(made.path + "/a").await?
+    file::make_folder(made.path + "/a").await?
+    write("a/in", "3\n").await?
+    made.git(["add", "-N", "a/in"]).await?
+    assert(commit(["-m", "Five", "a"]).await? == 0)
+    assert(made.git(["ls-files"]).await? == "a/in\nb\n")
+    let done = made.git(["log", "-1", "--no-renames", "--name-status", "--format="]).await?
+    assert(done == "D\ta\nA\ta/in\n")
   }
 }

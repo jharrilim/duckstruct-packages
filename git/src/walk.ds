@@ -224,6 +224,13 @@ f narrowed(
   }
 }
 
+// The commit `id`, and whether it changed nothing of what `route` is about.
+pub f narrowed_at(source: Source, route: Route, id: Oid): Task<Result<Step, GitError>> {
+  let step = step_at(source, id).await?
+  let same = narrowed(source, route, step, [:], f(_) = true).await?.step.same
+  Step { ...step, same }
+}
+
 f said_of(narrow: Narrow, tree: Oid): Task<Result<bytes, GitError>> =
   match narrow { Narrow::Exact { at } => at(tree).await?, _ => b"" }
 

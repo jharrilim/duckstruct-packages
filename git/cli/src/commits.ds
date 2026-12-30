@@ -63,6 +63,29 @@ pub f with_flags(flags: Flags): Flags = flags
   .switch("combined", "c", "The same, with all that's different from every parent")
   .switch("no-diff-merges", "", "Nothing of what merges changed")
 
+// `args` with only the last of the flags that name a format. An earlier `--oneline` still has ids be short, unless it's
+// `raw`.
+pub f prepared(args: [string]): [string] {
+  let own = args.take_while(f(arg) = arg != "--")
+  let is_format = f(arg: string) =
+    arg == "--oneline"
+      || arg == "--format"
+      || arg == "--pretty"
+      || arg.starts_with("--format=")
+      || arg.starts_with("--pretty=")
+  let all = for arg in own where is_format(arg) { arg }
+  if all.length() < 2 {
+    args
+  } else {
+    let last = all[all.length() - 1]
+    let is_short = all.contains("--oneline") && last != "--oneline" && !last.ends_with("=raw")
+    (if is_short { ["--abbrev-commit"] } else { [] })
+      + (for arg in own where !is_format(arg) { arg })
+      + [last]
+      + args.slice(own.length())
+  }
+}
+
 // How to show them: as the flags say, or else as the settings do.
 pub f manner_of(repo: Repo, given: Parsed): Task<Result<Manner, GitError>> {
   let config = repo.config
@@ -101,7 +124,14 @@ pub f manner_of(repo: Repo, given: Parsed): Task<Result<Manner, GitError>> {
     "no" => false,
     _ => config::is_true(decorate),
   }
-  let format = format::parse(name, config)?
+  let format = format::parse(
+    if name == "reference" && given.get("date") != "" {
+      "tformat:%C(auto)%h (%s, %ad)"
+    } else {
+      name
+    },
+    config,
+  )?
   if config.is_on("log.showsignature", false) {
     fail(GitError::Unsupported { what: "`log.showSignature`" })?
   }
@@ -122,7 +152,9 @@ pub f manner_of(repo: Repo, given: Parsed): Task<Result<Manner, GitError>> {
     color: out::has_colors(color),
     short: !given.on("no-abbrev-commit")
       && (
-        given.on("oneline") || given.on("abbrev-commit") || config.is_on("log.abbrevcommit", false)
+        given.on("oneline")
+          || given.on("abbrev-commit")
+          || config.is_on("log.abbrevcommit", false) && format != Format::Raw
       ),
     now: date::now(),
     // A format that asks for them has them, whether or not they'd be shown otherwise.

@@ -86,7 +86,7 @@ f shown(
   }
   let wanted = diffs::read(repo, given, true, kinds, repo.prefix)?
   let top = match repo.work_tree { Option::Some(top) => top, Option::None => "" }
-  let named = pathspec::read(sorted.paths, repo.prefix, top)?
+  let named = pathspec::read(sorted.paths, repo.prefix, top, whole=true)?
   let sides = if given.on("merge-base") && sides.length() > 0 {
     since_base(repo, sides).await?
   } else {

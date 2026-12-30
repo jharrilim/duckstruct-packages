@@ -1,13 +1,15 @@
 // Names for objects, as people write them: `main`, `HEAD~2`, `v1.0^{tree}`, `main:src/lib.ds`, the
 // start of an id, and ranges such as `main..topic`.
+use date
 use error::{ GitError, fail }
 use index
 use object
-use object::{ Kind }
+use object::{ Kind, Person }
+use os
 use oid::{ Hash, Oid }
 use path
 use refs
-use refs::{ Ref }
+use refs::{ Logged, Ref }
 use refspec::{ Refspec }
 use regex::{ Regex }
 use repository::{ Repo }
@@ -352,9 +354,14 @@ pub f find_ref(repo: Repo, text: string): Task<Result<Option<Ref>, GitError>> {
     } else {
       match number {
         Option::Some(number) => once(repo, before, number as i32).await?,
-        Option::None => {
+        Option::None => if inside.to_lowercase() == "push" {
           fail(GitError::Unsupported { what: "`@{${inside}}`" })?
           Option::None
+        } else {
+          match date::parse(inside, date::now()) {
+            Result::Ok(time) => then(repo, before, time).await?,
+            Result::Err(_) => Option::None,
+          }
         },
       }
     }
@@ -378,6 +385,28 @@ pub f find_start(repo: Repo, text: string): Task<Result<Option<Oid>, GitError>> 
         if bases.length() == 1 { Option::Some(bases[0]) } else { Option::None }
       },
       _ => Option::None,
+    }
+  }
+}
+
+// The whole name of the ref `text`, if it has a log, or of the one it leads to, if that has.
+pub f log_of(repo: Repo, text: string): Task<Result<Option<string>, GitError>> {
+  let none: Option<string> = Option::None
+  for (before, after) in PLACES |none| |found| {
+    let name = before + text + after
+    if found is Option::Some {
+      found
+    } else {
+      match repo.refs.resolve(name).await? {
+        Option::Some(one) => if repo.refs.has_log(name).await {
+          Option::Some(name)
+        } else if one.leads_to != "" && repo.refs.has_log(one.leads_to).await {
+          Option::Some(one.leads_to)
+        } else {
+          found
+        },
+        Option::None => found,
+      }
     }
   }
 }
@@ -430,8 +459,41 @@ f branch_or_id(repo: Repo, name: string): Task<Result<Option<Ref>, GitError>> =
     },
   }
 
-// What the ref `text` (or the branch we're on, if it's "") held `count` changes ago.
-f once(repo: Repo, text: string, count: i32): Task<Result<Option<Ref>, GitError>> {
+// What the ref `text` held at `time`. If its log doesn't go back that far, it's what it held first.
+f then(repo: Repo, text: string, time: i64): Task<Result<Option<Ref>, GitError>> =
+  match logged(repo, text).await? {
+    Option::Some((one, log)) => {
+      let date = f(by: Person) = date::shown(by, date::named("rfc2822")?, time)?
+      let name = if text == "" && one.leads_to != "" { one.leads_to } else { one.name }
+      let id = match log.position(f(move) = move.by.time <= time) {
+        Option::Some(at) => {
+          let move = log[at]
+          if at == 0 && move.by.time != time && move.to != one.id {
+            os::eprint("warning: log for ref ${name} unexpectedly ended on ${date(move.by)?}")
+            one.id
+          } else {
+            if at > 0 && log[at - 1].from != move.to {
+              os::eprint("warning: log for ref ${name} has gap after ${date(move.by)?}")
+            }
+            move.to
+          }
+        },
+        Option::None => if log.length() == 0 {
+          Result::Err(GitError::Invalid { why: "log for ${name} is empty" })?
+        } else {
+          let first = log[log.length() - 1]
+          let short = if text == "" { one.leads_to.replace_first("refs/heads/", "") } else { text }
+          os::eprint("warning: log for '${short}' only goes back to ${date(first.by)?}")
+          if first.from.is_zero() { first.to } else { first.from }
+        },
+      }
+      Option::Some(Ref { name: "", id })
+    },
+    Option::None => Option::None,
+  }
+
+// The ref that `text` is short for, or the branch we're on if it's "", with its log.
+f logged(repo: Repo, text: string): Task<Result<Option<(Ref, [Logged])>, GitError>> {
   let found = if text == "" {
     repo.refs.resolve("HEAD").await?
   } else {
@@ -446,15 +508,30 @@ f once(repo: Repo, text: string, count: i32): Task<Result<Option<Ref>, GitError>
   } else {
     first
   }
+  Option::Some((one, log))
+}
+
+// What the ref `text` (or the branch we're on, if it's "") held `count` changes ago.
+f once(repo: Repo, text: string, count: i32): Task<Result<Option<Ref>, GitError>> {
+  let Option::Some((one, log)) = logged(repo, text).await? else { Option::None }
   if count == 0 {
     Option::Some(Ref { ...one, name: "" })
   } else {
-    if count > log.length() || log[count - 1].from.is_zero() {
-      fail(GitError::NotFound {
-        what: "`${text}@{${count}}`, as its log has only ${log.length()} entries,",
+    // (A branch that's renamed goes away and comes back.)
+    let ids = for move in log.slice(count - 1, count + 1) |[]| |ids| ids + [move.from, move.to]
+    let held = for id in ids where !id.is_zero() { id }
+    if count > log.length() || count == log.length() && log[count - 1].from.is_zero() {
+      let name = if text == "" { one.leads_to.replace_first("refs/heads/", "") } else { text }
+      let whole = if text == "" && one.leads_to != "" { one.leads_to } else { one.name }
+      fail(GitError::Invalid {
+        why: if log.length() == 0 {
+          "log for ${whole} is empty"
+        } else {
+          "log for '${name}' only has ${log.length()} entries"
+        },
       })?
     }
-    Option::Some(Ref { name: "", id: log[count - 1].from })
+    Option::Some(Ref { name: "", id: held[0] })
   }
 }
 
