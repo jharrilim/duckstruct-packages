@@ -12,6 +12,7 @@
 // - walk.ds        history, in each of git's orders; history.ds picks some of it, and objects.ds lists
 //                  what it needs
 // - format.ds      commits as `git log` shows them, with date.ds, mailmap.ds and notes.ds
+// - index.ds       what the next commit will hold; names.ds says which paths it may have
 // - config.ds      settings
 // - convert.ds     which files git would change as it adds them, which isn't supported yet
 use config
@@ -24,7 +25,9 @@ use fs
 use glob
 use history
 use history::{ Choice, History }
+use index
 use mailmap
+use names
 use notes
 use object
 use object::{ Commit, Kind, Object }

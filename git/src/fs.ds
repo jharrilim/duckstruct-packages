@@ -1,5 +1,5 @@
-// Writing files so that nobody ever sees half of one.
-use error::{ GitError, io }
+// Writing files so that nobody ever sees half of one, and so that two programs don't change one at once.
+use error::{ GitError, io, io_if_there }
 use file
 use file::{ OpenMode }
 use path
@@ -28,6 +28,46 @@ f write_new(path: string, data: bytes, mode: string): Task<Result<boolean, FileE
     out.sync_to_disk().await?
   }
 
+// The file `path`, which only we may change now. Its new content goes in `path.lock`, which git makes too
+// before it changes one.
+pub struct Lock { path: string }
+
+impl Lock {
+  // Puts `data` in place of what's there.
+  f replace(self, data: bytes): Task<Result<boolean, GitError>> {
+    let beside = self.path + ".lock"
+    with let out = io(file::open(beside, OpenMode::Update).await)? {
+      io(out.write(data).await)?
+      io(out.sync_to_disk().await)?
+    }
+    io(file::rename(beside, self.path).await)?
+  }
+
+  // Takes the file away.
+  f remove(self): Task<Result<boolean, GitError>> {
+    io_if_there(file::remove(self.path).await)?
+    true
+  }
+}
+
+// Does `work` while the file `path` is locked, and gives what that gives. It's an error if another
+// program has locked it.
+pub f locked<T, E>(path: string, work: f(Lock): Task<Result<T, E>>): Task<Result<T, GitError | E>> {
+  let beside = path + ".lock"
+  match file::open(beside, OpenMode::New, permissions=file::default_mode("666").await).await {
+    Result::Ok(made) => made.close(),
+    Result::Err(error) => if error is FileError::Exists {
+      Result::Err(GitError::Locked { path })?
+    } else {
+      Result::Err(GitError::File { error })?
+    },
+  }
+  let done = work(Lock { path }).await
+  // (It's gone already if the file was replaced.)
+  let _ = file::remove(beside).await
+  done?
+}
+
 // Where the folder or file `path`, which is whole, really is: the same, with no links on the way.
 pub f real(path: string): Task<string> {
   let start = { at: "", rest: path.split("/"), links: 0i32 }
@@ -52,4 +92,33 @@ pub f real(path: string): Task<string> {
     }
   }
   if end.at == "" { "/" } else { end.at }
+}
+
+test "only one at a time can change a file" {
+  with let folder = file::temp_folder("git-").await? {
+    let path = folder.path + "/index"
+    let change = f(data: bytes) = locked(path, f(lock: Lock): Task<Result<i32, GitError>> {
+      // Nobody else can meanwhile.
+      let other = locked(path, f(_: Lock): Task<Result<i32, GitError>> {
+        file::exists(path).await
+        Result::Ok(1)
+      }).await
+      assert(match other {
+        Result::Err(error) => error is GitError::Locked,
+        Result::Ok(_) => false,
+      })
+      lock.replace(data).await?
+      5
+    }).await
+    assert(change(b"one").await? == 5 && change(b"two").await? == 5)
+    assert(file::read(path).await? == "two" && !file::exists(path + ".lock").await)
+
+    // What fails leaves it as it was.
+    let failed = locked(path, f(_: Lock): Task<Result<i32, GitError>> {
+      io(file::read_bytes(path + "/none").await)?
+      1
+    }).await
+    assert(match failed { Result::Err(error) => error is GitError::File, Result::Ok(_) => false })
+    assert(file::read(path).await? == "two" && !file::exists(path + ".lock").await)
+  }
 }

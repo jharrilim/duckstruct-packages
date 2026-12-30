@@ -17,14 +17,14 @@ use thread::{ shared, Shared }
 pub struct Pack {
   path: string, // its files', without `.pack` or `.idx`
   hash: Hash,
-  index: Index,
+  index: PackIndex,
   size: i64, // how many bytes the pack has
   windows: Shared<Windows>,
   made: Shared<Made>,
 }
 
 // The index, as it is in its file.
-struct Index { data: bytes, version: i32, width: i32, count: i32 }
+struct PackIndex { data: bytes, version: i32, width: i32, count: i32 }
 
 // Parts of the pack that have been read. The one at `n` starts `n * WINDOW` bytes into it.
 struct Windows { parts: Map<i64, bytes> }
@@ -63,7 +63,7 @@ pub f open(path: string, hash: Hash): Task<Result<Pack, GitError>> {
 
 let MAGIC = b"\xfftOc\x00\x00\x00\x02"
 
-f read_index(data: bytes, hash: Hash, what: string): Result<Index, GitError> {
+f read_index(data: bytes, hash: Hash, what: string): Result<PackIndex, GitError> {
   let width = hash.width()
   let version = if data.starts_with(MAGIC) { 2 } else { 1 }
   let head = if version == 2 { 8 } else { 0 }
@@ -80,10 +80,10 @@ f read_index(data: bytes, hash: Hash, what: string): Result<Index, GitError> {
   let more = (length as i64) - least
   let fits = more == 0i64 || version == 2 && more > 0i64 && more % 8i64 == 0i64
   if !is_in_order.ok || !fits { damaged(what, "its parts don't fit together")? }
-  Index { data, version, width, count: count as i32 }
+  PackIndex { data, version, width, count: count as i32 }
 }
 
-impl Index {
+impl PackIndex {
   // The id that's `at`th in order.
   f id(self, at: i32): bytes {
     let start = if self.version == 2 {
