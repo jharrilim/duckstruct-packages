@@ -18,7 +18,7 @@ use root::src::store::delta
 use root::src::store::entries
 use root::src::store::entries::{ Base, Entries }
 use root::src::store::loose
-use thread::{ thread }
+use thread::{ processors, shared, thread, Shared }
 
 // What was in a pack that has been taken in.
 pub struct Taken {
@@ -87,7 +87,12 @@ struct Plan {
   keeps: boolean, // whether to keep the objects, and not only their ids
 }
 
-// Some of the objects, once they're made: the id of the item at each place, and what they lead to.
+// How many objects have to be in a pack for more than one thread to work on it, and how many roots each takes
+// at once.
+let MANY = 1000
+let AT_ONCE = 16
+
+// The part of the objects that one thread has made: the id of the item at each place, and what they lead to.
 struct Share {
   ids: [{ item: i32, id: Oid }],
   links: Map<Oid, boolean>,
@@ -289,8 +294,29 @@ f with(share: Share, at: i32, object: Object, hash: Hash, keeps: boolean): Resul
 struct Root { item: i32, id: Oid, base: Option<Object> }
 
 // Every object that's made from `roots`, and from what's made from them.
-f resolve(plan: Plan, roots: [Root]): Task<Result<Share, GitError>> =
-  for one in roots |nothing()| |share| with_family(plan, share, one).await?
+f resolve(plan: Plan, roots: [Root]): Task<Result<Share, GitError>> {
+  let turn = shared(0i32)
+  if plan.items.length() < MANY || roots.length() <= AT_ONCE {
+    resolve_some(plan, roots, turn).await?
+  } else {
+    let tasks = for _ in 0..processors() {
+      thread(f(_) = resolve_some(plan, roots, turn).await)
+    }
+    for share in tasks.await |nothing()| |all| joined(all, share?)
+  }
+}
+
+// Takes roots until there are none left. `turn` is the next one that nobody has taken.
+f resolve_some(plan: Plan, roots: [Root], turn: Shared<i32>): Task<Result<Share, GitError>> {
+  let done = while s.from < roots.length() |{ from: taken(turn), share: nothing() }| |s| {
+    let upto = if s.from + AT_ONCE > roots.length() { roots.length() } else { s.from + AT_ONCE }
+    let share = for at in s.from..upto |s.share| |share| with_family(plan, share, roots[at]).await?
+    { from: taken(turn), share }
+  }
+  done.share
+}
+
+f taken(turn: Shared<i32>): i32 = turn.change(f(at) = (at + AT_ONCE, at))
 
 f joined(one: Share, other: Share): Share = if one.ids.length() == 0 {
   other

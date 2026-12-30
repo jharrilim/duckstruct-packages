@@ -9,8 +9,9 @@ over HTTPS. That's all that `ds` needs of git to get its packages. Everyday comm
 
 It's for native programs, so it needs a `ds` built with LLVM. It has to be from Duckstruct's `dev` branch, as
 what [duckstruct#317](https://github.com/jharrilim/duckstruct/pull/317),
-[duckstruct#319](https://github.com/jharrilim/duckstruct/pull/319) and
-[duckstruct#321](https://github.com/jharrilim/duckstruct/pull/321) changed isn't on `main` yet.
+[duckstruct#319](https://github.com/jharrilim/duckstruct/pull/319),
+[duckstruct#321](https://github.com/jharrilim/duckstruct/pull/321) and
+[duckstruct#322](https://github.com/jharrilim/duckstruct/pull/322) changed isn't on `main` yet.
 
 ## Add it
 

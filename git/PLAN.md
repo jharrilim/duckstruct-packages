@@ -268,8 +268,8 @@ the helper programs git uses, such as `git-credential-osxkeychain`.
 | `ls-remote`, from GitHub | 0.15 | 0.13 |
 | `ds add` of `vector-db`, from GitHub | 0.63 | 0.48 |
 | `ds add` of a package in Duckstruct's repository, from GitHub | 1.50 | 1.83 |
-| `clone` of Duckstruct's repository, 24,600 objects, from GitHub | 2.68 | 3.52 |
-| `clone --bare`, 450,000 objects, from this machine | 7.11 | 7.73 |
+| `clone` of Duckstruct's repository, 24,600 objects, from GitHub | 2.86 | 3.29 |
+| `clone --bare`, 450,000 objects, from this machine | 6.85 | 6.73 |
 
 ### 4. Everyday work
 
@@ -298,7 +298,8 @@ Merging with renames, conflicts in the index and in files, and what's built on i
 ### 7. Large repositories
 
 - **Commands:** `gc`, `repack`, `prune`, `fsck`, `blame`
-- Reading commit graphs and packs' shared index (multi-pack-index), and using threads to index packs.
+- Reading commit graphs and packs' shared index (multi-pack-index). (Packs that arrive are taken in on several threads
+  already.)
 - **Done when:** on a repository with over 100,000 commits, each everyday command takes at most 3 times
   as long as git's.
 
