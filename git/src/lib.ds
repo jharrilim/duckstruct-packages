@@ -56,6 +56,8 @@ use diff::show
 use diff::stat
 use error
 use error::{ GitError, fail, need }
+use forward
+use forward::{ Way }
 use format
 use fs
 use glob
@@ -197,6 +199,44 @@ impl Repository {
     }
     let done = remote::fetch(self.repo, order, credential::nobody, Option::None).await?
     (Repository { repo: done.repo }, done.refs)
+  }
+
+  // Fetches, and has the branch we're on, and the files, go on to what that is for: what the settings say the branch follows,
+  // or the one thing that `specs` name. It gives the repository as it is after, and the commit we're at. It's an error if
+  // there are commits on both sides, as it can't merge yet, or if a file that's been changed is in the way. `from` is as for
+  // `fetch`, but for the one that the branch follows if it isn't given.
+  f pull(self, from: string = "", specs: [string] = []): Task<Result<(Repository, Oid), GitError>> {
+    let top = top_of(self.repo)?
+    let name = if from == "" { remote::usual(self.repo).await? } else { from }
+    let order = Order {
+      remote: remote::find(self.repo.config, name),
+      specs: for spec in specs { Refspec::parse(spec) },
+      why: "pull",
+    }
+    let { repo } = remote::fetch(self.repo, order, credential::nobody, Option::None).await?
+    let all = forward::fetched(repo).await?
+    if all.length() != 1 {
+      fail(GitError::Invalid { why: "there are ${all.length()} commits to go on to, not one" })?
+    }
+    let on = head::find(repo).await?
+    let way = match on.commit {
+      Option::Some(id) => forward::way(repo, id, all[0]).await?,
+      Option::None => Way::On,
+    }
+    if way is Way::Apart {
+      fail(GitError::Unsupported { what: "merging branches that have gone apart" })?
+    }
+    if way is Way::On {
+      reset::remember(repo, on, "pull: updating ORIG_HEAD").await?
+      let why = if on.commit is Option::Some { "pull: Fast-forward" } else { "initial pull" }
+      let { refused } = forward::go(repo, top, on, all[0], why).await?
+      if refused != checkout::NOTHING { fail(GitError::WouldLose { paths: refused.paths() })? }
+    }
+    let now = match on.commit {
+      Option::Some(id) => if way is Way::On { all[0] } else { id },
+      Option::None => all[0],
+    }
+    (Repository { repo }, now)
   }
 
   // Sends another repository what it's missing, and has its refs lead to that. `specs` are as git has them: `main`,
@@ -688,6 +728,15 @@ test "a repository can be cloned, and then fetched from" {
           assert(match main { Option::Some(ref) => ref.outcome == Outcome::Forward, _ => false })
           assert(one.resolve("origin/main").await?.hex() == new)
           assert(one.checkout(new).await?.hex() == new)
+          one.checkout("main").await?
+          file::write(folder.path + "/one/new.txt", "mine\n").await?
+          assert(one.pull().await is Result::Err)
+          file::remove(folder.path + "/one/new.txt").await?
+          let (one, now) = one.pull().await?
+          assert(now.hex() == new && one.status().await?.rows == [])
+          assert(file::read(folder.path + "/one/new.txt").await? == "new\n")
+          let (one, now) = one.pull("origin", ["side"]).await?
+          assert(now.hex() == new)
           made.git(["config", "http.receivepack", "true"]).await?
           one.make_branch("pond").await?
           let refs = one.push("origin", ["pond", "pond:refs/heads/main"]).await?

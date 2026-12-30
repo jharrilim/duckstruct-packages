@@ -584,7 +584,11 @@ f pushes(
                 (own.0, plain(own.1), plain(own.2)) == (its.0, plain(its.1), plain(its.2)),
                 step,
               )
-              assert(state(ours, "ours.git").await? == state(theirs, "theirs.git").await?, step)
+              assert(
+                compared::unlike(state(ours, "ours.git").await?, state(theirs, "theirs.git").await?)
+                  == "",
+                step,
+              )
             }
           }
         }

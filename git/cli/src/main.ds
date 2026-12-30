@@ -17,6 +17,7 @@ use commands::ls_files
 use commands::ls_remote
 use commands::ls_tree
 use commands::mv
+use commands::pull
 use commands::push
 use commands::reflog
 use commands::remote
@@ -47,6 +48,7 @@ Usage: dgit [-C <folder>] [-c <name>=<value>] [--git-dir=<folder>] [--work-tree=
   init          Makes a repository
   clone         Makes one of what another has
   fetch         Gets what another repository has that this one doesn't
+  pull          Fetches, and has your branch go on to what it follows
   push          Sends commits to another repository
   ls-remote     Lists another repository's refs
   hash-object   Gives the id a file has as an object, and can keep it
@@ -98,6 +100,7 @@ f run(
     "init" => init::run(setup, rest).await?,
     "clone" => clone::run(setup, rest).await?,
     "fetch" => fetch::run(setup, rest).await?,
+    "pull" => pull::run(setup, rest).await?,
     "push" => push::run(setup, rest).await?,
     "ls-remote" => ls_remote::run(setup, rest).await?,
     "checkout" => checkout::run(setup, rest).await?,

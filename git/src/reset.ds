@@ -182,23 +182,27 @@ pub f files(
   }
 }
 
-// Has HEAD, or the branch it's on, go to `to`, and notes where it was in `ORIG_HEAD`. `name` is what `to` was called.
-pub f move(repo: Repo, from: Head, to: Oid, name: string): Task<Result<boolean, GitError>> {
-  let before = match os::env("GIT_REFLOG_ACTION") {
-    Option::Some(why) => why + ": ",
-    Option::None => "reset: ",
-  }
+// Notes in `ORIG_HEAD` where we are, before going somewhere else.
+pub f remember(repo: Repo, from: Head, why: string): Task<Result<boolean, GitError>> =
   match from.commit {
     Option::Some(id) => {
       let note = Note {
         by: person::find(repo.config, Role::Committer, strict=false)?,
-        why: before + "updating ORIG_HEAD",
+        why,
         begins: refs::is_logged(repo.config, "ORIG_HEAD"),
       }
       repo.refs.set("ORIG_HEAD", Target::Id(id), id, note).await?
     },
     Option::None => io_if_there(file::remove(repo.folder + "/ORIG_HEAD").await)? is Option::Some,
   }
+
+// Has HEAD, or the branch it's on, go to `to`, and notes where it was in `ORIG_HEAD`. `name` is what `to` was called.
+pub f move(repo: Repo, from: Head, to: Oid, name: string): Task<Result<boolean, GitError>> {
+  let before = match os::env("GIT_REFLOG_ACTION") {
+    Option::Some(why) => why + ": ",
+    Option::None => "reset: ",
+  }
+  remember(repo, from, before + "updating ORIG_HEAD").await?
   head::advance(repo, from, to, "${before}moving to ${name}").await?
 }
 

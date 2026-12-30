@@ -14,39 +14,71 @@ use root::src::ask
 use root::src::heard
 use root::src::setup::{ Setup }
 
-pub f flags(): Flags =
-  Flags::new("dgit fetch", "Gets what another repository has that this one doesn't.")
-    .switch("all", "", "From every one that the settings name")
-    .switch("append", "a", "Add to FETCH_HEAD, instead of starting it again")
-    .option("depth", "", "", "Only so many commits back from each branch")
-    .option("deepen", "", "", "So many commits more than there are now")
-    .switch("unshallow", "", "All the commits that were left out before")
-    .switch("tags", "t", "All its tags, too")
-    .switch("no-tags", "n", "No tags, not even those of what's fetched")
-    .switch("prune", "p", "Remove our refs for those it doesn't have any more")
-    .switch("no-prune", "", "Leave them, whatever the settings say")
-    .switch("force", "f", "Have refs go to any commit, and not only on from where they are")
-    .switch("update-head-ok", "u", "Even the branch that's checked out")
-    .switch("dry-run", "", "Only say what would be done to refs")
-    .switch("no-write-fetch-head", "", "Leave FETCH_HEAD as it is")
-    .option("upload-pack", "", "", "What to run there, over SSH, in place of `git-upload-pack`")
-    .switch("quiet", "q", "Say nothing, unless it can't")
-    .switch("verbose", "v", "Say which refs were up to date, too")
-    .switch("progress", "", "Show what the server says, even without a terminal")
-    .switch("no-progress", "", "Don't show it")
-    .switch("no-recurse-submodules", "", "Not submodules. (They never are, so far)")
-    .positional("repository", "Its address, or what the settings call it")
-    .positional("refs", "What to fetch, as `main`, `main:theirs`, `tag v1.0` or an id")
+pub f flags(): Flags = with_flags(
+  Flags::new("dgit fetch", "Gets what another repository has that this one doesn't."),
+  "n",
+)
+  .switch("update-head-ok", "u", "Even the branch that's checked out")
+  .switch("no-write-fetch-head", "", "Leave FETCH_HEAD as it is")
+  .positional("repository", "Its address, or what the settings call it")
+  .positional("refs", "What to fetch, as `main`, `main:theirs`, `tag v1.0` or an id")
+
+// Those that `pull` has, too. `no_tags` is what's short for `--no-tags`.
+pub f with_flags(start: Flags, no_tags: string): Flags = start
+  .switch("all", "", "From every one that the settings name")
+  .switch("append", "a", "Add to FETCH_HEAD, instead of starting it again")
+  .option("depth", "", "", "Only so many commits back from each branch")
+  .option("deepen", "", "", "So many commits more than there are now")
+  .switch("unshallow", "", "All the commits that were left out before")
+  .switch("tags", "t", "All its tags, too")
+  .switch("no-tags", no_tags, "No tags, not even those of what's fetched")
+  .switch("prune", "p", "Remove our refs for those it doesn't have any more")
+  .switch("no-prune", "", "Leave them, whatever the settings say")
+  .switch("force", "f", "Have refs go to any commit, and not only on from where they are")
+  .switch("dry-run", "", "Only say what would be done to refs")
+  .option("upload-pack", "", "", "What to run there, over SSH, in place of `git-upload-pack`")
+  .switch("quiet", "q", "Say nothing, unless it can't")
+  .switch("verbose", "v", "Say which refs were up to date, too")
+  .switch("progress", "", "Show what the server says, even without a terminal")
+  .switch("no-progress", "", "Don't show it")
+  .switch("no-recurse-submodules", "", "Not submodules. (They never are, so far)")
 
 pub f run(
   setup: Setup,
   args: [string],
 ): Task<Result<i32, GitError | FlagError | ProcessError | Usage>> {
   let given = flags().parse(args)?
-  let named = given.rest()
   let repo = setup.open().await?
-  let words = for arg in args { if arg.contains("://") { address::shown(arg) } else { arg } }
-  let why = (["fetch"] + words).join(" ")
+  let how = How {
+    why: why("fetch", args),
+    notes: !given.on("no-write-fetch-head"),
+    changes_head: given.on("update-head-ok"),
+    no_tags: "n",
+  }
+  fetched(repo, given, args, how, f(line: string) { os::eprint(line) }).await?.status
+}
+
+// What's in the logs of refs for a command. Addresses are there without a user or a password.
+pub f why(command: string, args: [string]): string =
+  ([command] + for arg in args { address::shown(arg) }).join(" ")
+
+pub struct How {
+  why: string,
+  notes: boolean = true, // whether to write FETCH_HEAD
+  changes_head: boolean = false, // whether even the branch that's checked out is
+  no_tags: string = "", // what's short for `--no-tags`
+}
+
+// Fetches as `given`, which is what's in `args`, says. It gives the repository as it is then, and 1 if there's a ref that
+// couldn't go where it should. Lines of text go to `say`.
+pub f fetched(
+  repo: Repo,
+  given: Parsed,
+  args: [string],
+  how: How,
+  say: f(string),
+): Task<Result<{ repo: Repo, status: i32 }, GitError | ProcessError | Usage>> {
+  let named = given.rest()
   let names = if given.on("all") {
     if named.length() > 0 {
       Result::Err(Usage { why: "fetch --all does not take a repository argument" })?
@@ -69,7 +101,7 @@ pub f run(
   }
   let depth = depth_in(repo, given)?
   let begun = { repo, status: 0 }
-  let ended = for (i, name) in names.enumerate() |begun| |s| {
+  for (i, name) in names.enumerate() |begun| |s| {
     let from = remote::find(repo.config, name)
     if named.length() == 0 && from.name == "" {
       Result::Err(GitError::Invalid {
@@ -83,7 +115,7 @@ pub f run(
         remote: from,
         specs,
         excluded,
-        tags: match last_of(args, ("tags", "t"), ("no-tags", "n")) {
+        tags: match last_of(args, ("tags", "t"), ("no-tags", how.no_tags)) {
           Option::Some(true) => Option::Some(Tags::All),
           Option::Some(false) => Option::Some(Tags::None),
           Option::None => Option::None,
@@ -92,20 +124,19 @@ pub f run(
         forced: given.on("force"),
         prunes: last_of(args, ("prune", "p"), ("no-prune", "")),
         only_tries: given.on("dry-run"),
-        notes: !given.on("no-write-fetch-head"),
+        notes: how.notes,
         adds: given.on("append") || i > 0,
-        changes_head: given.on("update-head-ok"),
+        changes_head: how.changes_head,
         program: given.get("upload-pack"),
-        why,
+        why: how.why,
       },
       ask::at_terminal,
       said,
     ).await?
-    if !quiet { say(done, given.on("verbose")).await? }
+    if !quiet { for line in lines_for(done, given.on("verbose")).await? { say(line) } }
     let is_refused = done.refs.any(f(one) = one.outcome is Outcome::Refused)
     { repo: done.repo, status: if is_refused { 1 } else { s.status } }
   }
-  ended.status
 }
 
 // Which of two flags that are each other's opposite was given last, each with its long and its short name. `None` is
@@ -194,13 +225,14 @@ f short_name(name: string): string = match ["refs/heads/", "refs/tags/", "refs/r
   Option::None => name,
 }
 
-// Says what became of each ref, as git does.
-f say(done: Fetched, verbose: boolean): Task<Result<boolean, GitError>> {
+// What became of each ref, as git says it.
+f lines_for(done: Fetched, verbose: boolean): Task<Result<[string], GitError>> {
   let none: [{ code: string, what: string, from: string, to: string, why: string }] = []
   let lines = for one in done.refs where verbose || !(one.outcome is Outcome::Same) |none| |lines|
     lines.push(line_for(done.repo, one).await?)
-  if lines.length() > 0 {
-    os::eprint("From ${done.address}")
+  if lines.length() == 0 {
+    []
+  } else {
     let most = f(least: i32, all: [i32]) = for one in all |least| |most| if one > most {
       one
     } else {
@@ -213,13 +245,14 @@ f say(done: Fetched, verbose: boolean): Task<Result<boolean, GitError>> {
     })
     let whats =
       most(17, for line in lines { if line.what.contains("..") { line.what.length() } else { 0 } })
-    for line in lines {
+    let refs = for line in lines {
       let why = if line.why == "" { "" } else { "  (${line.why})" }
-      os::eprint(" ${line.code} ${line.what.pad_end(whats)} ${line.from.pad_end(names)} -> ${line.to}${why}")
+      " ${line.code} ${line.what.pad_end(whats)} ${line.from.pad_end(names)} -> ${line.to}${why}"
     }
-    for name in done.dangling { os::eprint("   (${name} has become dangling)") }
+    ["From ${done.address}"]
+      + refs
+      + (for name in done.dangling { "   (${name} has become dangling)" })
   }
-  true
 }
 
 f line_for(

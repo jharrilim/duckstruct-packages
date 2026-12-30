@@ -65,7 +65,7 @@ pub f as_git(made: Fixture, settings: [string] = []): Setup =
   setup_for(made, ["user.name=A Goose", "user.email=goose@example.com"] + settings)
 
 // The first line that's different.
-f unlike(one: string, other: string): string {
+pub f unlike(one: string, other: string): string {
   let (ours, git) = (one.split("\n"), other.split("\n"))
   let at = while i < ours.length() && i < git.length() && ours[i] == git[i] |0i32| |i| i + 1
   let line = f(all: [string]) = if at < all.length() { all[at] } else { "nothing" }

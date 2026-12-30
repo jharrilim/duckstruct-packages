@@ -1,0 +1,578 @@
+// Fetching, and then having the branch we're on go on to what was fetched. (Merging what has gone apart is for later.)
+use flags::{ FlagError, Flags, Parsed }
+use git::checkout
+use git::config
+use git::diff
+use git::diff::{ Source }
+use git::error::{ GitError }
+use git::forward
+use git::forward::{ Way }
+use git::head
+use git::head::{ Head }
+use git::hooks
+use git::index
+use git::oid::{ Oid }
+use git::remote
+use git::repository::{ Repo }
+use git::reset
+use git::status
+use git::status::{ Look, Untracked }
+use os
+use root::src::args::{ Usage }
+use root::src::commands::fetch
+use root::src::diffs
+use root::src::going
+use root::src::out
+use root::src::out::{ Out }
+use root::src::setup::{ Setup }
+
+pub f flags(): Flags = fetch::with_flags(
+  Flags::new(
+    "dgit pull",
+    "Fetches, and has the branch you're on go on to what it follows. It can't merge yet.",
+  ),
+  "",
+)
+  .switch("ff-only", "", "Only go on: it's an error if the two have gone apart")
+  .switch("ff", "", "Go on if that can be, and merge otherwise")
+  .switch("no-ff", "", "Merge even if it isn't needed")
+  .optional("rebase", "r", "", "true", "Put our commits on top of theirs, in place of merging")
+  .switch("no-rebase", "", "Merge, whatever the settings say")
+  .switch("stat", "", "Show how much changed in each file")
+  .switch("no-stat", "n", "Don't")
+  .switch("commit", "", "Commit the merge")
+  .switch("no-commit", "", "Stop before that")
+  .switch("edit", "e", "Change the message of the merge")
+  .switch("no-edit", "", "Don't")
+  .positional("repository", "Its address, or what the settings call it")
+  .positional("refs", "What to fetch and go on to, as `main` or `tag v1.0`")
+
+pub f run(
+  setup: Setup,
+  args: [string],
+): Task<Result<i32, GitError | FlagError | ProcessError | Usage>> {
+  let (status, out) = done(setup, args, f(line: string) { os::eprint(line) }).await?
+  out.flush()?
+  status
+}
+
+f bad<T>(why: string): Result<T, GitError> = Result::Err(GitError::Invalid { why })
+
+// What to do with what was fetched.
+struct How { rebases: boolean, only_on: boolean, never_on: boolean, is_said: boolean }
+
+f how_in(repo: Repo, given: Parsed, on: Head): How {
+  let setting = f(name: string) =
+    match repo.config.get(name) { Option::Some(value) => value.to_lowercase(), Option::None => "" }
+  let branch = match on.branch.strip_prefix("refs/heads/") {
+    Option::Some(name) => name,
+    Option::None => "",
+  }
+  let own = setting("branch.${branch}.rebase")
+  let asked = if given.on("no-rebase") {
+    "false"
+  } else if given.get("rebase") != "" {
+    given.get("rebase")
+  } else if branch != "" && own != "" {
+    own
+  } else {
+    setting("pull.rebase")
+  }
+  let rebases = match asked {
+    "" => false,
+    "merges" | "m" | "interactive" | "i" => true,
+    _ => config::is_true(asked),
+  }
+  let flag = ["ff-only", "ff", "no-ff"].find(f(name) = given.on(name))
+  let way = match flag {
+    Option::Some(name) => name,
+    Option::None => match setting("pull.ff") {
+      "" => "",
+      "only" => "ff-only",
+      _ => if config::is_true(setting("pull.ff")) { "ff" } else { "no-ff" },
+    },
+  }
+  let usual = match setting("merge.ff") {
+    "" => "",
+    "only" => "ff-only",
+    _ => if config::is_true(setting("merge.ff")) { "" } else { "no-ff" },
+  }
+  How {
+    rebases,
+    only_on: way == "ff-only",
+    never_on: way == "no-ff" || way == "" && !rebases && usual == "no-ff",
+    is_said: asked != "" || way != "",
+  }
+}
+
+// It gives the status to end with, and what to print. Lines for stderr go to `say`.
+pub f done(
+  setup: Setup,
+  args: [string],
+  say: f(string),
+  out: Out = out::NOTHING,
+): Task<Result<(i32, Out), GitError | FlagError | ProcessError | Usage>> {
+  let given = flags().parse(args)?
+  let repo = setup.open().await?
+  let top = match repo.work_tree {
+    Option::Some(top) => top,
+    Option::None => bad("this operation must be run in a work tree")?,
+  }
+  let from = head::find(repo).await?
+  let how = how_in(repo, given, from)
+  let hints = repo.config.is_on("advice.resolveconflict", true)
+  if index::open(repo.index, repo.hash).await?.conflicts().length() > 0 {
+    say("error: Pulling is not possible because you have unmerged files.")
+    if hints {
+      say("hint: Fix them up in the work tree, and then use 'git add/rm <file>'")
+      say("hint: as appropriate to mark resolution and make a commit.")
+    }
+    bad("Exiting because of an unresolved conflict.")?
+  }
+  if head::under(repo).await is head::Under::Merge {
+    say("error: You have not concluded your merge (MERGE_HEAD exists).")
+    if hints { say("hint: Please, commit your changes before merging.") }
+    bad("Exiting because of unfinished merge.")?
+  }
+  if how.rebases && !is_clean(repo, top, from, say).await? {
+    (128, out)
+  } else {
+    let why = match os::env("GIT_REFLOG_ACTION") {
+      Option::Some(why) => why,
+      // (Git has these as they're given, but a password has no place there.)
+      Option::None => fetch::why("pull", args),
+    }
+    let to_fetch = fetch::How { why, changes_head: true }
+    match fetch::fetched(repo, given, args, to_fetch, say).await {
+      Result::Ok({ repo, status }) => if status != 0 || given.on("dry-run") {
+        (status, out)
+      } else {
+        went(repo, top, given, how, from, why, say, out).await?
+      },
+      // (As in git, it's the fetch that fails, and not all of this.)
+      Result::Err(error) => {
+        say(match error {
+          Usage => "error: ${error.message()}",
+          _ => "fatal: ${error.message()}",
+        })
+        (1, out)
+      },
+    }
+  }
+}
+
+// Whether nothing has changed that a rebase would need to put aside.
+f is_clean(
+  repo: Repo,
+  top: string,
+  from: Head,
+  say: f(string),
+): Task<Result<boolean, GitError>> = match from.commit {
+  Option::None => true,
+  Option::Some(id) => {
+    let tree = checkout::tree_of(repo, id).await?
+    let { rows } =
+      status::find(repo, top, Option::Some(tree), Look { untracked: Untracked::None }).await?
+    let is_changed = rows.any(f(row) = row.changed is Option::Some)
+    let is_staged = rows.any(f(row) = row.staged is Option::Some)
+    if is_changed { say("error: cannot pull with rebase: You have unstaged changes.") }
+    if is_staged {
+      let start = if is_changed { "additionally, your" } else { "cannot pull with rebase: Your" }
+      say("error: ${start} index contains uncommitted changes.")
+    }
+    if is_changed || is_staged { say("error: Please commit or stash them.") }
+    !is_changed && !is_staged
+  },
+}
+
+// What's to be done once it's fetched. `from` is where we were before that.
+f went(
+  repo: Repo,
+  top: string,
+  given: Parsed,
+  how: How,
+  from: Head,
+  why: string,
+  say: f(string),
+  out: Out,
+): Task<Result<(i32, Out), GitError | ProcessError>> {
+  // The branch we're on may be one that was fetched to. Then our files are still at the commit before.
+  let now = head::find(repo).await?
+  match (from.commit, now.commit) {
+    (Option::Some(old), Option::Some(new)) => if old != new {
+      say("warning: fetch updated the current branch head.\nfast-forwarding your working tree from\ncommit ${old}.")
+      if forward::files(repo, top, from.commit, new).await?.refused != checkout::NOTHING {
+        bad("Cannot fast-forward your working tree.\nAfter making sure that you saved anything precious from\n$ git diff ${old}\noutput, run\n$ git reset --hard\nto recover.")?
+      }
+    },
+    _ => {},
+  }
+  let all = forward::fetched(repo).await?
+  if all.length() == 0 {
+    for line in nothing_to_merge(repo, given.rest(), now, how.rebases) { say(line) }
+    (1, out)
+  } else if from.commit is Option::None {
+    if all.length() > 1 { bad("Cannot merge multiple branches into empty head.")? }
+    let went = forward::files(repo, top, Option::None, all[0]).await?
+    if went.refused != checkout::NOTHING {
+      say(going::in_the_way(went.refused, "merge", "merge").to_text_lossy())
+      (1, out)
+    } else {
+      head::advance(repo, now, all[0], "initial pull").await?
+      (0, out)
+    }
+  } else {
+    if all.length() > 1 && how.rebases { bad("Cannot rebase onto multiple branches.")? }
+    let old = match now.commit { Option::Some(id) => id, Option::None => repo.hash.zero() }
+    let quiet = given.on("quiet")
+    let news = for id in all where !(forward::way(repo, old, id).await? is Way::Same) { id }
+    let to = if news.length() == 0 {
+      all[0]
+    } else if all.length() == 1 {
+      news[0]
+    } else {
+      if how.only_on { bad("Cannot fast-forward to multiple branches.")? }
+      if !how.is_said { gone_apart(repo, how, say)? }
+      let best = head::best(repo, news).await?
+      if best.length() > 1 {
+        Result::Err(GitError::Unsupported { what: "merging several branches at once" })?
+      }
+      best[0]
+    }
+    let way = forward::way(repo, old, to).await?
+    // (Even if there's nothing new, but not if it's for a rebase.)
+    if way != Way::Apart && (way == Way::On || !how.rebases || how.only_on || old == to) {
+      reset::remember(repo, now, why + ": updating ORIG_HEAD").await?
+    }
+    match way {
+      Way::Same => {
+        let line = if how.rebases && !how.only_on && old != to {
+          let name = match now.branch.strip_prefix("refs/heads/") {
+            Option::Some(name) => "Current branch ${name}",
+            Option::None => "HEAD",
+          }
+          "${name} is up to date."
+        } else {
+          "Already up to date."
+        }
+        (0, if quiet { out } else { out.line(line)? })
+      },
+      Way::Apart => {
+        gone_apart(repo, how, say)?
+        (128, out)
+      },
+      Way::On => {
+        if how.never_on {
+          Result::Err(GitError::Unsupported { what: "a merge that isn't needed (`--no-ff`)" })?
+        }
+        let (is_done, out) = went_on(repo, top, given, now, to, why, say, out).await?
+        (if is_done { 0 } else { 1 }, out)
+      },
+    }
+  }
+}
+
+f gone_apart(repo: Repo, how: How, say: f(string)): Result<boolean, GitError> {
+  if how.only_on {
+    if repo.config.is_on("advice.diverging", true) {
+      say("hint: Diverging branches can't be fast-forwarded, you need to either:\nhint: \nhint: \tgit merge --no-ff\nhint: \nhint: or:\nhint: \nhint: \tgit rebase\nhint: \nhint: Disable this message with \"git config advice.diverging false\"")
+    }
+    bad("Not possible to fast-forward, aborting.")?
+  }
+  if !how.is_said {
+    say("hint: You have divergent branches and need to specify how to reconcile them.\nhint: You can do so by running one of the following commands sometime before\nhint: your next pull:\nhint: \nhint:   git config pull.rebase false  # merge\nhint:   git config pull.rebase true   # rebase\nhint:   git config pull.ff only       # fast-forward only\nhint: \nhint: You can replace \"git config\" with \"git config --global\" to set a default\nhint: preference for all repositories. You can also pass --rebase, --no-rebase,\nhint: or --ff-only on the command line to override the configured default per\nhint: invocation.")
+    bad("Need to specify how to reconcile divergent branches.")?
+  }
+  let what = if how.rebases { "rebasing" } else { "merging" }
+  Result::Err(GitError::Unsupported { what: "${what} branches that have gone apart" })?
+}
+
+// Has the branch and the files go on to `to`, and shows what changed. It's false if something was in the way.
+f went_on(
+  repo: Repo,
+  top: string,
+  given: Parsed,
+  from: Head,
+  to: Oid,
+  why: string,
+  say: f(string),
+  out: Out,
+): Task<Result<(boolean, Out), GitError | ProcessError>> {
+  let quiet = given.on("quiet")
+  let old = match from.commit { Option::Some(id) => id, Option::None => repo.hash.zero() }
+  let short = f(id: Oid): Task<Result<string, GitError>> = repo.store.short(id, repo.digits).await?
+  let out = if quiet {
+    out
+  } else {
+    out.line("Updating ${short(old).await?}..${short(to).await?}")?
+  }
+  let went = forward::go(repo, top, from, to, why + ": Fast-forward").await?
+  if went.refused != checkout::NOTHING {
+    say(going::in_the_way(went.refused, "merge", "merge").to_text_lossy())
+    (false, out)
+  } else {
+    going::say_left(went.left)?
+    let shows =
+      !quiet && !given.on("no-stat") && (given.on("stat") || repo.config.is_on("merge.stat", true))
+    let out = if quiet { out } else { out.line("Fast-forward")? }
+    let out = if shows { changes(repo, top, old, to, out).await? } else { out }
+    hooks::run(repo, "post-merge", args=["0"]).await?
+    (true, out)
+  }
+}
+
+// How much changed in each file.
+f changes(
+  repo: Repo,
+  top: string,
+  from: Oid,
+  to: Oid,
+  out: Out,
+): Task<Result<Out, GitError | ProcessError>> {
+  let (old, new) = (checkout::tree_of(repo, from).await?, checkout::tree_of(repo, to).await?)
+  let pairs = diff::trees(repo.store, Option::Some(old), Option::Some(new)).await?
+  let source = Source {
+    repo,
+    top,
+    index: index::EMPTY,
+    attributes: diff::attributes_for(repo, top, index::EMPTY, pairs).await?,
+  }
+  let flags =
+    diffs::with_flags(Flags::new("", "")).option("color", "", "", "").switch("no-color", "", "")
+  let given = match flags.parse(["--stat", "--summary", "-M"]) {
+    Result::Ok(given) => given,
+    Result::Err(error) => bad(error.message())?,
+  }
+  let wanted = diffs::read(repo, given, false, ("a/", "b/"), "")?
+  diffs::write(out, source, diffs::settled(source, pairs, wanted).await?, wanted).await?
+}
+
+// Why there's nothing to go on to. `named` is what was asked for.
+f nothing_to_merge(repo: Repo, named: [string], on: Head, rebases: boolean): [string] {
+  let branch = match on.branch.strip_prefix("refs/heads/") {
+    Option::Some(name) => name,
+    Option::None => "",
+  }
+  let setting = f(name: string) = match repo.config.get("branch.${branch}.${name}") {
+    Option::Some(value) => value,
+    Option::None => "",
+  }
+  let which = if rebases {
+    "Please specify which branch you want to rebase against."
+  } else {
+    "Please specify which branch you want to merge with."
+  }
+  let hint = [which, "See git-pull(1) for details.", "", "    git pull <remote> <branch>", ""]
+  if named.length() > 1 {
+    [
+      if rebases {
+        "There is no candidate for rebasing against among the refs that you just fetched."
+      } else {
+        "There are no candidates for merging among the refs that you just fetched."
+      },
+      "Generally this means that you provided a wildcard refspec which had no",
+      "matches on the remote end.",
+    ]
+  } else if named.length() == 1 && branch != "" && setting("remote") != named[0] {
+    [
+      "You asked to pull from the remote '${named[0]}', but did not specify",
+      "a branch. Because this is not the default configured remote",
+      "for your current branch, you must specify a branch on the command line.",
+    ]
+  } else if branch == "" {
+    ["You are not currently on a branch."] + hint
+  } else if setting("merge") == "" {
+    let only = remote::only(repo.config)
+    let name = if only == "" { "<remote>" } else { only }
+    ["There is no tracking information for the current branch."]
+      + hint
+      + [
+        "If you wish to set tracking information for this branch you can do so with:",
+        "",
+        "    git branch --set-upstream-to=${name}/<branch> ${branch}",
+        "",
+      ]
+  } else {
+    [
+      "Your configuration specifies to merge with the ref '${setting("merge")}'",
+      "from the remote, but no such ref was fetched.",
+    ]
+  }
+}
+
+use file
+use git::fixture
+use git::fixture::{ Fixture, GitFailed }
+use git::oid::{ Hash }
+use git::remote::served
+use git::remote::served::{ Manner, Served }
+use os::{ Exit }
+use root::src::compared
+use thread::{ shared }
+
+let HOOK = "#!/bin/sh\necho \"$1\" >>.git/heard\n"
+
+test "goes on to what was fetched, and says it as git does" {
+  for (hash, manner) in [(Hash::Sha1, Manner {}), (Hash::Sha256, Manner { ssh: true })] {
+    let (ours, theirs) = (fixture::empty(hash).await?, fixture::empty(hash).await?)
+    with let ours = ours {
+      with let theirs = theirs {
+        with let there = fixture::history(hash).await? {
+          with let server = served::serve(there.path, manner).await? {
+            for made in [ours, theirs] {
+              made.git(["remote", "add", "origin", "${server.address}/.git"]).await?
+              for { name, value } in server.settings.all {
+                made.git([
+                  "config",
+                  name,
+                  match value { Option::Some(text) => text, Option::None => "" },
+                ]).await?
+              }
+              file::write(made.path + "/.git/hooks/post-merge", HOOK).await?
+              file::set_mode(made.path + "/.git/hooks/post-merge", "755").await?
+            }
+            let plain = f(text: string) = text.replace(ours.path, "<>").replace(theirs.path, "<>")
+            let own = f(path: string): Task<Result<string, FileError>> =
+              if file::exists(path).await { file::read(path).await? } else { "" }
+            let state = f(
+              made: Fixture,
+            ): Task<Result<string, GitFailed | ProcessError | FileError>> {
+              let more = for name in ["FETCH_HEAD", "ORIG_HEAD", "heard"] {
+                own(made.path + "/.git/" + name).await?
+              }
+              plain(compared::state(made).await? + more.join("\n"))
+            }
+            let setup = compared::as_git(ours)
+            // What's after `!` is for git to do here, after `+` there, and after `>` to write in a file.
+            let steps = [
+              "pull",
+              "pull origin",
+              "pull origin main~9",
+              ">numbers here",
+              "pull origin refs/tags/light:refs/tags/light",
+              "!checkout -q main",
+              "pull origin tag light",
+              "!config branch.main.remote origin",
+              "!config branch.main.merge refs/heads/main",
+              "pull",
+              "pull",
+              "pull -v",
+              "pull --rebase",
+              "+commit -q --allow-empty -m none",
+              "pull --dry-run",
+              "pull --rebase",
+              "+mv README READ.ME",
+              "+rm -q bin/quack",
+              "+update-index --chmod=+x side.txt",
+              "+commit -q -m more",
+              ">side.txt mine",
+              "pull --rebase",
+              "pull",
+              "!add side.txt",
+              "pull --rebase",
+              "pull --ff-only",
+              "!commit -q -m mine",
+              "pull",
+              "pull -q",
+              "pull --ff-only",
+              "!config pull.ff only",
+              "pull --no-tags",
+              "!config advice.diverging false",
+              "pull",
+              "!config --unset pull.ff",
+              "!reset -q --hard HEAD~1",
+              ">READ.ME untracked",
+              "pull",
+              "!add READ.ME",
+              "!rm -q -f READ.ME",
+              "!config merge.stat false",
+              "pull --ff",
+              "!reset -q --hard HEAD~2",
+              "pull --stat --no-rebase",
+              "!reset -q --hard HEAD~3",
+              "pull -n",
+              "!reset -q --hard HEAD~3",
+              "!config core.logAllRefUpdates always",
+              "!config merge.stat true",
+              "pull -q --ff-only origin main",
+              "!commit -q --allow-empty -m ahead",
+              "pull",
+              "pull --rebase",
+              "pull --ff-only",
+              "pull origin main side",
+              "pull --ff-only origin main topic/one",
+              "pull --rebase origin main topic/one",
+              "!reset -q --hard HEAD~1",
+              "+commit -q --allow-empty -m again",
+              "+tag -a -m T T",
+              "pull origin tag T",
+              "+commit -q --allow-empty -m again",
+              "pull origin main:main",
+              "+commit -q --allow-empty -m again",
+              "+commit -q --allow-empty -m again",
+              "pull origin main:main topic/one:one",
+              "pull origin refs/none/*:refs/none/*",
+              "pull origin nothing",
+              "pull --rebase origin refs/none/*:refs/none/*",
+              "!checkout -q -b other",
+              "pull",
+              "pull origin",
+              "!config pull.rebase true",
+              "pull",
+              "!config branch.other.remote origin",
+              "!config branch.other.merge refs/heads/gone",
+              "pull",
+              "!checkout -q --detach",
+              "pull --no-rebase",
+              "pull",
+              "pull --rebase origin main~1",
+              "+commit -q --allow-empty -m again",
+              "pull origin main",
+              "!update-ref MERGE_HEAD HEAD",
+              "pull origin main",
+              "!config advice.resolveConflict false",
+              "pull origin main",
+              "!update-ref -d MERGE_HEAD",
+            ]
+            for step in steps {
+              let args = step.slice(1).split(" ")
+              if step.starts_with("!") {
+                for made in [ours, theirs] { made.git(args).await? }
+              } else if step.starts_with("+") {
+                there.git(args).await?
+              } else if step.starts_with(">") {
+                for made in [ours, theirs] {
+                  file::write("${made.path}/${args[0]}", args[1] + "\n").await?
+                }
+              } else {
+                let args = step.split(" ")
+                let said = shared("")
+                let say = f(line: string) { said.change(f(all) = (all + line + "\n", true)) }
+                let own = match done(setup, args.slice(1), say, out=out::KEPT).await {
+                  Result::Ok((status, out)) => (status, out.held.to_text_lossy()),
+                  Result::Err(error) => { say("fatal: ${error.message()}"); (128, "") },
+                }
+                let ran = os::run("git", args, cwd=theirs.path, env=fixture::ALWAYS).await?
+                // (With `-v`, git also says what it asks for.)
+                let lines = for line in ran.stderr
+                  .to_text_lossy()
+                  .split("\n") where !line.starts_with("POST ") { line }
+                let status = match ran.exit {
+                  Exit::Success => 0,
+                  Exit::Code { code } => code as i32,
+                  _ => -1,
+                }
+                assert(
+                  (own.0, own.1, plain(said.get()))
+                    == (status, ran.stdout.to_text_lossy(), plain(lines.join("\n"))),
+                  step,
+                )
+                assert(compared::unlike(state(ours).await?, state(theirs).await?) == "", step)
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -34,7 +34,9 @@ f changed(config: Config, address: string, key: string): string {
 pub f shown(address: string): string {
   let start = address.index_of("://")
   if start < 0 {
-    address
+    let (at, colon, slash) = (address.index_of("@"), address.index_of(":"), address.index_of("/"))
+    let is_host = colon >= 0 && (slash < 0 || colon < slash)
+    if is_host && at >= 0 && at < colon { address.slice(at + 1) } else { address }
   } else {
     let rest = address.slice(start + 3)
     let slash = rest.index_of("/")
@@ -307,7 +309,7 @@ test "tells how to reach a repository" {
   }
   for address in ["https://", "https://exa mple.com/"] { assert(parsed(address) is Result::Err) }
   assert(shown("https://dot:quack@example.com/a@b") == "https://example.com/a@b")
-  assert(shown("git@example.com:a.git") == "git@example.com:a.git")
+  assert(shown("git@example.com:a.git") == "example.com:a.git" && shown("./a@b:c") == "./a@b:c")
 }
 
 test "reads addresses for SSH" {

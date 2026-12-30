@@ -3,7 +3,7 @@ use file
 use git::branch
 use git::branch::{ Follow, Followed }
 use git::checkout
-use git::checkout::{ Loss, Refused }
+use git::checkout::{ Left, Loss, Refused }
 use git::error::{ GitError }
 use git::head
 use git::head::{ Head, Place, Spot }
@@ -202,14 +202,7 @@ pub f go(
     } else {
       let out = match done {
         Option::Some(done) => {
-          for { path, was_submodule } in done.left {
-            let (what, why) = if was_submodule {
-              ("rmdir", "Directory not empty")
-            } else {
-              ("unlink", "Is a directory")
-            }
-            warn("warning: unable to ${what} '".to_bytes() + path + "': ${why}".to_bytes())?
-          }
+          say_left(done.left)?
           if way.quiet || is_empty {
             out
           } else {
@@ -300,30 +293,47 @@ pub f warn(text: bytes): Result<boolean, ProcessError> {
 }
 
 // Why it did nothing.
-pub f refuse(why: Refused): Result<boolean, ProcessError> {
-  let list = f(paths: [bytes]) = for path in paths |b""| |all| all + b"\t" + path + b"\n"
-  let say = f(paths: [bytes], what: string, hint: string) = if paths.length() > 0 {
-    warn("error: ${what}\n".to_bytes() + list(paths) + hint.to_bytes())?
+pub f refuse(why: Refused): Result<boolean, ProcessError> = if why.conflicts.length() > 0 {
+  for path in why.conflicts { os::stdout().write_bytes(path + b": needs merge\n")? }
+  warn(b"error: you need to resolve your current index first")?
+} else {
+  warn(in_the_way(why, "checkout", "switch branches"))?
+}
+
+// What's said of the files that are in the way of a `checkout`, or of another command that needs them gone `before` it can
+// do its work.
+pub f in_the_way(why: Refused, command: string, before: string): bytes {
+  let say = f(paths: [bytes], what: string, hint: string): bytes = if paths.length() > 0 {
+    let list = for path in paths |b""| |all| all + b"\t" + path + b"\n"
+    "error: ${what}\n".to_bytes() + list + hint.to_bytes() + b"\n"
   } else {
-    true
+    b""
   }
-  if why.conflicts.length() > 0 {
-    for path in why.conflicts { os::stdout().write_bytes(path + b": needs merge\n")? }
-    warn(b"error: you need to resolve your current index first")?
-  } else {
-    let local = "Your local changes to the following files would be overwritten by checkout:"
-    let keep = "Please commit your changes or stash them before you switch branches."
-    let other = f(what: string) =
-      "The following untracked working tree files would be ${what} by checkout:"
-    let move = "Please move or remove them before you switch branches."
-    say(why.staged, local, keep)?
-    say(why.changed, local, keep)?
-    say(why.folders, "Updating the following directories would lose untracked files in them:", "")?
-    say(why.here, "Refusing to remove the current working directory:", "")?
-    say(why.written, other("overwritten"), move)?
-    say(why.removed, other("removed"), move)?
-    warn(b"Aborting")?
+  let local = "Your local changes to the following files would be overwritten by ${command}:"
+  let keep = "Please commit your changes or stash them before you ${before}."
+  let other = f(what: string) =
+    "The following untracked working tree files would be ${what} by ${command}:"
+  let move = "Please move or remove them before you ${before}."
+  say(why.staged, local, keep)
+    + say(why.changed, local, keep)
+    + say(why.folders, "Updating the following directories would lose untracked files in them:", "")
+    + say(why.here, "Refusing to remove the current working directory:", "")
+    + say(why.written, other("overwritten"), move)
+    + say(why.removed, other("removed"), move)
+    + b"Aborting"
+}
+
+// Says which files and folders were left where they were.
+pub f say_left(left: [Left]): Result<boolean, ProcessError> {
+  for { path, was_submodule } in left {
+    let (what, why) = if was_submodule {
+      ("rmdir", "Directory not empty")
+    } else {
+      ("unlink", "Is a directory")
+    }
+    warn("warning: unable to ${what} '".to_bytes() + path + "': ${why}".to_bytes())?
   }
+  true
 }
 
 // A commit as one line has it.

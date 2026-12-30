@@ -1,0 +1,73 @@
+// Having the branch we're on go on to a commit that comes after the one it's at, with the files: what `pull` does if
+// nothing needs to be merged.
+use checkout
+use checkout::{ Outcome }
+use error::{ GitError, io_if_there }
+use file
+use head
+use head::{ Head }
+use object::{ Kind }
+use oid::{ Oid }
+use repository::{ Repo }
+use revision
+use text
+use walk
+
+// How one commit is to another: `Same` if it has it already, `On` if it's further on, and `Apart` if each has something
+// that the other hasn't.
+pub enum Way { Same, On, Apart }
+
+pub f way(repo: Repo, from: Oid, to: Oid): Task<Result<Way, GitError>> {
+  let source = revision::source_of(repo)
+  if from == to || walk::is_ancestor(source, to, from).await? {
+    Way::Same
+  } else if walk::is_ancestor(source, from, to).await? {
+    Way::On
+  } else {
+    Way::Apart
+  }
+}
+
+// The commits that were fetched to be merged, as FETCH_HEAD says.
+pub f fetched(repo: Repo): Task<Result<[Oid], GitError>> =
+  match io_if_there(file::read_bytes(repo.folder + "/FETCH_HEAD").await)? {
+    Option::None => [],
+    Option::Some(data) => {
+      let none: [Oid] = []
+      for line in text::lines(data) |none| |all| {
+        let parts = line.split(b"\t")
+        let id = if parts.length() > 1 && parts[1] == b"" {
+          Oid::read(parts[0], repo.hash)
+        } else {
+          Option::None
+        }
+        let commit = match id {
+          Option::Some(id) => revision::peel(repo.store, id, Option::Some(Kind::Commit)).await?,
+          Option::None => Option::None,
+        }
+        match commit { Option::Some(id) => all.push(id), Option::None => all }
+      }
+    },
+  }
+
+// Goes there, unless something is in the way: then nothing is done. `from` is where HEAD is, and `why` is for the log.
+pub f go(
+  repo: Repo,
+  top: string,
+  from: Head,
+  to: Oid,
+  why: string,
+): Task<Result<Outcome, GitError>> {
+  let done = files(repo, top, from.commit, to).await?
+  if done.refused == checkout::NOTHING { head::advance(repo, from, to, why).await? }
+  done
+}
+
+// Only the files, and the index.
+pub f files(repo: Repo, top: string, from: Option<Oid>, to: Oid): Task<Result<Outcome, GitError>> {
+  let old = match from {
+    Option::Some(id) => Option::Some(checkout::tree_of(repo, id).await?),
+    Option::None => Option::None,
+  }
+  checkout::switch(repo, top, old, checkout::tree_of(repo, to).await?).await?
+}
