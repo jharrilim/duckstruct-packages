@@ -217,7 +217,9 @@ impl Repository {
         specs: own,
         quiet: true,
       }
-      let done = push::push(repo, order, credential::nobody, f(_news: News) = true).await?
+      // (It uses `to` because a program with one that uses nothing makes the compiler crash, unless it's optimized.)
+      let quiet = f(_news: News) = to != ""
+      let done = push::push(repo, order, credential::nobody, quiet).await?
       if done.wrong.length() > 0 { fail(GitError::Invalid { why: done.wrong.join("\n") })? }
       if done.trouble != "" { fail(GitError::Remote { why: "unpack failed: ${done.trouble}" })? }
       if done.stopped { fail(GitError::Invalid { why: "the hook `pre-push` didn't want it" })? }
@@ -686,6 +688,11 @@ test "a repository can be cloned, and then fetched from" {
           assert(match main { Option::Some(ref) => ref.outcome == Outcome::Forward, _ => false })
           assert(one.resolve("origin/main").await?.hex() == new)
           assert(one.checkout(new).await?.hex() == new)
+          made.git(["config", "http.receivepack", "true"]).await?
+          one.make_branch("pond").await?
+          let refs = one.push("origin", ["pond", "pond:refs/heads/main"]).await?
+          assert(refs.length() == 2 && refs.any(f(ref) = ref.outcome is push::Outcome::New))
+          assert(made.git(["rev-parse", "pond"]).await?.trim() == new)
           let (more, refs) =
             short.fetch("origin", ["refs/heads/main:refs/heads/main"], depth=2).await?
           assert(refs.length() == 1 && more.log(more.resolve("main").await?).await?.length() == 2)

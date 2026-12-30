@@ -1,6 +1,6 @@
 // Sends another repository what it's missing, and has its refs lead to that.
 use config::{ Config }
-use error::{ GitError, fail }
+use error::{ GitError, fail, need }
 use hooks
 use needed
 use object::{ Kind }
@@ -444,4 +444,172 @@ f noted(repo: Repo, remote: Remote, refs: [Pushed]): Task<Result<boolean, GitErr
     }
   }
   true
+}
+
+use config
+use file
+use fixture
+use fixture::{ Dice, Fixture }
+use oid::{ Hash }
+use os
+use remote::credential::{ nobody }
+use remote::served
+use remote::served::{ Manner, Served }
+use repository
+use thread::{ shared }
+
+// A server with an empty repository, `there.git`, and `made` with it as `origin`.
+f served_to(
+  made: Fixture,
+  there: Fixture,
+  manner: Manner,
+): Task<Result<Served, NetError | GitError | ProcessError | fixture::GitFailed>> {
+  let server = served::serve(there.path, manner).await?
+  there.git(["init", "-q", "-b", "main", "--bare", "there.git"]).await?
+  made.git(["remote", "add", "origin", server.address + "/there.git"]).await?
+  for { name, value } in server.settings.all {
+    made.git(["config", name, need(value, GitError::Invalid { why: name })?]).await?
+  }
+  server
+}
+
+f to_origin(repo: Repo, specs: [string]): Order = Order {
+  remote: remote::find(repo.config, "origin"),
+  address: addresses(repo.config, "origin")[0],
+  specs: for spec in specs { Refspec::parse(spec) },
+}
+
+test "a large push is sent as it's made, and a small one whole" {
+  for manner in served::WAYS {
+    with let made = fixture::history(Hash::Sha1).await? {
+      with let there = fixture::empty(Hash::Sha1).await? {
+        with let server = served_to(made, there, manner).await? {
+          let start = { dice: Dice { seed: 3i64 }, data: b"" }
+          let noise = for _ in 0..60000 |start| |s| {
+            let (n, dice) = s.dice.throw(256)
+            { dice, data: s.data + [n as u8].to_bytes() }
+          }
+          file::write_bytes(made.path + "/noise", noise.data).await?
+          made.git(["add", "noise"]).await?
+          made.git(["commit", "-q", "-m", "Noise"]).await?
+          made.git(["config", "http.postBuffer", "20k"]).await?
+          let repo = repository::find(made.path, config::NONE).await?
+          let news = shared("")
+          let tell = f(one: News) = match one {
+            News::Sent { count, of } => news.change(f(all) = (all + "${count}/${of} ", true)),
+            _ => false,
+          }
+          let done =
+            push(repo, to_origin(repo, ["refs/heads/*", "refs/tags/*"]), nobody, tell).await?
+          assert(done.refs.length() == 5 && done.refs.all(f(one) = one.outcome is Outcome::New))
+          let count = made.git(["rev-list", "--objects", "--all", "--count"]).await?.trim()
+          assert(news.get().ends_with("${count}/${count} "))
+          let git = f(args: [string]) = there.git(["--git-dir=there.git"] + args)
+          assert(git(["fsck", "--strict", "--no-dangling"]).await? == "")
+          assert(
+            git(["for-each-ref"]).await?
+              == made.git(["for-each-ref", "refs/heads", "refs/tags"]).await?,
+          )
+          if !manner.ssh {
+            let sent = server.seen.get().find(f(one) = one.method == "POST")
+            assert(match sent {
+              Option::Some(one) => one.header("transfer-encoding") == Option::Some("chunked"),
+              Option::None => false,
+            })
+          }
+        }
+      }
+    }
+  }
+}
+
+test "a hook here can stop it, and those there are told what was asked" {
+  for manner in [Manner {}, Manner { ssh: true }] {
+    with let made = fixture::history(Hash::Sha1).await? {
+      with let there = fixture::empty(Hash::Sha1).await? {
+        with let server = served_to(made, there, manner).await? {
+          let hook = f(path: string, text: string) {
+            file::write(path, "#!/bin/sh\n" + text).await?
+            file::set_mode(path, "755").await?
+          }
+          let own = "${made.path}/.git/hooks/pre-push"
+          hook(own, "echo \"$1 $2\" >${made.path}/told; cat >>${made.path}/told; exit 1\n").await?
+          let repo = repository::find(made.path, config::NONE).await?
+          let order = to_origin(repo, ["main:new", "side:refs/heads/side"])
+          let order = Order {
+            ...order,
+            specs: [Refspec::parse("main:refs/heads/new"), Refspec::parse("side")],
+          }
+          let news = shared("")
+          let quiet = f(one: News) = news.change(f(all) = (all + "${one is News::Said}", true))
+          let done = push(repo, order, nobody, quiet).await?
+          assert(done.stopped && there.git(["--git-dir=there.git", "for-each-ref"]).await? == "")
+          let id = f(name: string) = made.git(["rev-parse", name]).await?.trim()
+          let zero = Hash::Sha1.zero()
+          assert(
+            file::read(made.path + "/told").await?
+              == "origin ${order.address}\nrefs/heads/main ${id("main").await?} refs/heads/new ${zero}\nrefs/heads/side ${id("side").await?} refs/heads/side ${zero}\n",
+          )
+          there.git([
+            "--git-dir=there.git",
+            "config",
+            "receive.advertisePushOptions",
+            "true",
+          ]).await?
+          hook(
+            there.path + "/there.git/hooks/pre-receive",
+            "echo \"$GIT_PUSH_OPTION_COUNT $GIT_PUSH_OPTION_0 $GIT_PUSH_OPTION_1\"\n",
+          ).await?
+          let heard = shared("")
+          let done = push(
+            repo,
+            Order { ...order, verifies: false, options: ["quack", "a b"] },
+            nobody,
+            f(one: News) = match one {
+              News::Said(text) => heard.change(f(all) = (all + text.to_text_lossy(), true)),
+              _ => false,
+            },
+          ).await?
+          assert(!done.stopped && done.refs.all(f(one) = one.outcome is Outcome::New))
+          assert(heard.get() == "2 quack a b\n")
+        }
+      }
+    }
+  }
+}
+
+test "a repository that's cut short can push" {
+  for manner in [Manner {}, Manner { ssh: true }] {
+    with let made = fixture::history(Hash::Sha1).await? {
+      with let there = fixture::empty(Hash::Sha1).await? {
+        with let server = served_to(made, there, manner).await? {
+          made.git(["push", "-q", "--all", there.path + "/there.git"]).await?
+          let short = there.path + "/short"
+          there.git(["clone", "-q", "--depth=2", "file://${there.path}/there.git", short]).await?
+          let cut = Fixture { ...there, path: short }
+          cut.git(["remote", "set-url", "origin", server.address + "/there.git"]).await?
+          for { name, value } in server.settings.all {
+            cut.git(["config", name, need(value, GitError::Invalid { why: name })?]).await?
+          }
+          cut.commit("New", "new", "new\n").await?
+          let repo = repository::find(short, config::NONE).await?
+          let news = shared("")
+          let done = push(
+            repo,
+            to_origin(repo, ["main"]),
+            nobody,
+            f(one: News) = news.change(f(all) = (all + "${one is News::Said}", true)),
+          ).await?
+          assert(done.refs.length() == 1 && done.refs[0].outcome is Outcome::Forward)
+          assert(
+            there.git(["--git-dir=there.git", "fsck", "--strict", "--no-dangling"]).await? == "",
+          )
+          assert(
+            there.git(["--git-dir=there.git", "log", "--format=%s", "-2", "main"]).await?
+              == "New\nSubject 24 goes on\n",
+          )
+        }
+      }
+    }
+  }
 }
