@@ -3,6 +3,7 @@
 //
 // It's one file, `.git/index`, which is written anew each time. It has "DIRC", its version and how many
 // entries it has; then those, by path; then extensions, each with a name of 4 letters; and a hash of all that.
+use config::{ Config }
 use error::{ GitError, damaged, fail, io, io_if_there }
 use file
 use file::{ Info }
@@ -65,6 +66,12 @@ pub f seen(info: Info): Seen = Seen {
 f split(nanoseconds: i64): (u32, u32) =
   ((nanoseconds / 1000000000i64) as u32, (nanoseconds % 1000000000i64) as u32)
 
+// So that the file has to be read to know if it's changed: a size of 0 is never gone by.
+pub f doubted(entry: Entry): Entry = Entry { ...entry, seen: Seen { ...entry.seen, size: 0u32 } }
+
+// Whether its file ends in a hash of all that's in it.
+pub f is_summed(config: Config): boolean = !config.is_on("index.skiphash", false)
+
 impl Index {
   // Where the first entry is that isn't before this path and stage. That may be the end.
   f place(self, path: bytes, stage: i32 = 0): i32 {
@@ -101,6 +108,23 @@ impl Index {
       Option::Some(entry) => entry.path.starts_with(inside),
       Option::None => false,
     }
+  }
+
+  // Whether a file was written so shortly before the index was that it could have been written again
+  // since, with nothing to show for it. This goes by whole seconds, as git compares no more than those: it
+  // would take a file for unchanged that we know isn't, from the nanoseconds.
+  f is_too_new(self, entry: Entry): boolean =
+    entry.seen != NEVER
+      && entry.stage == 0
+      && (entry.seen.modified.0 as i64) >= self.written / 1000000000i64
+
+  // As it has to be before it's written with other changes: once it is, it would be the later one, and
+  // files that are too new would no longer seem so.
+  f settled(self): Index = Index {
+    ...self,
+    entries: for entry in self.entries {
+      if self.is_too_new(entry) { doubted(entry) } else { entry }
+    },
   }
 
   // The paths that have conflicts.

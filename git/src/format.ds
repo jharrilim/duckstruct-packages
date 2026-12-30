@@ -233,7 +233,7 @@ f place_of(words: [string], word: string): i32 = match words.position(f(one) = o
 }
 
 // What a terminal takes for `bold red blue`, say: attributes, the text's color and what's behind it.
-f code_of(color: string): Result<string, GitError> {
+pub f code_of(color: string): Result<string, GitError> {
   let words = (if color.starts_with("always,") {
     color.slice(7)
   } else if color.starts_with("auto,") {

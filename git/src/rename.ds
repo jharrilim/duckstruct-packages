@@ -1,0 +1,208 @@
+// Which of the files that are gone were moved to a new name, and how much of each is still the same. Git
+// keeps nothing of that, so it's found by comparing files, as git does it.
+use error::{ GitError }
+use object
+use object::{ Kind }
+use oid::{ Oid }
+use pattern
+use text
+
+// A file on one side only: gone, or new.
+pub struct Side { path: bytes, mode: i32, id: Oid }
+
+pub struct Move {
+  from: i32, // which of those gone
+  to: i32, // which of the new ones
+  score: i32, // how much is the same, out of `ALL`
+}
+
+// The score of files that are just the same.
+pub let ALL = 60000
+
+pub struct Look {
+  least: i32 = 30000, // the score that's enough
+  most: i32 = 1000, // it compares at most this many files with as many others: 0 for no limit
+}
+
+// The moves there were from `gone` to `new`, each of which is by path. `read` gives what's in a file.
+pub f find<E>(
+  gone: [Side],
+  new: [Side],
+  look: Look,
+  read: f(Side): Task<Result<bytes, E>>,
+): Task<Result<[Move], E>> {
+  let exact = same_files(gone, new)
+  let left = for i in 0..gone.length() where !exact.any(f(move) = move.from == i) { i }
+  let named = same_names(gone, new, left, exact)
+  if left.length() == 0 || exact.length() == new.length() || look.least >= ALL {
+    exact
+  } else {
+    // Only files, and not links or submodules, can be a little like another.
+    let none: Map<i32, Counted> = [:]
+    let counted = f(
+      sides: [Side],
+      which: [i32],
+      start: Map<i32, Counted>,
+    ) = for i in which where is_file(sides[i].mode) && !start.has(i) |start| |all|
+      all.set(i, count(read(sides[i]).await?))
+    // First come those whose name, without the folders, only one file on each side has.
+    let gone_first = counted(gone, for (from, _) in named { from }, none).await?
+    let new_first = counted(new, for (_, to) in named { to }, none).await?
+    let enough = look.least + (ALL - look.least) / 2
+    let by_name = for (from, to) in named |exact| |all| {
+      let score = score_of(gone_first.get(from), new_first.get(to), enough)
+      if score >= enough { all.push(Move { from, to, score }) } else { all }
+    }
+    let gone_left = for i in left where !by_name.any(f(move) = move.from == i) { i }
+    let new_left = for i in 0..new.length() where !by_name.any(f(move) = move.to == i) { i }
+    let size = (gone_left.length() as i64) * (new_left.length() as i64)
+    if size == 0i64 || look.most > 0 && size > (look.most as i64) * (look.most as i64) {
+      by_name
+    } else {
+      let gone_counts = counted(gone, gone_left, gone_first).await?
+      let new_counts = counted(new, new_left, new_first).await?
+      let nothing: [Guess] = []
+      let guesses = (for to in new_left {
+        let best = for from in gone_left |nothing| |best| {
+          let score = score_of(gone_counts.get(from), new_counts.get(to), look.least)
+          let is_named = pattern::name_of(gone[from].path) == pattern::name_of(new[to].path)
+          kept(best, Guess { from, to, score, is_named })
+        }
+        best
+      }).flatten()
+      let sorted =
+        guesses.sort_by(f(guess) = -(guess.score * 2 + (if guess.is_named { 1 } else { 0 })))
+      for guess in sorted |by_name| |all| if guess.score < look.least
+        || guess.score == 0
+        || all.any(f(move) = move.from == guess.from || move.to == guess.to) {
+        all
+      } else {
+        all.push(Move { from: guess.from, to: guess.to, score: guess.score })
+      }
+    }
+  }
+}
+
+struct Guess { from: i32, to: i32, score: i32, is_named: boolean }
+
+f is_file(mode: i32): boolean = mode & 0xf000 == 0x8000
+
+// For each new file, git keeps the 4 best guesses, and gives up a worse one for a better.
+f kept(best: [Guess], guess: Guess): [Guess] = if best.length() < 4 {
+  best.push(guess)
+} else {
+  let worst = for i in 1..4 |0i32| |worst| if is_better(best[worst], best[i]) { i } else { worst }
+  if is_better(guess, best[worst]) { best.set(worst, guess) } else { best }
+}
+
+f is_better(one: Guess, other: Guess): boolean =
+  one.score > other.score || one.score == other.score && one.is_named && !other.is_named
+
+// Those that are just the same. If several could be, one with the same name comes first.
+f same_files(gone: [Side], new: [Side]): [Move] {
+  let nowhere: Map<Oid, [i32]> = [:]
+  let places = for i in 0..gone.length() |nowhere| |all| {
+    let others = match all.get(gone[i].id) { Option::Some(others) => others, Option::None => [] }
+    all.set(gone[i].id, others.push(i))
+  }
+  let none: Map<i32, boolean> = [:]
+  let start: [Move] = []
+  let done = for to in 0..new.length() |{ used: none, moves: start }| |s| {
+    let could = match places.get(new[to].id) { Option::Some(could) => could, Option::None => [] }
+    let could = for from in could where !s.used.has(from)
+      && (is_file(new[to].mode) && is_file(gone[from].mode) || new[to].mode == gone[from].mode) {
+      from
+    }
+    if could.length() == 0 {
+      s
+    } else {
+      let from = match could.find(
+        f(from) = pattern::name_of(gone[from].path) == pattern::name_of(new[to].path),
+      ) {
+        Option::Some(from) => from,
+        Option::None => could[0],
+      }
+      { used: s.used.set(from, true), moves: s.moves.push(Move { from, to, score: ALL }) }
+    }
+  }
+  done.moves
+}
+
+// Pairs of those left with a name that no others on their side have.
+f same_names(gone: [Side], new: [Side], left: [i32], exact: [Move]): [(i32, i32)] {
+  let nowhere: Map<bytes, i32> = [:]
+  // (-1 is for a name that several have.)
+  let places = f(sides: [Side], which: [i32]) = for i in which |nowhere| |all| {
+    let name = pattern::name_of(sides[i].path)
+    all.set(name, if all.has(name) { -1 } else { i })
+  }
+  let their = places(gone, left)
+  let its = places(new, for i in 0..new.length() where !exact.any(f(move) = move.to == i) { i })
+  let pairs = for from in left {
+    let name = pattern::name_of(gone[from].path)
+    (their.get_or(name, -1), its.get_or(name, -1))
+  }
+  for (from, to) in pairs where from >= 0 && to >= 0 { (from, to) }
+}
+
+// How much of a file there is of each kind of line, or of 64 bytes of a longer one.
+struct Counted { size: i32, parts: Map<u32, i32> }
+
+let MOST = 107927u32
+
+f count(data: bytes): Counted {
+  let is_text = !data.slice(0, 8000).contains(b"\0")
+  let length = data.length()
+  let none: Map<u32, i32> = [:]
+  let start = { one: 0u32, two: 0u32, size: 0i32, parts: none }
+  let done = for i in 0..length |start| |s| {
+    let byte = data[i]
+    if is_text && byte == 13u8 && i + 1 < length && data[i + 1] == text::NEWLINE {
+      s
+    } else {
+      let one = wrap_add((s.one << 7) ^ (s.two >> 25), byte as u32)
+      let two = (s.two << 7) ^ (s.one >> 25)
+      if s.size + 1 < 64 && byte != text::NEWLINE {
+        { ...s, one, two, size: s.size + 1 }
+      } else {
+        { one: 0u32, two: 0u32, size: 0, parts: with_part(s.parts, one, two, s.size + 1) }
+      }
+    }
+  }
+  Counted {
+    size: length,
+    parts: if done.size > 0 {
+      with_part(done.parts, done.one, done.two, done.size)
+    } else {
+      done.parts
+    },
+  }
+}
+
+f with_part(parts: Map<u32, i32>, one: u32, two: u32, size: i32): Map<u32, i32> {
+  // (This wraps round at 32 bits.)
+  let sum = ((one as u64) + (two as u64) * 97u64) & 0xffffffffu64
+  let key = (sum as u32) % MOST
+  parts.set(key, parts.get_or(key, 0) + size)
+}
+
+f wrap_add(one: u32, other: u32): u32 = (((one as u64) + (other as u64)) & 0xffffffffu64) as u32
+
+// How much of the larger one is in both. It's 0 if that's sure to be less than `least`.
+f score_of(one: Option<Counted>, other: Option<Counted>, least: i32): i32 = match (one, other) {
+  (Option::Some(one), Option::Some(other)) => {
+    let (small, large) = if one.size < other.size { (one, other) } else { (other, one) }
+    if other.size == 0
+      || (large.size as i64) * ((ALL - least) as i64)
+        < ((large.size - small.size) as i64) * (ALL as i64) {
+      0
+    } else {
+      let both = for { key, value } in small.parts |0i32| |both| {
+        let its = large.parts.get_or(key, 0)
+        both + (if its < value { its } else { value })
+      }
+      ((both as i64) * (ALL as i64) / (large.size as i64)) as i32
+    }
+  },
+  _ => 0,
+}

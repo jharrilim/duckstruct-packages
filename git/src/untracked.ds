@@ -11,6 +11,7 @@ use pathspec
 use pathspec::{ Match, Pathspec }
 use repository
 use repository::{ Repo }
+use text
 
 // What to do with files that are ignored: leave them out, list them too, or list them alone. `Matching`
 // lists them as the rules name them, not by a folder that holds nothing else.
@@ -37,12 +38,26 @@ let OPENED = 1
 let IGNORED = 2
 let OTHER = 3
 
-struct Walk { repo: Repo, top: string, index: Index, look: Look, any_case: boolean }
+struct Walk {
+  repo: Repo,
+  top: string,
+  index: Index,
+  look: Look,
+  any_case: boolean,
+  within: bytes, // the folder that all the paths are in, on the way to which there's no need to look around
+}
 
 struct State { most: i32, found: Others }
 
 pub f find(repo: Repo, top: string, index: Index, look: Look): Task<Result<Others, GitError>> {
-  let walk = Walk { repo, top, index, look, any_case: repo.config.is_on("core.ignorecase", false) }
+  let walk = Walk {
+    repo,
+    top,
+    index,
+    look,
+    any_case: repo.config.is_on("core.ignorecase", false),
+    within: look.paths.common(),
+  }
   let rules = if look.standard { ignore::standard(repo).await? } else { [] }
   let start = Others { files: [], ignored: [], closed: [] }
   let all = folder(walk, b"", rules, false, false, start).await?.found
@@ -86,7 +101,14 @@ f folder(
   found: Others,
 ): Task<Result<State, GitError>> {
   let whole = "${walk.top}/".to_bytes() + base
-  match file::list_bytes(whole).await {
+  let on_the_way = walk.within.length() > base.length()
+  let listed = if on_the_way {
+    let next = walk.within.slice(base.length())
+    Result::Ok([next.slice(0, text::find(next, 47u8, 0))])
+  } else {
+    file::list_bytes(whole).await
+  }
+  match listed {
     Result::Err(_) => State {
       most: NOTHING,
       found: Others { ...found, closed: found.closed.push(base) },
@@ -135,7 +157,7 @@ f one(
     Option::Some(is_out) => is_out,
     Option::None => ignore::is_out(rules, path, is_folder),
   }
-  if is_known {
+  if is_known || !look.paths.may_have(path) {
     s
   } else if is_out && look.ignored is Ignored::Hidden {
     State { ...s, most: larger(s.most, IGNORED) }
@@ -152,18 +174,20 @@ f larger(one: i32, other: i32): i32 = if one > other { one } else { other }
 
 // With `path` as what it is, unless we're only asking.
 f add(walk: Walk, path: bytes, what: i32, asking: boolean, s: State): State {
-  let found = if asking {
+  let look = walk.look.ignored
+  let found = if asking || what < IGNORED {
     s.found
   } else if what == IGNORED {
-    if walk.look.ignored is Ignored::Only {
-      Others { ...s.found, files: s.found.files.push(path) }
-    } else {
-      Others { ...s.found, ignored: s.found.ignored.push(path) }
+    match look {
+      Ignored::Only => Others { ...s.found, files: s.found.files.push(path) },
+      Ignored::Shown | Ignored::Matching =>
+        Others { ...s.found, ignored: s.found.ignored.push(path) },
+      Ignored::Hidden => s.found,
     }
-  } else if what == OTHER && !(walk.look.ignored is Ignored::Only) {
-    Others { ...s.found, files: s.found.files.push(path) }
-  } else {
+  } else if look is Ignored::Only {
     s.found
+  } else {
+    Others { ...s.found, files: s.found.files.push(path) }
   }
   State { most: larger(s.most, what), found }
 }
@@ -211,7 +235,14 @@ f inner(
     // What's in it says what it is.
     let is_showing = look.ignored is Ignored::Shown || is_matching
     let start = Others { files: [], ignored: [], closed: s.found.closed }
-    let inside = folder(walk, path, rules, is_out, asking || is_hiding && !is_showing, start).await?
+    let inside = folder(
+      Walk { ...walk, within: b"" },
+      path,
+      rules,
+      is_out,
+      asking || is_hiding && !is_showing,
+      start,
+    ).await?
     let what = if inside.most == IGNORED && is_matching {
       NOTHING
     } else if inside.most == NOTHING && !is_hiding {

@@ -224,6 +224,31 @@ impl Item {
 }
 
 impl Pathspec {
+  // The folder that all of what's meant is in: "", or one that ends in `/`.
+  f common(self): bytes {
+    let starts = for item in self.items where !item.except {
+      let plain = if item.any_case { b"" } else { item.path.slice(0, item.plain) }
+      let end = while i > 0 && plain[i - 1] != 47u8 |plain.length()| |i| i - 1
+      plain.slice(0, end)
+    }
+    if starts.length() == 0 {
+      b""
+    } else {
+      for start in starts |starts[0]| |all| {
+        let same = while i < all.length() && i < start.length() && all[i] == start[i] |0i32| |i|
+          i + 1
+        let end = while i > 0 && all[i - 1] != 47u8 |same| |i| i - 1
+        all.slice(0, end)
+      }
+    }
+  }
+
+  // Whether `path`, or something in it, may be one of those meant, by what comes before any pattern.
+  f may_have(self, path: bytes): boolean = self.is_all() || self.items.any(f(item) {
+    let length = if item.plain < path.length() { item.plain } else { path.length() }
+    item.starts(path, item.path.slice(0, length))
+  })
+
   f is_all(self): boolean = self.items.length() == 0
 
   // How `path` is one of those meant. For a folder, `path` ends in `/`, and with `leads` it counts if

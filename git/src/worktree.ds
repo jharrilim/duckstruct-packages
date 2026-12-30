@@ -154,7 +154,7 @@ f at_a_glance(trust: Trust, index: Index, entry: Entry, info: Option<Info>): Opt
           if entry.seen.size != 0u32 && entry.seen.size != now.size {
             // (Git goes by this even if the ends of its lines are all that's different.)
             Option::Some(Current { mode, same: false, seen: AS_IT_WAS })
-          } else if is_unchanged(trust, entry.seen, now) && !is_too_new(index, entry.seen) {
+          } else if is_unchanged(trust, entry.seen, now) && !index.is_too_new(entry) {
             Option::Some(Current { mode, same: true, seen: AS_IT_WAS })
           } else {
             Option::None
@@ -177,17 +177,6 @@ f is_unchanged(trust: Trust, old: Seen, now: Seen): boolean {
           && old.group == now.group
           && (!trust.changed || is_same(old.changed, now.changed))
     )
-}
-
-// Whether the file was written so shortly before the index was that it could have been written again since
-// with nothing to show for it.
-f is_too_new(index: Index, seen: Seen): boolean {
-  let (seconds, nanoseconds) = seen.modified
-  if nanoseconds == 0u32 {
-    (seconds as i64) >= index.written / 1000000000i64
-  } else {
-    (seconds as i64) * 1000000000i64 + (nanoseconds as i64) >= index.written
-  }
 }
 
 f read_one(
@@ -270,12 +259,38 @@ pub f content(
   }
 }
 
-// The index with what files were like now, for those that are still as it says.
+// What git would keep of each of these files, which are all there.
+pub f contents(
+  repo: Repo,
+  top: string,
+  index: Index,
+  paths: [bytes],
+): Task<Result<[bytes], GitError>> {
+  let attributes = attributes::read(repo, top, index, for path in paths { folder_of(path) }).await?
+  for path in paths {
+    let info = io(file::info(place(top, path), follow_links=false).await)?
+    content(repo, top, index, attributes, path, info).await?.data
+  }
+}
+
+// Whether the index would be better for what `compare` found out: next time, fewer files need be read.
+pub f is_stale(
+  index: Index,
+  current: [Current],
+): boolean = for i in 0..index.entries.length() |false| |is_stale|
+  is_stale || current[i].seen is Option::Some || index.is_too_new(index.entries[i])
+
+// The index with what `compare` found out: what files are like now, for those that are as it says.
 pub f refreshed(index: Index, current: [Current]): Index {
   let entries = for i in 0..index.entries.length() {
+    let entry = index.entries[i]
     match current[i].seen {
-      Option::Some(seen) => Entry { ...index.entries[i], seen },
-      Option::None => index.entries[i],
+      Option::Some(seen) => Entry { ...entry, seen },
+      Option::None => if index.is_too_new(entry) && !current[i].same {
+        index::doubted(entry)
+      } else {
+        entry
+      },
     }
   }
   Index { ...index, entries }

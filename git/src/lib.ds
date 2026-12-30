@@ -13,7 +13,8 @@
 //                  what it needs
 // - format.ds      commits as `git log` shows them, with date.ds, mailmap.ds and notes.ds
 // - index.ds       what the next commit will hold; names.ds says which paths it may have
-// - worktree.ds    what's different in the working tree, and untracked.ds what's there besides
+// - status.ds      what's different between a commit, the index and the working tree: worktree.ds compares
+//                  those two, untracked.ds finds what's there besides, and rename.ds what was moved
 // - pathspec.ds    the paths that commands are given; ignore.ds and attributes.ds what `.gitignore` and
 //                  `.gitattributes` say, with pattern.ds for theirs
 // - convert.ds     what git changes in a file as it adds it, and as it checks it out
@@ -45,9 +46,11 @@ use queue
 use refs
 use refs::{ Ref, Target }
 use refspec
+use rename
 use repository
 use repository::{ Repo }
 use revision
+use status
 use store
 use store::delta
 use store::loose

@@ -12,6 +12,7 @@ pub struct Setup {
   work_tree: string = "",
   index: string = "",
   settings: Config = Config { all: [] },
+  only_needed: boolean = false, // not to write what isn't asked for, such as an index that's only fresher
 }
 
 let NONE = Config { all: [] }
@@ -48,6 +49,7 @@ pub f from_environment(): Result<Setup, GitError> {
     work_tree: value("GIT_WORK_TREE"),
     index: value("GIT_INDEX_FILE"),
     settings,
+    only_needed: ["0", "false", "no", "off"].contains(value("GIT_OPTIONAL_LOCKS").to_lowercase()),
   }
 }
 
