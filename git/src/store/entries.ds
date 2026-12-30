@@ -111,6 +111,37 @@ pub f entry_in(
   }
 }
 
+// What an entry at `at` starts with: `entry_in` the other way round. Without a `kind`, it's a delta of `base`.
+pub f start_of(kind: Option<Kind>, base: Base, at: i64, size: i64): bytes {
+  let number = match kind {
+    Option::Some(Kind::Commit) => 1,
+    Option::Some(Kind::Tree) => 2,
+    Option::Some(Kind::Blob) => 3,
+    Option::Some(Kind::Tag) => 4,
+    Option::None => if base is Base::At { 6 } else { 7 },
+  }
+  let first = (number << 4) | ((size & 15i64) as i32)
+  let head = while s.left > 0i64 |{ left: size >> 4, last: first, out: b"" }| |s| {
+    left: s.left >> 7,
+    last: (s.left & 127i64) as i32,
+    out: s.out + [(s.last | 128) as u8].to_bytes(),
+  }
+  let start = head.out + [head.last as u8].to_bytes()
+  match base {
+    Base::None => start,
+    Base::Id(id) => start + id.raw,
+    Base::At(place) => {
+      let back = at - place
+      let last = [(back & 127i64) as u8].to_bytes()
+      let done = while s.left > 0i64 |{ left: back >> 7, out: last }| |s| {
+        left: (s.left - 1i64) >> 7,
+        out: [(((s.left - 1i64) & 127i64) | 128i64) as u8].to_bytes() + s.out,
+      }
+      start + done.out
+    },
+  }
+}
+
 f byte_at(data: bytes, at: i32, what: string): Result<i32, GitError> {
   if at >= data.length() { damaged(what, "it ends too early")? }
   data[at] as i32
@@ -140,6 +171,9 @@ pub f unpacked(
 // What compressing `size` bytes can make of them, at most.
 pub f most_packed(size: i64): i64 = size + size / 1000i64 + 128i64
 
+// What an entry holds, and the part of the pack that it was read from, with where in that it starts.
+struct Held { data: bytes, start: i32, read: Decompressed }
+
 impl Entries {
   // The entry at `at`.
   f entry(self, at: i64): Task<Result<Entry, GitError>> {
@@ -148,20 +182,30 @@ impl Entries {
     entry_in(data, start, at, self.hash, self.path)?
   }
 
-  // What the entry holds.
-  f data(self, entry: Entry): Task<Result<bytes, GitError>> {
+  // What the entry holds, with where that was read from.
+  f held(self, entry: Entry): Task<Result<Held, GitError>> {
     let (data, start) = self.part(entry.data, most_packed(entry.size)).await?
-    let first = unpacked(data, start, entry.size, self.path)?
-    let read = if first is Option::None {
-      let (data, start) = self.part(entry.data, self.size - entry.data).await?
-      unpacked(data, start, entry.size, self.path)?
-    } else {
-      first
+    match unpacked(data, start, entry.size, self.path)? {
+      Option::Some(read) => Held { data, start, read },
+      // (Few take more than that, but one that does isn't wrong.)
+      Option::None => {
+        let (data, start) = self.part(entry.data, self.size - entry.data).await?
+        match unpacked(data, start, entry.size, self.path)? {
+          Option::Some(read) => Held { data, start, read },
+          Option::None =>
+            Result::Err(GitError::Damaged { what: self.path, why: "it ends too early" })?,
+        }
+      },
     }
-    match read {
-      Option::Some(value) => value.data,
-      Option::None => Result::Err(GitError::Damaged { what: self.path, why: "it ends too early" })?,
-    }
+  }
+
+  // What the entry holds.
+  f data(self, entry: Entry): Task<Result<bytes, GitError>> = self.held(entry).await?.read.data
+
+  // The same, compressed as it is.
+  f packed(self, entry: Entry): Task<Result<bytes, GitError>> {
+    let { data, start, read } = self.held(entry).await?
+    data.slice(start, start + (read.used as i32))
   }
 
   // Bytes of the pack that have the `count` from `at` on in them (or fewer, at its end), and where in

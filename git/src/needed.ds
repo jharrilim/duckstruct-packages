@@ -1,0 +1,100 @@
+// What another repository is missing, to have some of our objects: those, and all that they lead to, apart from what it
+// has already.
+use error::{ GitError }
+use object
+use object::{ Kind }
+use objects
+use objects::{ Asked, Listed }
+use oid::{ Oid }
+use repository::{ Repo }
+use revision
+use store
+use tree
+use tree::{ Found }
+use walk
+use walk::{ Point, Route }
+
+pub struct Needed {
+  objects: [Listed], // the commits, the latest first, then tags, and then trees and files
+  // What it has at the same paths, in the commits that these come after. They're likely to be like them.
+  known: [Listed],
+}
+
+// How many of the commits that it has are looked in for that.
+let MOST_LOOKED_IN = 10
+
+struct Ends { points: [Point], asked: [Asked], tags: [Listed] }
+
+// What's missing to have `wanted`, for one that has `had`, which are all here.
+pub f between(repo: Repo, wanted: [Oid], had: [Oid]): Task<Result<Needed, GitError>> {
+  let store = repo.store
+  let nothing: Map<Oid, boolean> = [:]
+  let start = { ends: Ends { points: [], asked: [], tags: [] }, met: nothing }
+  // Down through tags to what they're of: a commit is walked from, and anything else is as it is.
+  let ends = for (id, is_wanted) in (for id in had { (id, false) })
+    + (for id in wanted { (id, true) }) |start| |s| {
+    let from = { at: Option::Some(id), s }
+    (while c.at is Option::Some |from| |c| match c.at {
+      Option::Some(id) => if c.s.met.has(id) {
+        { ...c, at: Option::None }
+      } else {
+        let ends = c.s.ends
+        let met = c.s.met.set(id, true)
+        let end = f(ends: Ends) = { at: Option::None, s: { ends, met } }
+        match store.about(id).await? {
+          Option::Some(about) => match about.kind {
+            Kind::Commit =>
+              end(Ends { ...ends, points: ends.points.push(Point { id, wanted: is_wanted }) }),
+            Kind::Tag => {
+              let next = object::read_tag(store.read_kind(id, Kind::Tag).await?, store.hash)?.target
+              let tags = if is_wanted {
+                ends.tags.push(Listed { id, path: b"" })
+              } else {
+                ends.tags
+              }
+              { at: Option::Some(next), s: { ends: Ends { ...ends, tags }, met } }
+            },
+            _ => end(Ends {
+              ...ends,
+              asked: ends.asked.push(Asked { id, name: b"", wanted: is_wanted }),
+            }),
+          },
+          Option::None => Result::Err(store::missing(id))?,
+        }
+      },
+      Option::None => c,
+    }).s
+  }
+  let { points, asked, tags } = ends.ends
+  let begun = walk::start(revision::source_of(repo), Route { points }).await?
+  let part = walk::more(begun, 2147483647).await?
+  let edge = part.walk.edge.distinct()
+  let others = objects::list(store, part.steps, edge, asked).await?
+  Needed {
+    objects: (for step in part.steps { Listed { id: step.id, path: b"" } }) + tags + others,
+    known: known_at(repo, others, edge).await?,
+  }
+}
+
+// What the commits `edge` have where `objects` were found.
+f known_at(repo: Repo, objects: [Listed], edge: [Oid]): Task<Result<[Listed], GitError>> {
+  let store = repo.store
+  let start: Map<bytes, boolean> = [:]
+  let paths = for one in objects |start| |paths| paths.set(one.path, true)
+  let none: [Listed] = []
+  let count = if edge.length() > MOST_LOOKED_IN { MOST_LOOKED_IN } else { edge.length() }
+  let done = for id in edge.slice(0, count) |none| |all| {
+    let top = object::read_links(store.read_kind(id, Kind::Commit).await?, store.hash)?.tree
+    let found = tree::list(store, top, b"", f(one: Found) = paths.has(one.path)).await?
+    all.push(Listed { id: top, path: b"" })
+      + (for one in found where one.entry.mode != object::SUBMODULE && paths.has(one.path) {
+        Listed { id: one.entry.id, path: one.path }
+      })
+  }
+  let met: Map<Oid, boolean> = [:]
+  (for one in done |{ met, all: none }| |s| if s.met.has(one.id) {
+    s
+  } else {
+    { met: s.met.set(one.id, true), all: s.all.push(one) }
+  }).all
+}

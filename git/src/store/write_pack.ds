@@ -1,0 +1,502 @@
+// Making a pack, to send it. What's in a pack here already is copied from there, compressed as it is, and if it's a
+// delta, that's sent too, as long as whoever reads it will have its base. The other objects are compared with those that
+// are likely to be like them, which have the same name and nearly the same size, to see if a delta is smaller.
+use compress::{ Zlib }
+use crypto::{ Hasher }
+use root::src::error::{ GitError, need }
+use root::src::object::{ Kind, Object }
+use root::src::objects::{ Listed }
+use root::src::oid::{ Hash, Oid }
+use root::src::store
+use root::src::store::{ Spot, Store }
+use root::src::store::delta
+use root::src::store::delta::{ Pieces }
+use root::src::store::entries
+use root::src::store::entries::{ Base }
+use thread::{ processors, shared, thread }
+
+pub struct Order {
+  objects: [Listed], // what's to be in it, in the order they're to come in. None of them is there twice
+  known: [Listed], // what whoever reads it has already, which deltas can be made from
+  by_place: boolean, // whether a delta can say how far back in the pack its base is, and not only its id
+}
+
+// What to write.
+pub struct Plan {
+  store: Store,
+  items: [Item], // `count` to be in it, and then those that are known
+  count: i32,
+  by_place: boolean,
+  deltas: i32, // how many are deltas
+}
+
+struct Item {
+  id: Oid,
+  path: bytes,
+  from: Option<Spot>, // where it is, if that's in a pack
+  held: Option<Object>, // what it is, if it isn't, and it was small enough to keep at hand
+  form: Form,
+}
+
+// How an object is written.
+enum Form {
+  Whole,
+  Copied { base: i32 }, // as the delta that it is in the pack it's in
+  Delta { base: i32, size: i64, data: bytes }, // as one that was made now, which is compressed
+}
+
+// How many objects one is compared with.
+let WINDOW = 10
+
+// How many deltas can come one after another.
+let MOST_DEPTH = 50
+
+// Objects smaller than this aren't worth it, and those larger take too long.
+let LEAST_SIZE = 50i64
+let MOST_SIZE = 536870912i64
+
+// The most that's kept at hand of what was read.
+let MOST_HELD = 67108864i64
+
+// How many objects there have to be for more than one thread to work on them.
+let MANY = 200
+
+// What's sent at once.
+let AT_ONCE = 65536
+
+pub f plan(store: Store, order: Order): Task<Result<Plan, GitError>> {
+  let count = order.objects.length()
+  let none: [Item] = []
+  let start = { items: none, held: 0i64 }
+  let read = for one in order.objects + order.known |start| |s| {
+    let from = store.spot(one.id).await?
+    let held = if from is Option::None && s.held < MOST_HELD {
+      Option::Some(store.read(one.id).await?)
+    } else {
+      Option::None
+    }
+    let size = match held {
+      Option::Some(object) => object.data.length() as i64,
+      Option::None => 0i64,
+    }
+    let item = Item { id: one.id, path: one.path, from, held, form: Form::Whole }
+    { items: s.items.push(item), held: s.held + size }
+  }
+  let copied = with_copied(read.items, count).await?
+  let queue = queued(store, copied, count).await?
+  let found = search_all(store, copied, count, queue).await?
+  let items = for one in found |copied| |items|
+    items.set(one.at, Item { ...items[one.at], form: one.form })
+  let deltas = for at in 0..count |0| |sum| if items[at].form is Form::Whole {
+    sum
+  } else {
+    sum + 1
+  }
+  Plan { store, items, count, by_place: order.by_place, deltas }
+}
+
+// `items` with those that can be copied as deltas found.
+f with_copied(items: [Item], count: i32): Task<Result<[Item], GitError>> {
+  let none: Map<string, i32> = [:]
+  let name = f(spot: Spot): string = "${spot.pack.path}:${spot.at}"
+  let places = for item in items |none| |all, at| match item.from {
+    Option::Some(spot) => all.set(name(spot), at),
+    Option::None => all,
+  }
+  for at in 0..count |items| |all| match items[at].from {
+    Option::None => all,
+    Option::Some(spot) => {
+      let entry = spot.pack.entries.entry(spot.at).await?
+      let place = match entry.base {
+        Base::None => Option::None,
+        Base::At(place) => Option::Some(place),
+        Base::Id(id) => spot.pack.find(id)?,
+      }
+      let base = match place {
+        Option::Some(place) => places.get(name(Spot { ...spot, at: place })),
+        Option::None => Option::None,
+      }
+      // (All that follow bases this way are in one pack, where they can't go in a circle.)
+      match base {
+        Option::Some(base) => all.set(at, Item { ...items[at], form: Form::Copied { base } }),
+        Option::None => all,
+      }
+    },
+  }
+}
+
+// An object to compare, or to compare with.
+struct Queued { at: i32, kind: Kind, name: bytes, size: i64 }
+
+// Those to compare: next to each other if they're likely to be alike, and the larger ones first, as it takes less to say
+// what to leave out than what to add.
+f queued(store: Store, items: [Item], count: i32): Task<Result<[Queued], GitError>> {
+  let found = (for (at, item) in items.enumerate() where !(item.form is Form::Copied) {
+    let (kind, size) = match item.held {
+      Option::Some(object) => (object.kind, object.data.length() as i64),
+      Option::None => {
+        let about = match item.from {
+          Option::Some(spot) => Option::Some(spot.pack.about(spot.at).await?),
+          Option::None => store.about(item.id).await?,
+        }
+        match about {
+          Option::Some(about) => (about.kind, about.size),
+          Option::None => Result::Err(store::missing(item.id))?,
+        }
+      },
+    }
+    if size < LEAST_SIZE || size > MOST_SIZE {
+      []
+    } else {
+      [Queued { at, kind, name: name_of(item.path), size }]
+    }
+  }).flatten()
+  let digits = f(kind: Kind): u8 =
+    match kind { Kind::Commit => 1u8, Kind::Tag => 2u8, Kind::Tree => 3u8, Kind::Blob => 4u8 }
+  found.sort_by(
+    f(one) =
+      [digits(one.kind)].to_bytes()
+        + one.name
+        + [0u8, if one.at < count { 1u8 } else { 0u8 }].to_bytes()
+        + (MOST_SIZE - one.size).to_be_bytes()
+        + one.at.to_be_bytes(),
+  )
+}
+
+// What to sort a path by: its last part, and then those before that.
+f name_of(path: bytes): bytes {
+  let start = while s > 0 && path[s - 1] != 47u8 |path.length()| |s| s - 1
+  path.slice(start) + b"\0" + path.slice(0, start)
+}
+
+struct Found { at: i32, form: Form }
+
+f search_all(
+  store: Store,
+  items: [Item],
+  count: i32,
+  queue: [Queued],
+): Task<Result<[Found], GitError>> = if queue.length() < MANY {
+  search(store, items, count, queue).await?
+} else {
+  let tasks = for part in queue.chunks(queue.length() / processors() + 1) {
+    thread(f(_) = search(store, items, count, part).await)
+  }
+  (for found in tasks.await { found? }).flatten()
+}
+
+// An object that others can be deltas of, and how many deltas it's behind itself.
+struct Near { one: Queued, pieces: Pieces, depth: i32 }
+
+struct Best { base: i32, delta: bytes, depth: i32 }
+
+f search(
+  store: Store,
+  items: [Item],
+  count: i32,
+  queue: [Queued],
+): Task<Result<[Found], GitError>> {
+  let (near, found): ([Near], [Found]) = ([], [])
+  let done = for one in queue |{ near, found }| |s| {
+    let near = for other in s.near where other.one.kind == one.kind { other }
+    let is_sent = one.at < count
+    let data = object_of(store, items[one.at]).await?.data
+    let best = if is_sent { best_of(items, near, one, data) } else { Option::None }
+    let depth = match best { Option::Some(best) => best.depth, Option::None => 0 }
+    let next = Near { one, pieces: delta::pieces(data), depth }
+    let kept = if near.length() < WINDOW { near } else { near.slice(near.length() - WINDOW + 1) }
+    {
+      near: kept.push(next),
+      found: match best {
+        Option::Some(best) => s.found.push(Found {
+          at: one.at,
+          form: Form::Delta {
+            base: best.base,
+            size: best.delta.length() as i64,
+            data: Zlib::compress(best.delta),
+          },
+        }),
+        Option::None => s.found,
+      },
+    }
+  }
+  done.found
+}
+
+// The smallest delta that makes `data` from one of `near`, if there's one that's worth it.
+f best_of(items: [Item], near: [Near], one: Queued, data: bytes): Option<Best> {
+  let size = data.length()
+  for i in 0..near.length() |Option::None| |best| {
+    let other = near[near.length() - 1 - i]
+    let (most, depth) = match best {
+      Option::Some(best) => (best.delta.length() - 1, best.depth),
+      Option::None => (size / 2 - 20, 1),
+    }
+    // One that's behind many deltas already has to be worth more, as reading them takes longer.
+    let most = (
+      (most as i64) * ((MOST_DEPTH - other.depth) as i64) / ((MOST_DEPTH - depth + 1) as i64)
+    ) as i32
+    let more = one.size - other.one.size
+    if most <= 0
+      || more >= (most as i64)
+      || one.size < other.one.size / 32i64
+      || is_settled(items[one.at], items[other.one.at]) {
+      best
+    } else {
+      match delta::make(other.pieces, data, most) {
+        Option::Some(delta) =>
+          Option::Some(Best { base: other.one.at, delta, depth: other.depth + 1 }),
+        Option::None => best,
+      }
+    }
+  }
+}
+
+// Whether both are whole in the same pack. Then whoever made it has compared them.
+f is_settled(one: Item, other: Item): boolean = match (one.from, other.from) {
+  (Option::Some(one), Option::Some(other)) => one.pack.path == other.pack.path,
+  _ => false,
+}
+
+f object_of(store: Store, item: Item): Task<Result<Object, GitError>> = match item.held {
+  Option::Some(object) => object,
+  Option::None => store.read(item.id).await?,
+}
+
+// How far the pack has got.
+struct Progress {
+  out: bytes, // what hasn't been given yet
+  at: i64, // where in the pack that starts
+  sum: Hasher,
+  count: i32,
+  places: [i64], // of the objects
+}
+
+impl Plan {
+  // The pack, given to `to` a piece at a time. `tell` is told how many objects have been, and how many bytes.
+  f write(
+    self,
+    to: f(bytes): Task<Result<boolean, GitError>>,
+    tell: f(i32, i64): boolean,
+  ): Task<Result<boolean, GitError>> {
+    let hash = self.store.hash
+    let head = b"PACK" + 2u32.to_be_bytes() + (self.count as u32).to_be_bytes()
+    let start = Progress {
+      out: head,
+      at: 0i64,
+      sum: hash.start(),
+      count: 0,
+      places: for _ in 0..self.count { 0i64 },
+    }
+    let order = in_order(self.items, self.count)
+    let done = for group in order.chunks(MANY) |start| |s| {
+      let bodies = bodies_of(self, group).await?
+      for at in group |s| |s, i| {
+        let body = bodies[i]
+        let place = s.at + (s.out.length() as i64)
+        let base = match base_of(self.items[at].form) {
+          Option::Some(base) => if self.by_place && base < self.count {
+            Base::At(s.places[base])
+          } else {
+            Base::Id(self.items[base].id)
+          },
+          Option::None => Base::None,
+        }
+        let out = s.out + entries::start_of(body.kind, base, place, body.size) + body.data
+        let places = s.places.set(at, place)
+        let count = s.count + 1
+        if out.length() < AT_ONCE {
+          Progress { ...s, out, places, count }
+        } else {
+          to(out).await?
+          let end = s.at + (out.length() as i64)
+          tell(count, end)
+          Progress { out: b"", at: end, sum: s.sum.add(out), places, count }
+        }
+      }
+    }
+    let last = done.out + done.sum.add(done.out).digest()
+    to(last).await?
+    tell(self.count, done.at + (last.length() as i64))
+    true
+  }
+}
+
+f base_of(form: Form): Option<i32> = match form {
+  Form::Whole => Option::None,
+  Form::Copied { base } => Option::Some(base),
+  Form::Delta { base, size: _, data: _ } => Option::Some(base),
+}
+
+// The first `count` of `items`, with none before its base.
+f in_order(items: [Item], count: i32): [i32] {
+  let order: [i32] = []
+  let start = { order, done: for _ in 0..count { false } }
+  let all = for at in 0..count |start| |s| {
+    // It, its base, the base of that, and so on up to one that's there.
+    let chain = while c.at < count && !s.done[c.at] |{ at, all: order }| |c| {
+      all: c.all.push(c.at),
+      at: match base_of(items[c.at].form) { Option::Some(base) => base, Option::None => count },
+    }
+    for one in chain.all.reverse() |s| |s| { order: s.order.push(one), done: s.done.set(one, true) }
+  }
+  all.order
+}
+
+// What comes after an entry's start: `size` bytes, which are compressed in `data`. There's no `kind` for a delta.
+struct Body { kind: Option<Kind>, size: i64, data: bytes }
+
+f bodies_of(plan: Plan, group: [i32]): Task<Result<[Body], GitError>> {
+  let is_much = (group.count(f(at) = is_packed(plan.items[at]))) >= MANY / 4
+  if is_much {
+    let tasks = for part in group.chunks(group.length() / processors() + 1) {
+      thread(f(_): Task<Result<[Body], GitError>> = bodies_for(plan, part).await)
+    }
+    (for bodies in tasks.await { bodies? }).flatten()
+  } else {
+    bodies_for(plan, group).await?
+  }
+}
+
+f is_packed(item: Item): boolean = item.form is Form::Whole && item.from is Option::None
+
+f bodies_for(plan: Plan, group: [i32]): Task<Result<[Body], GitError>> =
+  for at in group { body_of(plan.store, plan.items[at]).await? }
+
+f body_of(store: Store, item: Item): Task<Result<Body, GitError>> = match item.form {
+  Form::Delta { base: _, size, data } => Body { kind: Option::None, size, data },
+  _ => {
+    let is_whole = item.form is Form::Whole
+    let copied = match item.from {
+      Option::Some(spot) => {
+        let entries = spot.pack.entries
+        let entry = entries.entry(spot.at).await?
+        if is_whole && entry.kind is Option::None {
+          Option::None
+        } else {
+          Option::Some(Body {
+            kind: entry.kind,
+            size: entry.size,
+            data: entries.packed(entry).await?,
+          })
+        }
+      },
+      Option::None => Option::None,
+    }
+    match copied {
+      Option::Some(body) => body,
+      Option::None => {
+        let object = object_of(store, item).await?
+        Body {
+          kind: Option::Some(object.kind),
+          size: object.data.length() as i64,
+          data: Zlib::compress(object.data),
+        }
+      },
+    }
+  },
+}
+
+use root::src::config
+use root::src::fixture
+use root::src::fixture::{ Fixture }
+use root::src::needed
+use root::src::repository
+use root::src::repository::{ Repo }
+use root::src::revision
+use os
+use time
+
+// The pack for what `wanted` lead to and `had` don't.
+f packed(
+  repo: Repo,
+  wanted: [Oid],
+  had: [Oid],
+  by_place: boolean,
+): Task<Result<(bytes, Plan), GitError>> {
+  let { objects, known } = needed::between(repo, wanted, had).await?
+  let plan = plan(repo.store, Order { objects, known, by_place }).await?
+  let all = shared(b"")
+  let told = shared((0, 0i64))
+  plan.write(
+    f(data: bytes): Task<Result<boolean, GitError>> {
+      all.change(f(before) = (before + data, true))
+      time::sleep(0).await
+      Result::Ok(true)
+    },
+    f(count: i32, size: i64) = told.change(f(_) = ((count, size), true)),
+  ).await?
+  assert(told.get() == (objects.length(), all.get().length() as i64))
+  (all.get(), plan)
+}
+
+test "git can read what's packed, and it's all there" {
+  for hash in [Hash::Sha1, Hash::Sha256] {
+    for made in [
+      fixture::history(hash).await?,
+      fixture::messy(hash).await?,
+      fixture::branched(hash).await?,
+    ] {
+      with let made = made {
+        let old = made.git(["rev-list", "--all", "--max-count=1", "--skip=2"]).await?.trim()
+        for packs in [false, true] {
+          if packs { made.git(["repack", "-adfq"]).await? }
+          let repo = repository::find(made.path, config::NONE).await?
+          let id = f(text: string): Result<Oid, GitError> =
+            need(Oid::parse(text, hash), GitError::Invalid { why: text })?
+          let tips = for one in repo.refs.list().await?.refs { one.id }
+          for had in if old == "" { [[]] } else { [[], [id(old)?]] } {
+            for by_place in [false, true] {
+              with let other = fixture::empty(hash).await? {
+                let (data, plan) = packed(repo, tips.distinct(), had, by_place).await?
+                if had.length() > 0 {
+                  made.git(["push", "-q", other.path, "${old}:refs/heads/old"]).await?
+                }
+                let done = os::run(
+                  "git",
+                  ["index-pack", "--stdin", "--fix-thin", "--strict"],
+                  cwd=other.path,
+                  input=data,
+                ).await?
+                assert(done.ok())
+                let refs = for one in repo.refs.list().await?.refs {
+                  "create ${one.name} ${one.id}\n"
+                }
+                let set = os::run(
+                  "git",
+                  ["update-ref", "--stdin"],
+                  cwd=other.path,
+                  input=refs.join("").to_bytes(),
+                ).await?
+                assert(set.ok())
+                assert(other.git(["fsck", "--strict", "--full", "--no-dangling"]).await? == "")
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+test "a small change to a large file is little to send" {
+  with let made = fixture::empty(Hash::Sha1).await? {
+    let lines = for n in 0..20000 { "${n * 7919 % 10007} is on line ${n}\n" }
+    let commit = f(name: string, lines: [string]) =
+      made.commit(name, "large.txt", lines.join("")).await?
+    commit("One", lines).await?
+    commit("Two", lines.set(5000, "a new line\n")).await?
+    commit("Three", lines.set(5000, "a new line\n").set(9000, "and another\n")).await?
+    // In files of their own, then in a pack where one is a delta of another.
+    for packs in [false, true] {
+      if packs { made.git(["repack", "-adq"]).await? }
+      let repo = repository::find(made.path, config::NONE).await?
+      let id = f(text: string): Task<Result<Oid, GitError>> = revision::resolve(repo, text).await?
+      let three = id("HEAD").await?
+      let (all, plan) = packed(repo, [three], [], true).await?
+      assert(plan.count == 9 && plan.deltas >= 2 && all.length() < 110000)
+      let (some, plan) = packed(repo, [three], [id("HEAD~1").await?], true).await?
+      assert(plan.count == 3 && plan.deltas >= 1 && some.length() < 600)
+    }
+  }
+}

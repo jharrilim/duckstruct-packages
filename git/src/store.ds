@@ -52,6 +52,9 @@ f with_borrowed(folders: [string], at: i32): Task<Result<[string], GitError>> = 
   with_borrowed(all, at + 1).await?
 }
 
+// Where in a pack an object is.
+pub struct Spot { pack: Pack, at: i64 }
+
 // Where an object was found.
 enum Place { Loose { folder: string }, Packed { pack: Pack, at: i64 } }
 
@@ -94,6 +97,13 @@ impl Store {
   }
 
   f has(self, id: Oid): Task<Result<boolean, GitError>> = place_of(self, id).await? is Option::Some
+
+  // Where the object `id` is in a pack. It's `None` if it's in a file of its own.
+  f spot(self, id: Oid): Task<Result<Option<Spot>, GitError>> = match place_of(self, id).await? {
+    Option::Some(Place::Packed { pack, at }) => Option::Some(Spot { pack, at }),
+    Option::Some(_) => Option::None,
+    Option::None => Result::Err(missing(id))?,
+  }
 
   // The ids that start with `prefix`, which is in hex, in order. It has at least 4 digits, or none
   // for every object there is.

@@ -445,7 +445,8 @@ f completed(
   with let to = io(file::open(entries.path, OpenMode::Update).await)? {
     let all = for id in bases |start| |s| {
       let object = store.read(id).await?
-      let head = entry_start(object.kind, object.data.length() as i64)
+      let size = object.data.length() as i64
+      let head = entries::start_of(Option::Some(object.kind), Base::None, s.at, size)
       let entry = head + Zlib::compress(object.data)
       io(to.write_at(s.at as f64, entry).await)?
       let end = s.at + (entry.length() as i64)
@@ -453,7 +454,7 @@ f completed(
         at: s.at,
         data: s.at + (head.length() as i64),
         end,
-        size: object.data.length() as i64,
+        size,
         kind: Option::Some(object.kind),
         crc: crc32(entry) as u32,
       }
@@ -465,18 +466,6 @@ f completed(
     io(to.sync_to_disk().await)?
     Whole { ids: all.ids, items: all.items, sum }
   }
-}
-
-// What an entry starts with. See `entries::entry_in`, which reads it.
-f entry_start(kind: Kind, size: i64): bytes {
-  let number = match kind { Kind::Commit => 1, Kind::Tree => 2, Kind::Blob => 3, Kind::Tag => 4 }
-  let first = (number << 4) | ((size & 15i64) as i32)
-  let done = while s.left > 0i64 |{ left: size >> 4, last: first, out: b"" }| |s| {
-    left: s.left >> 7,
-    last: (s.left & 127i64) as i32,
-    out: s.out + [(s.last | 128) as u8].to_bytes(),
-  }
-  done.out + [done.last as u8].to_bytes()
 }
 
 // An index of version 2: see `pack.ds`, which reads it.

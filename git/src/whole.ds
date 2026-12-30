@@ -1,16 +1,12 @@
 // Whether all that some objects lead to is here. A ref mustn't lead to what isn't, so this is asked before one is made to
 // lead to something that came from elsewhere.
 use error::{ GitError }
+use needed
 use object
 use object::{ Kind }
-use objects
-use objects::{ Asked }
 use oid::{ Oid }
 use repository::{ Repo }
-use revision
 use store
-use walk
-use walk::{ Point, Route }
 
 // Whether `ids`, and everything they lead to, are in the repository. What its refs lead to is taken to be.
 pub f is_whole(repo: Repo, ids: [Oid]): Task<Result<boolean, GitError>> {
@@ -30,34 +26,8 @@ pub f is_whole(repo: Repo, ids: [Oid]): Task<Result<boolean, GitError>> {
 
 f look(repo: Repo, new: [Oid], ours: [Oid]): Task<Result<boolean, GitError>> {
   let store = repo.store
-  let nothing: { points: [Point], asked: [Asked] } = { points: [], asked: [] }
-  let start = for id in ours.distinct() where store.has(id).await? |nothing| |s| {
-    match revision::peel(store, id, Option::Some(Kind::Commit)).await? {
-      Option::Some(commit) => { ...s, points: s.points.push(Point { id: commit, wanted: false }) },
-      Option::None => s,
-    }
-  }
-  let all = for id in new |start| |s| {
-    match revision::peel(store, id, Option::None).await? {
-      Option::Some(end) => {
-        let object = store.about(end).await?
-        let is_commit = match object {
-          Option::Some(about) => about.kind == Kind::Commit,
-          Option::None => false,
-        }
-        if is_commit {
-          { ...s, points: s.points.push(Point { id: end, wanted: true }) }
-        } else {
-          { ...s, asked: s.asked.push(Asked { id: end, name: b"", wanted: true }) }
-        }
-      },
-      Option::None => Result::Err(store::missing(id))?,
-    }
-  }
-  let begun = walk::start(revision::source_of(repo), Route { points: all.points }).await?
-  let part = walk::more(begun, 2147483647).await?
-  let listed = objects::list(store, part.steps, part.walk.edge, all.asked).await?
-  for one in listed {
+  let had = for id in ours.distinct() where store.has(id).await? { id }
+  for one in needed::between(repo, new, had).await?.objects {
     // (The commits and trees have been read by now.)
     if !store.has(one.id).await? { Result::Err(store::missing(one.id))? }
   }
