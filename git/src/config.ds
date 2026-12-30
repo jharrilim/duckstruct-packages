@@ -207,6 +207,23 @@ impl Config {
   }
 }
 
+// A section as a config file has it, to add to one.
+pub f section_text(name: string, sub: string, settings: [(string, string)]): string {
+  let quoted = sub.replace("\\", "\\\\").replace("\"", "\\\"")
+  let lines = for (key, value) in settings { "\t${key} = ${value_text(value)}\n" }
+  "[${name} \"${quoted}\"]\n${lines.join("")}"
+}
+
+f value_text(value: string): string {
+  let text = value
+    .replace("\\", "\\\\")
+    .replace("\"", "\\\"")
+    .replace("\n", "\\n")
+    .replace("\t", "\\t")
+  let is_plain = value == value.trim() && !value.contains("#") && !value.contains(";")
+  if is_plain { text } else { "\"${text}\"" }
+}
+
 pub f is_true(value: string): boolean = match value.to_lowercase() {
   "true" | "yes" | "on" => true,
   _ => match value.to_number() { Option::Some(number) => number != 0, Option::None => false },

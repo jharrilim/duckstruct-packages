@@ -1,0 +1,431 @@
+// What a server can be asked, in version 2 of git's protocol: which refs it has, and for commits with all that
+// they lead to.
+use file
+use file::{ File, OpenMode }
+use root::src::error::{ GitError, fail, io }
+use root::src::oid::{ Hash, Oid }
+use root::src::remote::haves
+use root::src::remote::haves::{ Haves }
+use root::src::remote::http
+use root::src::remote::http::{ Link }
+use root::src::remote::pkt
+use root::src::remote::pkt::{ Answer, Packet }
+
+// A ref of a server's. `peeled` is what a tag's object is of, and `leads_to` the ref that `HEAD` holds.
+pub struct Theirs {
+  name: string,
+  id: Oid,
+  peeled: Option<Oid> = Option::None,
+  leads_to: string = "",
+}
+
+// `unborn` is the branch that `HEAD` is on, if there are no commits on it yet.
+pub struct Listing { refs: [Theirs], unborn: string }
+
+// The server's refs whose names start with one of `prefixes`, or all of them if that's empty. (It may give more.)
+pub f list(link: Link, prefixes: [string]): Task<Result<Listing, GitError>> {
+  let knows_unborn = match link.ability("ls-refs") {
+    Option::Some(value) => value.split(" ").contains("unborn"),
+    Option::None => false,
+  }
+  let options = ["peel", "symrefs"] + (if knows_unborn { ["unborn"] } else { [] })
+  let asked = options + (for prefix in prefixes { "ref-prefix ${prefix}" })
+  with let answer = link.ask(command(link, "ls-refs", asked) + pkt::FLUSH).await? {
+    let nothing = Listing { refs: [], unborn: "" }
+    let read = while !s.is_over |{ rest: answer, all: nothing, is_over: false }| |s| {
+      let (line, rest) = s.rest.text().await?
+      match line {
+        Option::Some(line) => {
+          rest,
+          all: with_line(s.all, checked(line)?, answer, link.hash)?,
+          is_over: false,
+        },
+        Option::None => { ...s, is_over: true },
+      }
+    }
+    read.all
+  }
+}
+
+f with_line(all: Listing, line: string, answer: Answer, hash: Hash): Result<Listing, GitError> {
+  let words = line.split(" ")
+  if words.length() < 2 { Result::Err(pkt::broken(answer, "a line of it has no ref"))? }
+  let about = f(name: string) = match words.find(f(word) = word.starts_with(name)) {
+    Option::Some(word) => word.slice(name.length()),
+    Option::None => "",
+  }
+  let leads_to = about("symref-target:")
+  if words[0] == "unborn" {
+    Listing { ...all, unborn: if words[1] == "HEAD" { leads_to } else { all.unborn } }
+  } else {
+    match Oid::parse(words[0], hash) {
+      Option::Some(id) => Listing {
+        ...all,
+        refs: all.refs.push(Theirs {
+          name: words[1],
+          id,
+          peeled: Oid::parse(about("peeled:"), hash),
+          leads_to,
+        }),
+      },
+      Option::None => Result::Err(pkt::broken(answer, "a line of it has no id"))?,
+    }
+  }
+}
+
+f command(link: Link, name: string, options: [string]): bytes {
+  let start = pkt::line("command=${name}") + pkt::line("agent=${http::AGENT}")
+  let about = if link.ability("object-format") is Option::Some {
+    start + pkt::line("object-format=${link.hash.name()}")
+  } else {
+    start
+  }
+  for option in options |about + pkt::DELIMITER| |out| out + pkt::line(option)
+}
+
+// (A server can say what's wrong in place of any line.)
+f checked(line: string): Result<string, GitError> {
+  if line.starts_with("ERR ") { fail(GitError::Remote { why: line.slice(4) })? }
+  line
+}
+
+// What to fetch.
+pub struct Need {
+  ids: [Oid],
+  // How much history to send, as in `deepen 1`. With none, it's all of it.
+  depth: [string],
+  shallow: Map<Oid, boolean>, // the commits whose parents we don't have
+  tags: boolean, // whether to send the tags of what's sent too
+}
+
+// What happens while a pack is on its way, for whoever's waiting for it.
+pub enum News {
+  Said(bytes), // by the server, for people to read. It can be part of a line
+  Came { size: i64, is_all: boolean }, // how much of the pack is here
+}
+
+// What came of it. `shallow` is what the repository's is once the pack is in it.
+pub struct Got { shallow: Map<Oid, boolean>, is_empty: boolean }
+
+// How many commits a server is told of at first, and how many more than twice as many it takes to give up.
+let FIRST = 16
+let MOST_AT_ONCE = 16384
+let MOST_IN_VAIN = 256
+
+// Has the server send what we need and don't have, and writes the pack to a new file, `path`. What the server says
+// for people, and how much has come, goes to `tell`.
+pub f fetch(
+  link: Link,
+  need: Need,
+  haves: Haves,
+  path: string,
+  tell: Option<f(News)>,
+): Task<Result<Got, GitError>> {
+  let mode = file::default_mode("444").await
+  with let to = io(file::open(path, OpenMode::New, permissions=mode).await)? {
+    let start = { haves, common: b"", count: FIRST, in_vain: 0i32, got: Option::None }
+    let done = while (s.got is Option::None) |start| |s| {
+      let next = haves::some(s.haves, s.count).await?
+      let more = for id in next.ids |b""| |out| out + pkt::line("have ${id}")
+      let gives_up = next.ids.length() == 0 || s.common.length() > 0 && s.in_vain >= MOST_IN_VAIN
+      let request =
+        asking(link, need, tell is Option::Some)
+          + s.common
+          + more
+          + (if gives_up { pkt::line("done") } else { b"" })
+          + pkt::FLUSH
+      let round = with let answer = link.ask(request).await? {
+        if gives_up {
+          { got: Option::Some(received(answer, need, link.hash, to, tell).await?), shared: [] }
+        } else {
+          let heard = acknowledged(answer, link.hash).await?
+          {
+            got: if heard.is_ready {
+              Option::Some(received(heard.rest, need, link.hash, to, tell).await?)
+            } else {
+              Option::None
+            },
+            shared: heard.shared,
+          }
+        }
+      }
+      let told = for id in round.shared where !next.haves.common.has(id) |{
+        haves: next.haves,
+        common: s.common,
+      }| |s| { haves: haves::shared_with(s.haves, id), common: s.common + pkt::line("have ${id}") }
+      {
+        haves: told.haves,
+        common: told.common,
+        count: if s.count < MOST_AT_ONCE { s.count * 2 } else { s.count + s.count / 10 },
+        in_vain: if round.shared.length() > 0 { 0 } else { s.in_vain + next.ids.length() },
+        got: round.got,
+      }
+    }
+    io(to.sync_to_disk().await)?
+    match done.got {
+      Option::Some(got) => got,
+      Option::None => Result::Err(GitError::Remote { why: "it sent nothing" })?,
+    }
+  }
+}
+
+f asking(link: Link, need: Need, is_shown: boolean): bytes {
+  let options =
+    ["thin-pack", "ofs-delta"]
+      + (if is_shown { [] } else { ["no-progress"] })
+      + (if need.tags { ["include-tag"] } else { [] })
+      + (for { key } in need.shallow { "shallow ${key}" })
+      + need.depth
+      + (for id in need.ids { "want ${id}" })
+  command(link, "fetch", options)
+}
+
+// Which of our commits the server says it has. Once it's ready, it goes on to what it sends.
+f acknowledged(
+  answer: Answer,
+  hash: Hash,
+): Task<Result<{ shared: [Oid], is_ready: boolean, rest: Answer }, GitError>> {
+  let (line, rest) = answer.text().await?
+  match line {
+    Option::Some(line) => if checked(line)? != "acknowledgments" {
+      Result::Err(pkt::broken(answer, "it has `${line}` where it should say what it has"))?
+    },
+    Option::None => Result::Err(pkt::broken(answer, "it's empty"))?,
+  }
+  let none: [Oid] = []
+  let start = { shared: none, is_ready: false, rest, is_over: false }
+  let read = while !s.is_over |start| |s| {
+    let (line, rest) = s.rest.text().await?
+    match line {
+      Option::Some(line) => {
+        ...s,
+        rest,
+        is_ready: s.is_ready || checked(line)? == "ready",
+        shared: match Oid::parse(line.slice(4), hash) {
+          Option::Some(id) => if line.starts_with("ACK ") { s.shared.push(id) } else { s.shared },
+          Option::None => s.shared,
+        },
+      },
+      Option::None => { ...s, rest, is_over: true },
+    }
+  }
+  { shared: read.shared, is_ready: read.is_ready, rest: read.rest }
+}
+
+// Reads what the server sends, a part at a time. The pack is the last of them.
+f received(
+  answer: Answer,
+  need: Need,
+  hash: Hash,
+  to: File,
+  tell: Option<f(News)>,
+): Task<Result<Got, GitError>> {
+  let start = { rest: answer, shallow: need.shallow, size: 0i64, is_over: false }
+  let done = while !s.is_over |start| |s| {
+    let (line, rest) = s.rest.text().await?
+    match line {
+      Option::Some(line) => match checked(line)? {
+        "packfile" => { ...s, size: with_pack(rest, to, tell).await?, is_over: true },
+        "shallow-info" => {
+          let read = with_shallow(rest, s.shallow, hash).await?
+          { ...s, shallow: read.shallow, rest: read.rest }
+        },
+        _ => Result::Err(pkt::broken(answer, "it has `${line}`, which we didn't ask for"))?,
+      },
+      Option::None => Result::Err(pkt::broken(answer, "it ends without a pack"))?,
+    }
+  }
+  Got { shallow: done.shallow, is_empty: done.size == 0i64 }
+}
+
+f with_shallow(
+  answer: Answer,
+  shallow: Map<Oid, boolean>,
+  hash: Hash,
+): Task<Result<{ shallow: Map<Oid, boolean>, rest: Answer }, GitError>> {
+  let read = while !s.is_over |{ shallow, rest: answer, is_over: false }| |s| {
+    let (line, rest) = s.rest.text().await?
+    match line {
+      Option::Some(line) => {
+        let words = checked(line)?.split(" ")
+        match (words[0], Oid::parse(words[words.length() - 1], hash)) {
+          ("shallow", Option::Some(id)) => { ...s, rest, shallow: s.shallow.set(id, true) },
+          ("unshallow", Option::Some(id)) => { ...s, rest, shallow: s.shallow.remove(id) },
+          _ => Result::Err(pkt::broken(answer, "`${line}` isn't about a commit"))?,
+        }
+      },
+      Option::None => { ...s, rest, is_over: true },
+    }
+  }
+  { shallow: read.shallow, rest: read.rest }
+}
+
+let MOST_HELD = 1048576
+
+// Writes the pack to `to`, and gives its size. Each line says in its first byte what it has: some of the pack, something
+// for people to read, or what went wrong.
+f with_pack(answer: Answer, to: File, tell: Option<f(News)>): Task<Result<i64, GitError>> {
+  let start = { rest: answer, held: b"", size: 0i64, is_over: false }
+  let done = while !s.is_over |start| |s| {
+    let (packet, rest) = s.rest.next().await?
+    match packet {
+      Packet::Line(data) => {
+        let kind = if data.length() == 0 { 0u8 } else { data[0] }
+        let more = data.slice(1)
+        match kind {
+          1u8 => {
+            let held = s.held + more
+            let is_full = held.length() >= MOST_HELD
+            let size = s.size + (more.length() as i64)
+            if is_full {
+              io(to.write(held).await)?
+              match tell {
+                Option::Some(tell) => tell(News::Came { size, is_all: false }),
+                Option::None => {},
+              }
+            }
+            {
+              rest,
+              held: if is_full { b"" } else { held },
+              size,
+              is_over: false,
+            }
+          },
+          2u8 => {
+            match tell { Option::Some(tell) => tell(News::Said(more)), Option::None => {} }
+            { ...s, rest }
+          },
+          3u8 => Result::Err(GitError::Remote { why: more.to_text_lossy().trim() })?,
+          _ => Result::Err(pkt::broken(answer, "part of the pack isn't marked as that"))?,
+        }
+      },
+      _ => {
+        io(to.write(s.held).await)?
+        match tell {
+          Option::Some(tell) => tell(News::Came { size: s.size, is_all: true }),
+          Option::None => {},
+        }
+        { ...s, rest, is_over: true }
+      },
+    }
+  }
+  done.size
+}
+
+use root::src::fixture
+use root::src::fixture::{ GitFailed }
+use root::src::config::{ Config }
+use root::src::remote::credential::{ nobody }
+use root::src::remote::served
+use root::src::remote::served::{ Manner, Served }
+use root::src::store
+use root::src::store::index_pack
+use root::src::walk::{ Source }
+use thread::{ shared }
+
+let none_shallow: Map<Oid, boolean> = [:]
+let everything = Need { ids: [], depth: [], shallow: none_shallow, tags: false }
+
+test "lists a server's refs" {
+  for hash in [Hash::Sha1, Hash::Sha256] {
+    with let made = fixture::history(hash).await? {
+      with let server = served::serve(made.path, Manner {}).await? {
+        let link = http::open(Config { all: [] }, "", server.address + "/.git", nobody).await?
+        let all = list(link, []).await?
+        let shown = for one in all.refs {
+          let peeled = match one.peeled {
+            Option::Some(id) => "${id}\t${one.name}^{}\n",
+            Option::None => "",
+          }
+          "${one.id}\t${one.name}\n${peeled}"
+        }
+        assert(shown.join("") == made.git(["ls-remote", "."]).await?)
+        assert(all.refs[0].leads_to == "refs/heads/main" && all.unborn == "")
+        let some = list(link, ["refs/tags/", "refs/heads/s"]).await?
+        assert(
+          (for one in some.refs { one.name })
+            == ["refs/heads/side", "refs/tags/light", "refs/tags/v1.0"],
+        )
+        assert(server.asked()[1].index_of(b"ref-prefix refs/heads/s\n") > 0)
+      }
+    }
+    with let made = fixture::empty(hash).await? {
+      with let server = served::serve(made.path, Manner {}).await? {
+        let link = http::open(Config { all: [] }, "", server.address + "/.git", nobody).await?
+        assert(list(link, []).await? == Listing { refs: [], unborn: "refs/heads/main" })
+      }
+    }
+  }
+}
+
+test "fetches all of it, what's new, or the last of it" {
+  for hash in [Hash::Sha1, Hash::Sha256] {
+    with let made = fixture::history(hash).await? {
+      with let server = served::serve(made.path, Manner {}).await? {
+        let link = http::open(Config { all: [] }, "", server.address + "/.git", nobody).await?
+        let id = f(name: string): Task<Result<Oid, GitFailed | ProcessError | GitError>> =
+          match Oid::parse(made.git(["rev-parse", name]).await?.trim(), hash) {
+            Option::Some(id) => id,
+            Option::None => Result::Err(GitError::Invalid { why: name })?,
+          }
+        let (old, new) = (id("main~6").await?, id("main").await?)
+        with let other = fixture::empty(hash).await? {
+          let objects = other.path + "/.git/objects"
+          let store = store::open(objects, hash).await?
+          let source = Source { store, shallow: none_shallow }
+          let path = objects + "/pack/tmp_pack_1"
+          let words = shared("")
+          let said = f(news: News) = words.change(f(all) = (
+            all + match news {
+              News::Said(data) => data.to_text_lossy(),
+              News::Came { is_all } => if is_all { "It's here." } else { "" },
+            },
+            true,
+          ))
+
+          let nothing = haves::start(source, [], none_shallow).await?
+          let got = fetch(
+            link,
+            Need { ...everything, ids: [old] },
+            nothing,
+            path,
+            Option::Some(said),
+          ).await?
+          assert(got == Got { shallow: none_shallow, is_empty: false })
+          assert(words.get().contains("Enumerating objects") && words.get().ends_with("It's here."))
+          let first = index_pack::take_in(store, path, none_shallow, 1000).await?
+          assert(first.missing == [] && server.asked().length() == 1)
+
+          // Now only what's new is sent, once we've said what we have.
+          let ours = haves::start(source, [old], none_shallow).await?
+          let got = fetch(link, Need { ...everything, ids: [new] }, ours, path, Option::None).await?
+          let rest = index_pack::take_in(store, path, none_shallow, 1000).await?
+          let count = made
+            .git(["rev-list", "--objects", "main", "^main~6"]).await?
+            .trim()
+            .split("\n")
+            .length()
+          assert(rest.ids.length() == count)
+          assert(server.asked()[0].index_of("have ${old}\n".to_bytes()) > 0)
+          other.git(["update-ref", "refs/heads/main", new.hex()]).await?
+          assert(other.git(["fsck", "--strict", "--no-dangling"]).await? == "")
+        }
+        with let other = fixture::empty(hash).await? {
+          let store = store::open(other.path + "/.git/objects", hash).await?
+          let path = other.path + "/.git/objects/pack/tmp_pack_1"
+          let nothing =
+            haves::start(Source { store, shallow: none_shallow }, [], none_shallow).await?
+          let need = Need { ...everything, ids: [new], depth: ["deepen 1"] }
+          let got = fetch(link, need, nothing, path, Option::None).await?
+          assert(got.shallow == [new: true])
+          assert(index_pack::take_in(store, path, got.shallow, 1000).await?.missing == [])
+          let wrong = Need { ...everything, ids: [hash.zero()] }
+          match fetch(link, wrong, nothing, path, Option::None).await {
+            Result::Err(error) => assert(error.message().contains("not our ref")),
+            Result::Ok(_) => assert(false),
+          }
+        }
+      }
+    }
+  }
+}

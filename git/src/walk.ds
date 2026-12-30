@@ -117,7 +117,8 @@ f is_after(step: Step, time: Option<i64>): boolean =
 f followed(step: Step, route: Route): [Oid] =
   if route.first_parent { step.links.parents.slice(0, 1) } else { step.links.parents }
 
-f step_at(source: Source, id: Oid): Task<Result<Step, GitError>> {
+// The commit `id`, and what it leads to.
+pub f step_at(source: Source, id: Oid): Task<Result<Step, GitError>> {
   let links =
     object::read_links(source.store.read_kind(id, Kind::Commit).await?, source.store.hash)?
   Step { id, links: if source.shallow.has(id) { Links { ...links, parents: [] } } else { links } }

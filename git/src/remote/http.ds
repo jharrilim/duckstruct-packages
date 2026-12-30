@@ -1,0 +1,429 @@
+// Asking a server over HTTP. First it's asked what it can do, which finds out where the repository really is and who
+// has to be asking. After that, each request is a `POST`, and says all that the server needs to know.
+use base64
+use http::{ Client, Proxy, ResponseStream }
+use root::src::config
+use root::src::config::{ Config }
+use root::src::error::{ GitError, fail }
+use root::src::oid::{ Hash }
+use root::src::remote::address
+use root::src::remote::credential
+use root::src::remote::credential::{ Login }
+use root::src::remote::pkt
+use root::src::remote::pkt::{ Answer, Packet }
+use url
+use url::{ Url }
+
+// What we say we are. Some servers look for the `git/`, to tell programs from people.
+pub let AGENT = "git/dgit-0.1.0"
+
+// A repository on a server.
+pub struct Link {
+  address: string, // as it's shown
+  to: Url, // where it is, once redirects have been followed
+  client: Client,
+  config: Config,
+  hash: Hash,
+  // What the server can do, such as `fetch=shallow`.
+  abilities: [string],
+}
+
+let SERVICE = "git-upload-pack"
+
+// How long to wait for an answer to start, in milliseconds. (Some take a while to work out what to send.)
+let LONGEST_WAIT = 300000
+let MOST_REDIRECTS = 20
+
+// The repository at `address`. `remote` is what it's called in the settings, or "". `ask` is for when the server wants
+// a name and a password: see `credential.ds`.
+pub f open(
+  config: Config,
+  remote: string,
+  address: string,
+  ask: f(string, boolean): Task<Option<string>>,
+): Task<Result<Link, GitError>> {
+  let address = address::rewritten(config, address)
+  let whole = address::parsed(address)?
+  let to = Url {
+    ...whole,
+    path: if whole.path.ends_with("/") {
+      whole.path.slice(0, whole.path.length() - 1)
+    } else {
+      whole.path
+    },
+    query: "",
+    fragment: "",
+  }
+  let shown = address::shown(address)
+  let asking = Asking {
+    config,
+    shown,
+    to,
+    client: client_for(config, remote, to)?,
+    login: Option::None,
+  }
+  let found = asked(asking, ask, 0).await?
+  with let from = found.answer {
+    let first = Answer { url: shown, from: Option::Some(from) }
+    let abilities = abilities_in(first).await?
+    let hash = match value_of(abilities, "object-format") {
+      Option::Some(name) => match Hash::named(name) {
+        Option::Some(hash) => hash,
+        Option::None => Result::Err(GitError::Unsupported { what: "the hash ${name}" })?,
+      },
+      Option::None => Hash::Sha1,
+    }
+    Link {
+      address: shown,
+      to: found.asking.to,
+      client: found.asking.client,
+      config,
+      hash,
+      abilities,
+    }
+  }
+}
+
+impl Link {
+  // The value of what the server can do called `name`, if it can: "" if there's no more to say.
+  f ability(self, name: string): Option<string> = value_of(self.abilities, name)
+
+  // Sends a request, and gives the answer once it starts. It has to be closed.
+  f ask(self, request: bytes): Task<Result<Answer, GitError>> {
+    let sent = self.client
+      .with_header("accept", "application/x-${SERVICE}-result")
+      .open(
+        "POST",
+        "${address_of(self.to)}/${SERVICE}",
+        request,
+        content_type="application/x-${SERVICE}-request",
+      ).await
+    let from = sent_by(sent, self.address)?
+    if from.status != 200 {
+      let why = refusal(from).await
+      from.close()
+      fail(GitError::Unreachable { url: self.address, why })?
+    }
+    Answer { url: self.address, from: Option::Some(from) }
+  }
+}
+
+f value_of(abilities: [string], name: string): Option<string> =
+  match abilities.find(f(one) = one == name || one.starts_with(name + "=")) {
+    Option::Some(one) => Option::Some(one.slice(name.length() + 1)),
+    Option::None => Option::None,
+  }
+
+struct Asking { config: Config, shown: string, to: Url, client: Client, login: Option<Login> }
+
+struct Asked { asking: Asking, answer: ResponseStream }
+
+let QUESTION = "/info/refs?service=${SERVICE}"
+
+// What the server says to the first question, wherever it sends us and whoever has to ask.
+f asked(
+  asking: Asking,
+  ask: f(string, boolean): Task<Option<string>>,
+  redirects: i32,
+): Task<Result<Asked, GitError>> {
+  let sent = asking.client
+    .with_header("accept", "*/*")
+    .with_header("pragma", "no-cache")
+    .open("GET", address_of(asking.to) + QUESTION).await
+  let from = sent_by(sent, asking.shown)?
+  let status = from.status
+  if status == 200 {
+    match asking.login {
+      Option::Some(login) => credential::tell(asking.config, asking.to, login, true).await?,
+      Option::None => false,
+    }
+    let kind = match from.header("content-type") { Option::Some(kind) => kind, Option::None => "" }
+    if kind.split(";")[0].trim() != "application/x-${SERVICE}-advertisement" {
+      from.close()
+      fail(GitError::Unreachable {
+        url: asking.shown,
+        why: "it isn't a git repository, or is on a server that only has its files",
+      })?
+    }
+    Asked { asking, answer: from }
+  } else if [301, 302, 303, 307, 308].contains(status) && from.header("location") is Option::Some {
+    let next = redirected(asking, from)
+    from.close()
+    if redirects >= MOST_REDIRECTS {
+      fail(GitError::Unreachable { url: asking.shown, why: "it redirects without end" })?
+    }
+    asked(next?, ask, redirects + 1).await?
+  } else if status == 401 {
+    let challenges = from.header_values("www-authenticate")
+    from.close()
+    match asking.login {
+      Option::Some(login) => {
+        credential::tell(asking.config, asking.to, login, false).await?
+        fail(GitError::Denied { url: asking.shown, what: "Authentication failed", why: "" })?
+      },
+      Option::None => false,
+    }
+    let login = if asking.to.user != "" && asking.to.password != "" {
+      Login { user: asking.to.user, password: asking.to.password, is_theirs: false }
+    } else {
+      credential::find(asking.config, asking.to, challenges, ask).await?
+    }
+    let said = base64::encode("${login.user}:${login.password}".to_bytes())
+    let client = asking.client.set_header("authorization", "Basic ${said}")
+    asked(Asking { ...asking, client, login: Option::Some(login) }, ask, redirects).await?
+  } else {
+    let why = refusal(from).await
+    from.close()
+    if status == 404 || status == 410 {
+      fail(GitError::NotFound { what: "the repository '${asking.shown}'" })?
+    }
+    Result::Err(GitError::Unreachable { url: asking.shown, why })?
+  }
+}
+
+// Where the server sends us. What it says has to be the same question somewhere else, or we couldn't tell where the
+// repository is.
+f redirected(asking: Asking, from: ResponseStream): Result<Asking, GitError> {
+  let wrong = f(why: string) = GitError::Unreachable { url: asking.shown, why }
+  let follows = match address::setting(asking.config, "http", asking.to, "followRedirects") {
+    Option::Some(value) => value == "initial" || config::is_true(value),
+    Option::None => true,
+  }
+  let location = match from.header("location") { Option::Some(value) => value, Option::None => "" }
+  if !follows { fail(wrong("it redirects to ${address::shown(location)}"))? }
+  let now = match url::parse(address_of(asking.to) + QUESTION) {
+    Result::Ok(now) => now,
+    Result::Err(error) => Result::Err(wrong(error.message()))?,
+  }
+  let to = match url::join(now, location) {
+    Result::Ok(to) => to,
+    Result::Err(error) => Result::Err(wrong(error.message()))?,
+  }
+  let end = "/info/refs"
+  if !to.path.ends_with(end) || to.query != "service=${SERVICE}" {
+    fail(wrong("it redirects to ${address::shown(location)}, which isn't a repository"))?
+  }
+  if to.scheme != "https" && (to.scheme != "http" || asking.to.scheme == "https") {
+    fail(wrong("it redirects to ${address::shown(location)}, which isn't as safe"))?
+  }
+  let to = Url {
+    ...to,
+    path: to.path.slice(0, to.path.length() - end.length()),
+    query: "",
+    fragment: "",
+  }
+  let is_same =
+    to.scheme == asking.to.scheme
+      && to.host == asking.to.host
+      && address::port_of(to) == address::port_of(asking.to)
+  if is_same {
+    Asking { ...asking, to: Url { ...to, user: asking.to.user, password: asking.to.password } }
+  } else {
+    // Another server isn't told what was for this one.
+    let client = client_for(asking.config, "", to)?
+    Asking {
+      ...asking,
+      to,
+      client: Client { ...client, proxy: asking.client.proxy },
+      login: Option::None,
+    }
+  }
+}
+
+// (The user and password are only sent if they're asked for, and not in the address.)
+f address_of(to: Url): string = Url { ...to, user: "", password: "" }.to_string()
+
+f client_for(config: Config, remote: string, to: Url): Result<Client, GitError> {
+  let proxy = [
+    config.get("remote.${remote}.proxy"),
+    address::setting(config, "http", to, "proxy"),
+  ].find(f(one) = one is Option::Some)
+  let client = Client {
+    timeout: LONGEST_WAIT,
+    max_body: 0,
+    headers: [
+      Pair { name: "user-agent", value: AGENT },
+      Pair { name: "git-protocol", value: "version=2" },
+    ],
+    proxy: match proxy {
+      Option::Some(Option::Some(one)) => if one == "" {
+        Proxy::Off
+      } else {
+        Proxy::At { url: if one.contains("://") { one } else { "http://" + one } }
+      },
+      _ => Proxy::Environment,
+    },
+  }
+  let none: [string] = []
+  // (An empty one takes away those before it.)
+  let more = for one in address::settings(config, "http", to, "extraHeader") |none| |all|
+    if one == "" { none } else { all.push(one) }
+  for line in more |client| |client| {
+    let colon = line.index_of(":")
+    if colon < 1 {
+      fail(GitError::Invalid { why: "`http.extraHeader` has `${line}`, which isn't a header" })?
+    }
+    client.with_header(line.slice(0, colon).trim(), line.slice(colon + 1).trim())
+  }
+}
+
+f sent_by(
+  sent: Result<ResponseStream, HttpError>,
+  address: string,
+): Result<ResponseStream, GitError> = match sent {
+  Result::Ok(from) => from,
+  Result::Err(error) => Result::Err(GitError::Unreachable { url: address, why: error.message() })?,
+}
+
+// Why the server wouldn't. It can say so in plain text, which is often more use than the number.
+f refusal(from: ResponseStream): Task<string> {
+  let is_text = match from.header("content-type") {
+    Option::Some(kind) => kind.starts_with("text/plain"),
+    Option::None => false,
+  }
+  let said = if is_text {
+    match from.read().await {
+      Result::Ok(Option::Some(data)) => data.slice(0, 1000).to_text_lossy().words().join(" "),
+      _ => "",
+    }
+  } else {
+    ""
+  }
+  "the server answered ${from.status}" + (if said == "" { "" } else { ", \"${said}\"" })
+}
+
+// The first answer is what the server can do, a line for each.
+f abilities_in(first: Answer): Task<Result<[string], GitError>> {
+  let (line, rest) = first.text().await?
+  // (Most say what they are first, and some don't.)
+  let (line, rest) = if line == Option::Some("# service=${SERVICE}") {
+    let (_, rest) = rest.next().await?
+    rest.text().await?
+  } else {
+    (line, rest)
+  }
+  if line != Option::Some("version 2") {
+    match line {
+      Option::Some(line) => if line.starts_with("ERR ") {
+        fail(GitError::Remote { why: line.slice(4) })?
+      },
+      Option::None => {},
+    }
+    fail(GitError::Unsupported {
+      what: "a server that doesn't know version 2 of git's protocol (${first.url})",
+    })?
+  }
+  let none: [string] = []
+  let read = while !s.is_over |{ rest, all: none, is_over: false }| |s| {
+    let (line, rest) = s.rest.text().await?
+    match line {
+      Option::Some(line) => { rest, all: s.all.push(line), is_over: false },
+      Option::None => { ...s, rest, is_over: true },
+    }
+  }
+  read.all
+}
+
+use file
+use root::src::fixture
+use root::src::remote::credential::{ nobody }
+use root::src::remote::served
+use root::src::remote::served::{ Manner }
+
+let PLAIN = Config { all: [] }
+
+test "finds out what a server can do" {
+  for hash in [Hash::Sha1, Hash::Sha256] {
+    with let made = fixture::empty(hash).await? {
+      with let server = served::serve(made.path, Manner {}).await? {
+        for path in ["/.git", "/.git/", "/moved/.git"] {
+          let link = open(PLAIN, "", server.address + path, nobody).await?
+          assert(link.hash == hash && link.ability("fetch") is Option::Some)
+          assert(link.ability("ls-refs") is Option::Some && link.ability("quack") == Option::None)
+          assert(link.to.path == "/.git" && link.address == server.address + path)
+          let request =
+            pkt::line("command=ls-refs") + pkt::line("object-format=${hash.name()}") + pkt::FLUSH
+          with let answer = link.ask(request).await? {
+            assert(answer.next().await?.0 == Packet::Flush)
+          }
+        }
+      }
+    }
+  }
+}
+
+test "says why it can't" {
+  with let made = fixture::empty(Hash::Sha1).await? {
+    with let server = served::serve(made.path, Manner {}).await? {
+      let why = f(config: Config, path: string): Task<string> =
+        match open(config, "", server.address + path, nobody).await {
+          Result::Ok(_) => "",
+          Result::Err(error) => error.message().replace(server.address, "<>"),
+        }
+      assert(why(PLAIN, "/none").await == "the repository '<>/none' isn't there")
+      assert(why(PLAIN, "/page/a").await.contains("isn't a git repository"))
+      assert(
+        why(PLAIN, "/teapot/a").await
+          == "unable to access '<>/teapot/a': the server answered 418, \"I'm a teapot\"",
+      )
+      let strict = PLAIN.set("http.followRedirects", Option::Some("false"))
+      assert(why(strict, "/moved/.git").await.contains("it redirects to /.git/info/refs"))
+      assert(
+        why(
+          PLAIN.set("http.extraHeader", Option::Some("quack")),
+          "/.git",
+        ).await.contains("isn't a header"),
+      )
+      let away = PLAIN.set("http.proxy", Option::Some("127.0.0.1:1"))
+      assert(why(away, "/.git").await.contains("127.0.0.1:1"))
+    }
+    with let server = served::serve(made.path, Manner { version: "" }).await? {
+      assert(
+        open(PLAIN, "", server.address + "/.git", nobody).await
+          == Result::Err(GitError::Unsupported {
+            what: "a server that doesn't know version 2 of git's protocol (${server.address}/.git)",
+          }),
+      )
+    }
+  }
+}
+
+test "gives a name and a password only when they're asked for" {
+  with let made = fixture::empty(Hash::Sha1).await? {
+    with let server = served::serve(made.path, Manner { login: "dot:quack" }).await? {
+      let address = server.address + "/.git"
+      let told = made.path + "/told"
+      let helper = f(password: string) = PLAIN.set(
+        "credential.helper",
+        Option::Some("!f() { cat >/dev/null; echo \"$1\" >>${told}; echo username=dot; echo password=${password}; }; f"),
+      )
+      let link = open(helper("quack"), "", address, nobody).await?
+      assert(file::read(told).await? == "get\nstore\n")
+      with let answer = link.ask(pkt::line("command=ls-refs") + pkt::FLUSH).await? {
+        assert(answer.next().await?.0 == Packet::Flush)
+      }
+      file::write(told, "").await?
+      assert(
+        open(helper("moo"), "", address, nobody).await
+          == Result::Err(GitError::Denied { url: address, what: "Authentication failed", why: "" }),
+      )
+      assert(file::read(told).await? == "get\nerase\n")
+
+      let inside = address.replace("//", "//dot:quack@")
+      let link = open(PLAIN, "", inside, nobody).await?
+      assert(link.address == address)
+      match open(PLAIN, "", inside.replace("quack", "moo"), nobody).await {
+        Result::Err(error) => assert(!error.message().contains("moo")),
+        Result::Ok(_) => assert(false),
+      }
+      for request in server.seen.get() { assert(!request.target.contains("dot")) }
+      assert(server.seen.get()[0].header("authorization") == Option::None)
+
+      let header = PLAIN.set(
+        "http.${server.address}.extraHeader",
+        Option::Some("Authorization: Basic ${base64::encode(b"dot:quack")}"),
+      )
+      assert(open(header, "", address, nobody).await is Result::Ok)
+    }
+  }
+}

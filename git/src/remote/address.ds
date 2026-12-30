@@ -1,0 +1,222 @@
+// Where another repository is, as people write it, and the settings that are for some addresses only.
+use root::src::config::{ Config }
+use root::src::error::{ GitError }
+use url
+use url::{ Url }
+
+// `address`, once the settings `url.<this>.insteadOf = <that>` have changed how it starts. The longest that
+// fits counts.
+pub f rewritten(config: Config, address: string): string {
+  let none = { length: -1, base: "" }
+  let best = for {
+    name,
+    value,
+  } in config.section("url") where name.ends_with(".insteadof") |none| |best| match value {
+    Option::Some(start) => if address.starts_with(start) && start.length() > best.length {
+      { length: start.length(), base: name.slice(0, name.length() - 10) }
+    } else {
+      best
+    },
+    Option::None => best,
+  }
+  if best.length < 0 { address } else { best.base + address.slice(best.length) }
+}
+
+// How `address` is shown: without a user or a password.
+pub f shown(address: string): string {
+  let start = address.index_of("://")
+  if start < 0 {
+    address
+  } else {
+    let rest = address.slice(start + 3)
+    let slash = rest.index_of("/")
+    let host = if slash < 0 { rest } else { rest.slice(0, slash) }
+    let parts = host.split("@")
+    address.slice(0, start + 3) + parts[parts.length() - 1] + rest.slice(host.length())
+  }
+}
+
+// `address`, which has to be of a kind that we can fetch from.
+pub f parsed(address: string): Result<Url, GitError> {
+  let colon = address.index_of(":")
+  let slash = address.index_of("/")
+  match url::parse(address) {
+    Result::Ok(value) => if value.scheme == "http" || value.scheme == "https" {
+      if value.host == "" {
+        Result::Err(GitError::Invalid { why: "`${shown(address)}` has no host" })?
+      }
+      value
+    } else {
+      let what = if address.contains("://") {
+        "fetching over ${value.scheme}://"
+      } else {
+        "fetching over SSH (${shown(address)})"
+      }
+      Result::Err(GitError::Unsupported { what })?
+    },
+    Result::Err(error) => {
+      // `git@example.com:path`, or `example.com:path`
+      let what = if colon > 0 && (slash < 0 || slash > colon) && !address.contains("://") {
+        GitError::Unsupported { what: "fetching over SSH (${shown(address)})" }
+      } else if address.contains("://") {
+        GitError::Invalid { why: "`${shown(address)}` isn't an address: ${error.reason}" }
+      } else {
+        GitError::Unsupported { what: "fetching from a folder (${address})" }
+      }
+      Result::Err(what)?
+    },
+  }
+}
+
+// How well the address in a setting's name fits one: by its host, then its path, then its user.
+struct Fit { host: i32, path: i32, user: boolean }
+
+f is_worse(one: Fit, other: Fit): boolean = if one.host != other.host {
+  one.host < other.host
+} else if one.path != other.path {
+  one.path < other.path
+} else {
+  !one.user && other.user
+}
+
+// The values of `<section>.<key>`, and of `<section>.<address>.<key>` for the addresses that `to` is in, as in
+// `http.https://example.com/ducks.extraHeader`. The last is what counts, if there's only one of it. Those that fit
+// better count, wherever they are.
+pub f settings(config: Config, section: string, to: Url, key: string): [string] {
+  let key = key.to_lowercase()
+  let none: [string] = []
+  let found = for { name, value } in config.section(section) |{
+    best: Fit { host: 0, path: 0, user: false },
+    values: none,
+  }| |s| {
+    let fit = if name == key {
+      Option::Some(Fit { host: 0, path: 0, user: false })
+    } else if name.ends_with("." + key) {
+      fitting(name.slice(0, name.length() - key.length() - 1), to)
+    } else {
+      Option::None
+    }
+    match fit {
+      Option::Some(fit) => if is_worse(fit, s.best) {
+        s
+      } else {
+        let value = match value { Option::Some(value) => value, Option::None => "true" }
+        { best: fit, values: s.values.push(value) }
+      },
+      Option::None => s,
+    }
+  }
+  found.values
+}
+
+pub f setting(config: Config, section: string, to: Url, key: string): Option<string> =
+  settings(config, section, to, key).last()
+
+// What stands for a `*` in a host, which can't have one.
+let ANY = "xx--any--xx"
+
+// How `to` fits `pattern`, an address that may have `*` for a part of its host. It can also be a host alone.
+f fitting(pattern: string, to: Url): Option<Fit> {
+  let whole = if pattern.contains("://") { pattern } else { "${to.scheme}://${pattern}" }
+  match url::parse(whole.replace("*", ANY)) {
+    Result::Ok(from) => {
+      let path = if from.path.ends_with("/") {
+        from.path.slice(0, from.path.length() - 1)
+      } else {
+        from.path
+      }
+      let fits =
+        from.scheme == to.scheme
+          && host_fits(from.host, to.host)
+          && port_of(from) == port_of(to)
+          && (from.user == "" || from.user == to.user)
+          && (to.path == path || to.path.starts_with(path + "/"))
+      if fits {
+        Option::Some(Fit {
+          host: from.host.length(),
+          path: path.length(),
+          user: from.user != "",
+        })
+      } else {
+        Option::None
+      }
+    },
+    Result::Err(_) => Option::None,
+  }
+}
+
+f host_fits(pattern: string, host: string): boolean {
+  let (ours, theirs) = (pattern.split("."), host.split("."))
+  ours.length() == theirs.length()
+    && ours.enumerate().all(f((at, part)) = part == ANY || part == theirs[at])
+}
+
+pub f port_of(url: Url): number = match url.port {
+  Option::Some(port) => port,
+  Option::None => if url.scheme == "https" { 443 } else { 80 },
+}
+
+let NONE = Config { all: [] }
+
+f with_all(settings: [(string, string)]): Config = for (name, value) in settings |NONE| |all|
+  all.set(name, Option::Some(value))
+
+test "an address can be changed by settings" {
+  let config = with_all([
+    ("url.https://example.com/.insteadOf", "ex:"),
+    ("url.https://other.example/.insteadOf", "ex:other/"),
+    ("url./tmp/.insteadOf", "ex"),
+  ])
+  assert(rewritten(config, "ex:a.git") == "https://example.com/a.git")
+  assert(rewritten(config, "ex:other/a.git") == "https://other.example/a.git")
+  assert(rewritten(config, "https://ex:a") == "https://ex:a")
+}
+
+test "settings can be for some addresses" {
+  let config = with_all([
+    ("http.proxy", "one"),
+    ("http.https://Example.com.proxy", "two"),
+    ("http.https://example.com/ducks/.proxy", "three"),
+    ("http.https://*.example.com.proxy", "four"),
+    ("http.https://dot@example.com.proxy", "five"),
+    ("http.http://example.com.proxy", "six"),
+    ("http.proxy", "seven"),
+    ("http.example.org.proxy", "eight"),
+    ("http.https://example.net:8443.proxy", "nine"),
+  ])
+  let at = f(address: string): Result<string, GitError> =
+    match setting(config, "http", parsed(address)?, "proxy") {
+      Option::Some(value) => value,
+      Option::None => "",
+    }
+  assert(at("https://example.com/geese")? == "two")
+  assert(at("https://example.com:443/ducks/a.git")? == "three")
+  assert(at("https://example.com/ducksandgeese")? == "two")
+  assert(at("https://a.example.com/")? == "four" && at("https://a.b.example.com/")? == "seven")
+  assert(at("https://dot@example.com/geese")? == "five")
+  assert(at("http://example.com/geese")? == "six")
+  assert(at("https://example.org/x")? == "eight")
+  assert(at("https://example.net:8443/x")? == "nine" && at("https://example.net/x")? == "seven")
+  assert(settings(config, "http", parsed("https://example.com/")?, "proxy") == ["one", "two"])
+}
+
+test "only what we can fetch from is an address" {
+  for address in ["https://example.com/a.git", "HTTP://dot:quack@example.com:8080/a"] {
+    assert(parsed(address) is Result::Ok)
+  }
+  for address in [
+    "git@example.com:a.git",
+    "example.com:a.git",
+    "ssh://example.com/a",
+    "git://example.com/a",
+    "../a",
+    "/a:b",
+    "https://",
+    "https://exa mple.com/",
+    "ext::sh -c quack",
+  ] {
+    assert(parsed(address) is Result::Err)
+  }
+  assert(shown("https://dot:quack@example.com/a@b") == "https://example.com/a@b")
+  assert(shown("git@example.com:a.git") == "git@example.com:a.git")
+}

@@ -1,0 +1,94 @@
+// Whether all that some objects lead to is here. A ref mustn't lead to what isn't, so this is asked before one is made to
+// lead to something that came from elsewhere.
+use error::{ GitError }
+use object
+use object::{ Kind }
+use objects
+use objects::{ Asked }
+use oid::{ Oid }
+use repository::{ Repo }
+use revision
+use store
+use walk
+use walk::{ Point, Route }
+
+// Whether `ids`, and everything they lead to, are in the repository. What its refs lead to is taken to be.
+pub f is_whole(repo: Repo, ids: [Oid]): Task<Result<boolean, GitError>> {
+  let ours = for one in repo.refs.list().await?.refs { one.id }
+  let known = ours.to_set()
+  let new = for id in ids.distinct() where !known.has(id) { id }
+  if new.length() == 0 {
+    true
+  } else {
+    match look(repo, new, ours).await {
+      Result::Ok(_) => true,
+      Result::Err(GitError::NotFound) => false,
+      Result::Err(error) => Result::Err(error)?,
+    }
+  }
+}
+
+f look(repo: Repo, new: [Oid], ours: [Oid]): Task<Result<boolean, GitError>> {
+  let store = repo.store
+  let nothing: { points: [Point], asked: [Asked] } = { points: [], asked: [] }
+  let start = for id in ours.distinct() where store.has(id).await? |nothing| |s| {
+    match revision::peel(store, id, Option::Some(Kind::Commit)).await? {
+      Option::Some(commit) => { ...s, points: s.points.push(Point { id: commit, wanted: false }) },
+      Option::None => s,
+    }
+  }
+  let all = for id in new |start| |s| {
+    match revision::peel(store, id, Option::None).await? {
+      Option::Some(end) => {
+        let object = store.about(end).await?
+        let is_commit = match object {
+          Option::Some(about) => about.kind == Kind::Commit,
+          Option::None => false,
+        }
+        if is_commit {
+          { ...s, points: s.points.push(Point { id: end, wanted: true }) }
+        } else {
+          { ...s, asked: s.asked.push(Asked { id: end, name: b"", wanted: true }) }
+        }
+      },
+      Option::None => Result::Err(store::missing(id))?,
+    }
+  }
+  let begun = walk::start(revision::source_of(repo), Route { points: all.points }).await?
+  let part = walk::more(begun, 2147483647).await?
+  let listed = objects::list(store, part.steps, part.walk.edge, all.asked).await?
+  for one in listed {
+    // (The commits and trees have been read by now.)
+    if !store.has(one.id).await? { Result::Err(store::missing(one.id))? }
+  }
+  true
+}
+
+use fixture
+use oid::{ Hash }
+
+test "tells what's all here from what isn't" {
+  for hash in [Hash::Sha1, Hash::Sha256] {
+    with let made = fixture::history(hash).await? {
+      let repo = repository::find(made.path, config::NONE).await?
+      let ours = for one in repo.refs.list().await?.refs { one.id }
+      assert(is_whole(repo, ours).await?)
+      assert(!is_whole(repo, ours.push(object::id_of(hash, Kind::Blob, b"none"))).await?)
+
+      // `leading` makes objects that lead to a file, and on to a commit after ours.
+      let main = made.git(["rev-parse", "main"]).await?
+      let leading = f(file: Oid): Task<Result<(Oid, Oid), GitError>> {
+        let tree = repo.store.write(Kind::Tree, b"100644 a\0" + file.raw).await?
+        let more = "parent ${main}author A <a@b> 1 +0000\ncommitter A <a@b> 1 +0000\n\nx\n"
+        (repo.store.write(Kind::Commit, "tree ${tree}\n${more}".to_bytes()).await?, tree)
+      }
+      let file = repo.store.write(Kind::Blob, b"here\n").await?
+      let (commit, tree) = leading(file).await?
+      assert(is_whole(repo, [commit, tree, file]).await?)
+      let (commit, tree) = leading(object::id_of(hash, Kind::Blob, b"gone\n")).await?
+      assert(!is_whole(repo, [commit]).await? && !is_whole(repo, [tree]).await?)
+      let tag = "object ${commit}\ntype commit\ntag x\ntagger A <a@b> 1 +0000\n\nx\n".to_bytes()
+      assert(!is_whole(repo, [repo.store.write(Kind::Tag, tag).await?]).await?)
+    }
+  }
+}

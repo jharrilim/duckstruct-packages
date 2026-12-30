@@ -82,8 +82,7 @@ pub f note(repo: Repo, from: Head, to: Spot): Result<Note, GitError> {
       Option::Some(why) => why,
       Option::None => "checkout: moving from ${old} to ${to.name}",
     },
-    begins: repo.config.get("core.logallrefupdates") == Option::Some("always")
-      || repo.config.is_on("core.logallrefupdates", !repo.config.is_on("core.bare", false)),
+    begins: refs::is_logged(repo.config, "HEAD"),
   }
 }
 

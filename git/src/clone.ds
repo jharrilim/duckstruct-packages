@@ -1,0 +1,374 @@
+// Makes a repository of what another one has.
+use checkout
+use config
+use config::{ Config }
+use error::{ GitError, fail, io }
+use file
+use fs
+use fs::{ Made }
+use object
+use object::{ Kind }
+use oid::{ Oid }
+use os
+use person
+use person::{ Role }
+use refs
+use refs::{ Note, Ref, Target }
+use remote
+use remote::address
+use remote::http
+use remote::http::{ Link }
+use remote::protocol::{ Listing, News, Theirs }
+use repository
+use repository::{ Repo }
+use revision
+
+pub struct Wish {
+  address: string,
+  folder: string, // where to. It has to be empty, or not there yet
+  bare: boolean = false,
+  // The branch or the tag to check out. With "", it's what the other has checked out.
+  branch: string = "",
+  only_that: boolean = false, // not to have the other branches
+  tags: boolean = true,
+  depth: [string] = [], // how much of the history, as in `deepen 1`
+  origin: string = "origin", // what to call the other repository
+}
+
+pub struct Cloned {
+  repo: Repo,
+  // What HEAD is on: a branch's whole name, or "" if it's on a commit alone. There's no commit if there's none there.
+  branch: string,
+  commit: Option<Oid>,
+  is_empty: boolean, // whether the other has nothing at all
+}
+
+// Clones a repository. `config` has the settings of whoever's asking; `ask` and `tell` are as for `remote::fetch`. If it
+// can't, it leaves nothing behind.
+pub f clone(
+  config: Config,
+  wish: Wish,
+  ask: f(string, boolean): Task<Option<string>>,
+  tell: Option<f(News)>,
+): Task<Result<Cloned, GitError>> {
+  let top = io(os::absolute(wish.folder))?
+  let is_there = file::exists(top).await
+  if is_there
+    && match file::list(
+      top,
+    ).await { Result::Ok(names) => names.length() > 0, Result::Err(_) => true } {
+    fail(GitError::Invalid {
+      why: "destination path '${wish.folder}' already exists and is not an empty directory.",
+    })?
+  }
+  if !refs::is_valid("refs/remotes/${wish.origin}/x") {
+    fail(GitError::Invalid { why: "'${wish.origin}' is not a valid remote name" })?
+  }
+  let link = http::open(config, wish.origin, wish.address, ask).await?
+  let listing = remote::listing(link, ["HEAD", "refs/heads/", "refs/tags/"]).await?
+  let plan = planned(config, wish, listing)?
+  let made = Made { path: top, is_all: !is_there }
+  fs::made(made)
+  match filled(config, wish, link, listing, plan, top, tell).await {
+    Result::Ok(done) => {
+      fs::keep(made)
+      done
+    },
+    Result::Err(error) => {
+      fs::undo(made).await
+      fs::keep(made)
+      Result::Err(error)?
+    },
+  }
+}
+
+// The files, once the rest is there. (It's apart, as all that was fetched stays even if this fails.)
+pub f fill(done: Cloned): Task<Result<boolean, GitError>> = match (
+  done.repo.work_tree,
+  done.commit,
+) {
+  (Option::Some(top), Option::Some(id)) => {
+    let repo = done.repo
+    let tree = object::read_links(repo.store.read_kind(id, Kind::Commit).await?, repo.hash)?.tree
+    checkout::switch(repo, top, Option::None, tree).await?.refused == checkout::NOTHING
+  },
+  _ => true,
+}
+
+// What there will be. `theirs` and `name` are for each ref to have, theirs and ours.
+struct Plan {
+  branch: string, // what HEAD is to be on, or ""
+  at: Option<Theirs>,
+  refs: [{ theirs: Theirs, name: string }],
+  spec: string, // what `git fetch` will fetch later
+  head: string, // the branch theirs is on, as ours has it, or "" if we don't have it
+}
+
+f planned(config: Config, wish: Wish, listing: Listing): Result<Plan, GitError> {
+  let named = f(name: string) = listing.refs.find(f(one) = one.name == name)
+  let place = if wish.bare { "refs/heads/" } else { "refs/remotes/${wish.origin}/" }
+  let head = named("HEAD")
+  let own = match head { Option::Some(one) => one.leads_to, Option::None => "" }
+  let (heads, tags) = ("refs/heads/", "refs/tags/")
+  let at = if wish.branch == "" {
+    if own.starts_with(heads) { named(own) } else { head }
+  } else {
+    match (named(heads + wish.branch), named(tags + wish.branch)) {
+      (Option::Some(one), _) => Option::Some(one),
+      (_, Option::Some(one)) => Option::Some(one),
+      _ => Result::Err(GitError::Invalid {
+        why: "Remote branch ${wish.branch} not found in upstream ${wish.origin}",
+      })?,
+    }
+  }
+  let name = match at { Option::Some(one) => one.name, Option::None => "" }
+  let ours = f(name: string): string = if name.starts_with(heads) {
+    place + name.slice(heads.length())
+  } else {
+    name
+  }
+  let all = for one in listing.refs where if wish.only_that {
+    one.name == name && name != "HEAD"
+  } else {
+    one.name.starts_with(heads) || wish.tags && one.name.starts_with(tags)
+  } {
+    { theirs: one, name: ours(one.name) }
+  }
+  let unborn = if listing.unborn.starts_with(heads) {
+    listing.unborn
+  } else {
+    heads + match config.get("init.defaultbranch") {
+      Option::Some(name) => name,
+      Option::None => "master",
+    }
+  }
+  Plan {
+    branch: if at is Option::None { unborn } else if name.starts_with(heads) { name } else { "" },
+    at,
+    refs: all,
+    spec: if !wish.only_that {
+      "+refs/heads/*:${place}*"
+    } else if name == "" || name == "HEAD" {
+      ""
+    } else {
+      "+${name}:${ours(name)}"
+    },
+    head: if !wish.bare && own != "" && all.any(f(one) = one.theirs.name == own) {
+      ours(own)
+    } else {
+      ""
+    },
+  }
+}
+
+f filled(
+  config: Config,
+  wish: Wish,
+  link: Link,
+  listing: Listing,
+  plan: Plan,
+  top: string,
+  tell: Option<f(News)>,
+): Task<Result<Cloned, GitError>> {
+  let short = match plan.branch.strip_prefix("refs/heads/") {
+    Option::Some(name) => name,
+    Option::None => "master",
+  }
+  repository::create(top, link.hash, short, wish.bare).await?
+  let folder = if wish.bare { top } else { top + "/.git" }
+  let place = folder + "/config"
+  let settings = io(file::read(place).await)? + settings_for(config, wish, plan, short)
+  fs::locked(
+    place,
+    f(lock: fs::Lock): Task<Result<boolean, GitError>> = lock.replace(settings.to_bytes()).await?,
+  ).await?
+  let work_tree = if wish.bare { Option::None } else { Option::Some(top) }
+  let repo = repository::at(folder, work_tree, config).await?
+  let own = for one in plan.refs { one.theirs.id }
+  let ids = match plan.at { Option::Some(one) => own.push(one.id), Option::None => own }
+  let repo = if ids.length() == 0 {
+    repo
+  } else {
+    let sent = remote::get(
+      repo,
+      link,
+      listing,
+      ids,
+      wish.depth,
+      wish.only_that && wish.tags,
+      tell,
+      few=Option::Some(0),
+    ).await?
+    let refs = (for one in plan.refs {
+      Ref { name: one.name, id: one.theirs.id, peeled: one.theirs.peeled }
+    })
+      + tags_of(sent.repo, wish, listing, plan).await?
+    sent.repo.refs.pack(refs).await?
+    remote::release(sent).await
+    sent.repo
+  }
+  let commit = match plan.at {
+    Option::Some(one) => revision::peel(repo.store, one.id, Option::Some(Kind::Commit)).await?,
+    Option::None => Option::None,
+  }
+  match commit {
+    Option::Some(id) => lead(repo, plan, id, "clone: from ${address::shown(wish.address)}").await?,
+    Option::None => false,
+  }
+  Cloned { repo, branch: plan.branch, commit, is_empty: listing.refs.length() == 0 }
+}
+
+// Has HEAD, and the branch it's on, lead to `id`.
+f lead(repo: Repo, plan: Plan, id: Oid, why: string): Task<Result<boolean, GitError>> {
+  let note = Note {
+    by: person::find(repo.config, Role::Committer, strict=false)?,
+    why,
+    begins: refs::is_logged(repo.config, "HEAD"),
+  }
+  if plan.head != "" {
+    let to = match plan.refs.find(f(one) = one.name == plan.head) {
+      Option::Some(one) => one.theirs.id,
+      Option::None => id,
+    }
+    let last = plan.head.split("/").slice(0, 3).join("/")
+    repo.refs.set("${last}/HEAD", Target::Name(plan.head), to, note).await?
+  }
+  if plan.branch == "" {
+    repo.refs.set("HEAD", Target::Id(id), id, note).await?
+  } else if repo.refs.read(plan.branch).await? is Option::None {
+    repo.refs.update(plan.branch, Option::None, id, note).await?
+  } else {
+    true
+  }
+}
+
+// The tags of the one branch we have: those that the server sent with it.
+f tags_of(repo: Repo, wish: Wish, listing: Listing, plan: Plan): Task<Result<[Ref], GitError>> {
+  let all = if wish.only_that && wish.tags { listing.refs } else { [] }
+  for one in all where one.name.starts_with("refs/tags/")
+    && !plan.refs.any(f(other) = other.name == one.name)
+    && repo.store.has(one.id).await? {
+    Ref { name: one.name, id: one.id, peeled: one.peeled }
+  }
+}
+
+f settings_for(config: Config, wish: Wish, plan: Plan, branch: string): string {
+  let specs = if wish.bare || plan.spec == "" { [] } else { [("fetch", plan.spec)] }
+  let tags = if wish.tags { [] } else { [("tagOpt", "--no-tags")] }
+  let rebases = match config.get("branch.autosetuprebase") {
+    Option::Some(when) => when == "always" || when == "remote",
+    Option::None => false,
+  }
+  let own = config::section_text("remote", wish.origin, [("url", wish.address)] + tags + specs)
+  if wish.bare || plan.branch == "" {
+    own
+  } else {
+    own
+      + config::section_text(
+        "branch",
+        branch,
+        [("remote", wish.origin), ("merge", plan.branch)]
+          + (if rebases { [("rebase", "true")] } else { [] }),
+      )
+  }
+}
+
+// What the folder for a clone of `address` is called, if nobody says: the last part of it, without `.git`, or with it
+// if it's bare. It's "" if there's nothing to call it.
+pub f folder_for(address: string, bare: boolean): string {
+  let without = f(text: string, end: string): string =
+    if text.ends_with(end) { text.slice(0, text.length() - end.length()) } else { text }
+  let scheme = address.index_of("://")
+  let rest = if scheme < 0 { address } else { address.slice(scheme + 3) }
+  let trimmed = while (s.ends_with("/")) |rest| |s| s.slice(0, s.length() - 1)
+  let trimmed = without(trimmed, "/.git")
+  let parts = trimmed.split("/")
+  let last = parts[parts.length() - 1]
+  // (With nothing after the server's name, it's that, without its port or who's asking.)
+  let last = if parts.length() == 1 {
+    let host = last.split("@")
+    host[host.length() - 1].split(":")[0]
+  } else {
+    last
+  }
+  let name = without(last, ".git")
+  if name == "" { "" } else if bare { name + ".git" } else { name }
+}
+
+use file
+use fixture
+use oid::{ Hash }
+use remote::credential::{ nobody }
+use remote::served
+use remote::served::{ Manner, Served }
+
+test "names the folder as git does" {
+  for (address, name) in [
+    ("https://example.com/a/pond.git", "pond"),
+    ("https://example.com/a/pond.git/", "pond"),
+    ("https://example.com/a/pond/.git", "pond"),
+    ("https://example.com/pond", "pond"),
+    ("https://duck:quack@example.com:8080/", "example.com"),
+    ("https://example.com//", "example.com"),
+  ] {
+    assert(
+      folder_for(address, false) == name && folder_for(address, true) == name + ".git",
+      address,
+    )
+  }
+}
+
+test "clones, or leaves nothing behind" {
+  for hash in [Hash::Sha1, Hash::Sha256] {
+    with let made = fixture::history(hash).await? {
+      with let server = served::serve(made.path, Manner {}).await? {
+        with let folder = file::temp_folder("git-").await? {
+          let address = server.address + "/.git"
+          let to = f(wish: Wish) = clone(config::NONE, wish, nobody, Option::None)
+          let whole = Wish { address, folder: folder.path + "/a/b" }
+          let done = to(whole).await?
+          assert(done.branch == "refs/heads/main" && !done.is_empty && fill(done).await?)
+          let git = f(args: [string]): Task<Result<string, ProcessError>> =
+            os::run("git", args, cwd=whole.folder).await?.text()
+          assert(git(["rev-parse", "HEAD"]).await? == made.git(["rev-parse", "main"]).await?)
+          assert(
+            git(["ls-tree", "-r", "HEAD"]).await? == made.git(["ls-tree", "-r", "main"]).await?,
+          )
+          assert(git(["status", "--porcelain", "--branch"]).await? == "## main...origin/main\n")
+          assert(git(["fsck", "--strict"]).await? == "")
+
+          assert(to(whole).await is Result::Err)
+          let bare = to(Wish {
+            ...whole,
+            folder: folder.path + "/c",
+            bare: true,
+            branch: "v1.0",
+            depth: ["deepen 1"],
+            only_that: true,
+          }).await?
+          assert(bare.branch == "" && bare.repo.shallow.length() == 1)
+          assert((for one in bare.repo.refs.list().await?.refs { one.name }) == ["refs/tags/v1.0"])
+
+          // What was there stays, if it was empty, and nothing else does.
+          file::make_folder(folder.path + "/d").await?
+          for name in ["d", "e"] {
+            for wish in [
+              Wish { address: server.address + "/none", folder: "" },
+              Wish { address, folder: "", branch: "none" },
+            ] {
+              assert(to(Wish { ...wish, folder: "${folder.path}/${name}" }).await is Result::Err)
+            }
+          }
+          file::write(made.path + "/.git/shallow", hash.zero().hex() + "\n").await?
+          file::remove_all(made.path + "/.git/objects").await?
+          for name in ["d", "e"] {
+            assert(to(Wish { address, folder: "${folder.path}/${name}" }).await is Result::Err)
+          }
+          assert(
+            file::list(folder.path + "/d").await? == [] && !file::exists(folder.path + "/e").await,
+          )
+        }
+      }
+    }
+  }
+}

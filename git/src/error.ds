@@ -11,6 +11,9 @@ pub enum GitError {
   Unsupported { what: string }, // something git has, and this doesn't
   WouldLose { paths: [bytes] }, // nothing was done, as what's there would be lost
   Locked { path: string }, // another program is changing the file `path`
+  Unreachable { url: string, why: string }, // a server couldn't be asked, or what it answered isn't git's
+  Denied { url: string, what: string, why: string }, // a server wants to know who's asking, or doesn't let them
+  Remote { why: string }, // what a server said was wrong
   File { error: FileError },
 }
 
@@ -30,6 +33,10 @@ impl Error for GitError {
       "that would lose what's in ${names.join(", ")}${more}"
     },
     GitError::Locked { path } => "Unable to create '${path}.lock': File exists. Another program seems to be changing the repository. If none is, one may have stopped partway: then remove the file",
+    GitError::Unreachable { url, why } => "unable to access '${url}': ${why}",
+    GitError::Denied { url, what, why } =>
+      "${what} for '${url}'${if why == "" { "" } else { ": ${why}" }}",
+    GitError::Remote { why } => "remote error: ${why}",
     GitError::File { error } => error.message(),
   }
 }

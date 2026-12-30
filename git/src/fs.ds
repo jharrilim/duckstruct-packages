@@ -71,9 +71,36 @@ pub f ours(path: string): boolean = held.change(f(all) = (all.push(path), true))
 pub f not_ours(path: string): boolean =
   held.change(f(all) = (for one in all where one != path { one }, true))
 
-// Takes those away, for when the program is told to stop. Otherwise nobody could change what's locked.
+// A folder that's being filled, which was empty or, with `is_all`, wasn't there at all.
+pub struct Made { path: string, is_all: boolean }
+
+let none_made: [Made] = []
+let filling: Shared<[Made]> = shared(none_made)
+
+// Has a folder be as it was if the program is told to stop, until it's to be kept.
+pub f made(one: Made): boolean = filling.change(f(all) = (all.push(one), true))
+
+pub f keep(one: Made): boolean =
+  filling.change(f(all) = (for other in all where other != one { other }, true))
+
+// Has the folder be as it was.
+pub f undo(one: Made): Task<boolean> {
+  if one.is_all {
+    file::remove_all(one.path).await is Result::Ok
+  } else {
+    let names = match file::list(one.path).await {
+      Result::Ok(names) => names,
+      Result::Err(_) => [],
+    }
+    for name in names { let _ = file::remove_all("${one.path}/${name}").await }
+    true
+  }
+}
+
+// Takes all of those away, for when the program is told to stop. Otherwise nobody could change what's locked.
 pub f let_go(): Task<boolean> {
   for path in held.get() { let _ = file::remove(path).await }
+  for one in filling.get() { undo(one).await }
   true
 }
 

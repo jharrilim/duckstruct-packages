@@ -22,14 +22,18 @@
 // - pathspec.ds    the paths that commands are given; ignore.ds and attributes.ds what `.gitignore` and
 //                  `.gitattributes` say, with pattern.ds for theirs
 // - convert.ds     what git changes in a file as it adds it, and as it checks it out
+// - remote.ds      fetches from another repository, and clone.ds makes a new one of it. remote/ has how a server is
+//                  asked: http.ds, with address.ds and credential.ds, pkt.ds for how it's written, protocol.ds for
+//                  what can be asked, and haves.ds for telling it what's here. store/index_pack.ds takes in what it
+//                  sends, and whole.ds checks that nothing's missing
 // - config.ds      settings
 use add
 use add::{ Change }
-use add::{ Change }
 use attributes
 use checkout
+use clone
+use clone::{ Wish }
 use commit
-use commit::{ New }
 use commit::{ New }
 use config
 use convert
@@ -62,6 +66,15 @@ use queue
 use refs
 use refs::{ Ref, Target }
 use refspec
+use refspec::{ Refspec }
+use remote
+use remote::{ Order, Updated }
+use remote::address
+use remote::credential
+use remote::haves
+use remote::http
+use remote::pkt
+use remote::protocol
 use rename
 use repository
 use repository::{ Repo }
@@ -80,6 +93,7 @@ use tree::{ Found }
 use untracked
 use walk
 use walk::{ Point, Route }
+use whole
 use worktree
 
 pub opaque struct Repository { repo: Repo }
@@ -103,6 +117,48 @@ impl Repository {
   ): Task<Result<Repository, GitError>> {
     repository::create(path, hash, branch, bare).await?
     Repository { repo: repository::find(path, config::of_user().await?).await? }
+  }
+
+  // A new repository in the folder `path`, with what the one at `address` has, and its files checked out unless
+  // it's `bare`. `branch` can be a tag, too; with "", it's the branch that one is on. With a `depth`, it's only so many
+  // commits back, and only that branch. If the server wants a password, git's helper programs are asked for it.
+  f clone(
+    address: string,
+    path: string,
+    bare: boolean = false,
+    branch: string = "",
+    depth: i32 = 0,
+  ): Task<Result<Repository, GitError>> {
+    let wish = Wish {
+      address,
+      folder: path,
+      bare,
+      branch,
+      depth: deepest(depth),
+      only_that: depth > 0,
+    }
+    let done = clone::clone(config::of_user().await?, wish, credential::nobody, Option::None).await?
+    if !bare { clone::fill(done).await? }
+    Repository { repo: done.repo }
+  }
+
+  // Gets what another repository has and this one doesn't, and has our refs lead to it. `from` is its address, or
+  // its name in the settings, such as `origin`. `specs` are as git has them: `main`, `+main:theirs` or an id; with none, it's
+  // what the settings say. It gives the repository as it is after, and what became of each ref: one that couldn't go
+  // where it should is `Refused`.
+  f fetch(
+    self,
+    from: string = "origin",
+    specs: [string] = [],
+    depth: i32 = 0,
+  ): Task<Result<(Repository, [Updated]), GitError>> {
+    let order = Order {
+      remote: remote::find(self.repo.config, from),
+      specs: for spec in specs { Refspec::parse(spec) },
+      depth: deepest(depth),
+    }
+    let done = remote::fetch(self.repo, order, credential::nobody, Option::None).await?
+    (Repository { repo: done.repo }, done.refs)
   }
 
   // Its own folder: `.git`, or all of it if it's bare.
@@ -266,6 +322,8 @@ impl Repository {
   }
 }
 
+f deepest(depth: i32): [string] = if depth > 0 { ["deepen ${depth}"] } else { [] }
+
 f top_of(repo: Repo): Result<string, GitError> = match repo.work_tree {
   Option::Some(top) => top,
   Option::None => Result::Err(GitError::Invalid { why: "it's bare: there's no working tree" })?,
@@ -400,6 +458,37 @@ test "a repository's files can be changed, kept and gone back to" {
       assert(file::read(path("a.txt")).await? == "one\n" && file::exists(path("b.txt")).await)
       assert(made.git(["status", "--porcelain"]).await? == "")
       made.git(["fsck", "--strict"]).await?
+    }
+  }
+}
+
+use remote::{ Outcome }
+use remote::served
+use remote::served::{ Manner, Served }
+
+test "a repository can be cloned, and then fetched from" {
+  for hash in [Hash::Sha1, Hash::Sha256] {
+    with let made = fixture::history(hash).await? {
+      with let server = served::serve(made.path, Manner {}).await? {
+        with let folder = file::temp_folder("git-").await? {
+          let address = server.address + "/.git"
+          let one = Repository::clone(address, folder.path + "/one").await?
+          assert(one.status().await?.rows == [] && one.branch().await? == Option::Some("main"))
+          let short = Repository::clone(address, folder.path + "/two", bare=true, depth=1).await?
+          assert(short.log(short.resolve("HEAD").await?).await?.length() == 1)
+
+          made.git(["checkout", "-q", "-f", "main"]).await?
+          let new = made.commit("New", "new.txt", "new\n").await?
+          let (one, refs) = one.fetch().await?
+          let main = refs.find(f(ref) = ref.ours == "refs/remotes/origin/main")
+          assert(match main { Option::Some(ref) => ref.outcome == Outcome::Forward, _ => false })
+          assert(one.resolve("origin/main").await?.hex() == new)
+          assert(one.checkout(new).await?.hex() == new)
+          let (more, refs) =
+            short.fetch("origin", ["refs/heads/main:refs/heads/main"], depth=2).await?
+          assert(refs.length() == 1 && more.log(more.resolve("main").await?).await?.length() == 2)
+        }
+      }
     }
   }
 }

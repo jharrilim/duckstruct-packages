@@ -3,6 +3,7 @@
 // `ref: ` and another's name. Many that don't change are in one file, `packed-refs`.
 //
 // A name has to be UTF-8 here. Git lets it be any bytes, but one that isn't is an error.
+use config::{ Config }
 use error::{ GitError, damaged, io, io_if_there }
 use file
 use file::{ FileKind, OpenMode }
@@ -119,6 +120,7 @@ impl Refs {
       Target::Id(id) => "${id}\n",
       Target::Name(other) => "ref: ${other}\n",
     }
+    io(file::make_folder(path::parent("${self.folder}/${name}")).await)?
     fs::locked("${self.folder}/${name}", f(lock: Lock): Task<Result<boolean, GitError>> {
       if target is Target::Id && self.read(name).await? == Option::Some(target) {
         false
@@ -133,6 +135,144 @@ impl Refs {
       }
     }).await?
   }
+}
+
+// What a ref can't be called, as it'd need a folder where another ref has its file, or the other way round.
+pub f in_the_way(refs: Refs, name: string): Task<Result<Option<string>, GitError>> {
+  let parts = name.split("/")
+  let none: Option<string> = Option::None
+  let above = for end in 2..parts.length() |none| |found| {
+    let one = parts.slice(0, end).join("/")
+    if refs.read(one).await? is Option::Some { break Option::Some(one) } else { found }
+  }
+  let packed = packed_of(refs).await?
+  let below = packed.refs.find(f(one) = one.name.starts_with(name + "/"))
+  match (above, below) {
+    (Option::Some(one), _) => Option::Some(one),
+    (_, Option::Some(one)) => Option::Some(one.name),
+    _ => files_in(refs, name, 0).await?.first(),
+  }
+}
+
+impl Refs {
+  // Makes `name` hold `to`, if it still holds `from`: with `None`, if there's no such ref yet.
+  f update(
+    self,
+    name: string,
+    from: Option<Oid>,
+    to: Oid,
+    note: Note,
+  ): Task<Result<boolean, GitError>> {
+    if !is_valid(name) {
+      Result::Err(GitError::Invalid { why: "`${name}` can't be a ref" })?
+    }
+    let path = "${self.folder}/${name}"
+    match in_the_way(self, name).await? {
+      Option::Some(other) =>
+        Result::Err(GitError::Invalid { why: "'${other}' exists; cannot create '${name}'" })?,
+      Option::None => {},
+    }
+    // (Where refs have been in a folder of that name, it may be there still.)
+    without_folders(path).await
+    io(file::make_folder(path::parent(path)).await)?
+    fs::locked(path, f(lock: Lock): Task<Result<boolean, GitError>> {
+      let now = match self.read(name).await? {
+        Option::Some(Target::Id(id)) => Option::Some(id),
+        Option::Some(Target::Name(other)) => Result::Err(GitError::Unsupported {
+          what: "changing `${name}`, which leads to ${other},",
+        })?,
+        Option::None => Option::None,
+      }
+      if now != from {
+        Result::Err(GitError::Invalid { why: "'${name}' has been changed meanwhile" })?
+      }
+      let old = match now { Option::Some(id) => id, Option::None => self.hash.zero() }
+      keep(self, name, old, to, note).await?
+      if self.read("HEAD").await? == Option::Some(Target::Name(name)) {
+        keep(self, "HEAD", old, to, note).await?
+      }
+      lock.replace("${to}\n".to_bytes()).await?
+    }).await?
+  }
+
+  // Takes the refs `names` away, and their logs.
+  f remove(self, names: [string]): Task<Result<boolean, GitError>> {
+    let path = self.folder + "/packed-refs"
+    let packed = packed_of(self).await?
+    if names.any(f(name) = packed.places.has(name)) {
+      fs::locked(path, f(lock: Lock): Task<Result<boolean, GitError>> {
+        let data = io(file::read_bytes(path).await)?
+        lock.replace(without_packed(data, names.to_set(), self.hash)).await?
+      }).await?
+    }
+    for name in names {
+      let own = "${self.folder}/${name}"
+      io(file::make_folder(path::parent(own)).await)?
+      fs::locked(own, f(lock: Lock): Task<Result<boolean, GitError>> = lock.remove().await?).await?
+      io_if_there(file::remove("${self.folder}/logs/${name}").await)?
+      without_empty(self, name).await
+    }
+    true
+  }
+
+  // Puts `refs` in `packed-refs`, in a repository that has none yet.
+  f pack(self, refs: [Ref]): Task<Result<boolean, GitError>> =
+    fs::locked(self.folder + "/packed-refs", f(lock: Lock): Task<Result<boolean, GitError>> {
+      let start = b"# pack-refs with: peeled fully-peeled sorted \n"
+      let all = for one in refs.sort_by(f(one) = one.name) |start| |out| {
+        let line = out + "${one.id} ${one.name}\n".to_bytes()
+        match one.peeled {
+          Option::Some(id) => line + "^${id}\n".to_bytes(),
+          Option::None => line,
+        }
+      }
+      lock.replace(all).await?
+    }).await?
+}
+
+// What `packed-refs` holds, without the refs `names`. (The rest stays as it is, and its first line, which says how
+// it was made.)
+f without_packed(data: bytes, names: Set<string>, hash: Hash): bytes {
+  let done = for line in text::lines(data) |{ out: b"", skips: false }| |s| {
+    let is_peeled = line.starts_with(b"^")
+    let name = text::trimmed(line.slice(hash.width() * 2)).to_text_lossy()
+    let skips = if is_peeled { s.skips } else { !line.starts_with(b"#") && names.has(name) }
+    { out: if skips { s.out } else { s.out + line + b"\n" }, skips }
+  }
+  done.out
+}
+
+// Takes away the folders that `name` was in, and its log, if there's nothing else in them.
+f without_empty(refs: Refs, name: string): Task<boolean> {
+  let parts = name.split("/")
+  // (`refs/heads` stays, or this wouldn't be a repository.)
+  for end in 3..parts.length() {
+    let folder = parts.slice(0, parts.length() + 2 - end).join("/")
+    let _ = file::remove("${refs.folder}/${folder}").await
+    let _ = file::remove("${refs.folder}/logs/${folder}").await
+  }
+  true
+}
+
+// Takes away the folder `path` and those in it, if there's nothing else in them. A file stays, whatever it is.
+f without_folders(path: string): Task<boolean> = match file::list(path).await {
+  Result::Ok(names) => {
+    for name in names { without_folders("${path}/${name}").await }
+    file::remove(path).await is Result::Ok
+  },
+  Result::Err(_) => false,
+}
+
+// Whether a log is kept for `name` from the start.
+pub f is_logged(config: Config, name: string): boolean = if config.get("core.logallrefupdates")
+  == Option::Some("always") {
+  true
+} else {
+  config.is_on("core.logallrefupdates", !config.is_on("core.bare", false))
+    && (
+      name == "HEAD"
+        || ["refs/heads/", "refs/remotes/", "refs/notes/"].any(f(start) = name.starts_with(start))
+    )
 }
 
 // Adds a line to the log of `name`.
@@ -496,5 +636,72 @@ test "moves HEAD, and keeps a log of it" {
       assert(refs.set("../HEAD", Target::Id(two), two, note("x")).await is Result::Err)
       made.git(["fsck", "--strict"]).await?
     }
+  }
+}
+
+test "changes refs, and takes them away, as git sees it" {
+  for hash in [Hash::Sha1, Hash::Sha256] {
+    with let made = fixture::history(hash).await? {
+      made.git(["pack-refs", "--all"]).await?
+      let refs = open(made.path + "/.git", hash)
+      let by = Person { name: b"A", email: b"a@b", time: 1700100000i64, offset: 0, zone: b"+0000" }
+      let note = Note { by, why: "fetch: storing head", begins: true }
+      let main = made.git(["rev-parse", "main"]).await?.trim()
+      let ids = for one in refs.log("HEAD").await? { one.to }
+      let id = ids[0]
+      let topic = refs.list("refs/heads/topic/one").await?.refs[0]
+
+      let to = "refs/remotes/origin/a/b"
+      refs.update(to, Option::None, id, note).await?
+      assert(made.git(["rev-parse", to]).await?.trim() == main)
+      assert(
+        made.git(["reflog", "show", "--format=%H %gs", to]).await?
+          == "${main} fetch: storing head\n",
+      )
+      // Only if it's as we think, and there's no other in the way.
+      assert(refs.update(to, Option::None, topic.id, note).await is Result::Err)
+      assert(refs.update(to, Option::Some(topic.id), id, note).await is Result::Err)
+      refs.update(to, Option::Some(id), topic.id, note).await?
+      for name in [
+        "refs/remotes/origin/a",
+        to + "/c",
+        "refs/heads/topic",
+        "refs/tags/v1.0/x",
+        "refs/../x",
+      ] {
+        assert(refs.update(name, Option::None, id, note).await is Result::Err)
+      }
+      // One that's packed is changed too, and gone from both places once it's removed.
+      refs.update("refs/heads/topic/one", Option::Some(topic.id), id, note).await?
+      assert(made.git(["rev-parse", "topic/one"]).await?.trim() == main)
+      refs.remove(["refs/heads/topic/one", "refs/tags/v1.0", to]).await?
+      assert(
+        made.git(["for-each-ref", "--format=%(refname)"]).await?
+          == "refs/heads/main\nrefs/heads/side\nrefs/tags/light\n",
+      )
+      assert(!file::exists(made.path + "/.git/refs/remotes/origin").await)
+      assert(!file::exists(made.path + "/.git/logs/refs/remotes/origin").await)
+      assert(file::exists(made.path + "/.git/refs/heads").await)
+      // A folder that's left over isn't in the way.
+      file::make_folder(made.path + "/.git/refs/heads/topic/two/three").await?
+      refs.update("refs/heads/topic", Option::None, id, note).await?
+      assert(made.git(["fsck", "--strict", "--no-dangling"]).await? == "")
+    }
+  }
+}
+
+test "packs refs as git does" {
+  with let made = fixture::history(Hash::Sha1).await? {
+    let refs = open(made.path + "/.git", Hash::Sha1)
+    let tag = refs.list("refs/tags/v1.0").await?.refs[0]
+    let of = Oid::parse(made.git(["rev-parse", "v1.0^{}"]).await?.trim(), Hash::Sha1)
+    let all = for one in refs.list().await?.refs {
+      if one.name == tag.name { Ref { ...one, peeled: of } } else { one }
+    }
+    made.git(["pack-refs", "--all"]).await?
+    let theirs = file::read(made.path + "/.git/packed-refs").await?
+    file::remove(made.path + "/.git/packed-refs").await?
+    refs.pack(all.reverse()).await?
+    assert(file::read(made.path + "/.git/packed-refs").await? == theirs)
   }
 }

@@ -1,0 +1,120 @@
+// The lines that git's protocol is made of. Each starts with its length, in 4 hex digits that it counts
+// too. A length below 4 comes with no line: it's the end of a part of a message, or of all of it.
+use hex
+use http::{ ResponseStream }
+use root::src::error::{ GitError }
+
+pub enum Packet {
+  Line(bytes),
+  Flush, // the message is over
+  Delimiter, // a part of it is
+}
+
+// The longest line there can be.
+let LONGEST = 65520
+
+pub let FLUSH = b"0000"
+pub let DELIMITER = b"0001"
+
+// `text` as a line, with the `\n` that lines of text end in.
+pub f line(text: string): bytes {
+  let data = "${text}\n".to_bytes()
+  hex_length(data.length() + 4) + data
+}
+
+f hex_length(length: i32): bytes = (length as u16).to_be_bytes().to_hex().to_bytes()
+
+// An answer, as it's read. `data` is what has come of it, and has been used up to `at`.
+pub struct Answer { url: string, from: Option<ResponseStream>, data: bytes = b"", at: i32 = 0 }
+
+impl Answer {
+  // The next line, and the answer after it.
+  f next(self): Task<Result<(Packet, Answer), GitError>> {
+    let head = filled(self, 4).await?
+    let length = match hex::decode(head.data.slice(head.at, head.at + 4).to_text_lossy()) {
+      Result::Ok(value) => value.read_u16_be(0) as i32,
+      Result::Err(_) => Result::Err(broken(self, "a line of it has no length"))?,
+    }
+    if length == 0 {
+      (Packet::Flush, Answer { ...head, at: head.at + 4 })
+    } else if length == 1 {
+      (Packet::Delimiter, Answer { ...head, at: head.at + 4 })
+    } else if length < 4 || length > LONGEST {
+      Result::Err(broken(self, "a line of it says that it has ${length} bytes"))?
+    } else {
+      let whole = filled(head, length).await?
+      let end = whole.at + length
+      (Packet::Line(whole.data.slice(whole.at + 4, end)), Answer { ...whole, at: end })
+    }
+  }
+
+  // The next line as text, without its `\n`. It's `None` at the end of a part.
+  f text(self): Task<Result<(Option<string>, Answer), GitError>> {
+    let (packet, rest) = self.next().await?
+    match packet {
+      Packet::Line(data) => (Option::Some(without_end(data).to_text_lossy()), rest),
+      _ => (Option::None, rest),
+    }
+  }
+
+  // Whether there's nothing more.
+  f is_over(self): Task<Result<boolean, GitError>> =
+    self.at >= self.data.length() && more(self).await? is Option::None
+
+  f close(self): boolean = match self.from {
+    Option::Some(from) => from.close(),
+    Option::None => false,
+  }
+}
+
+f without_end(data: bytes): bytes =
+  if data.ends_with(b"\n") { data.slice(0, data.length() - 1) } else { data }
+
+pub f broken(answer: Answer, why: string): GitError =
+  GitError::Unreachable { url: answer.url, why: "its answer makes no sense, as ${why}" }
+
+// `answer`, once at least `count` more bytes of it have come.
+f filled(answer: Answer, count: i32): Task<Result<Answer, GitError>> =
+  while answer.data.length() - answer.at < count |answer| |answer| {
+    match more(answer).await? {
+      Option::Some(data) => Answer { ...answer, data: answer.data.slice(answer.at) + data, at: 0 },
+      Option::None => Result::Err(broken(answer, "it ends partway through a line"))?,
+    }
+  }
+
+f more(answer: Answer): Task<Result<Option<bytes>, GitError>> = match answer.from {
+  Option::Some(from) => match from.read().await {
+    Result::Ok(data) => data,
+    Result::Err(error) =>
+      Result::Err(GitError::Unreachable { url: answer.url, why: error.message() })?,
+  },
+  Option::None => Option::None,
+}
+
+// An answer that has all come already.
+pub f whole(data: bytes): Answer = Answer { url: "a server", from: Option::None, data }
+
+test "reads lines as they were written" {
+  let first = whole(line("want 1") + DELIMITER + line("") + FLUSH + b"0004" + b"0006\xff\n")
+  assert(first.data.starts_with(b"000bwant 1\n0001"))
+  let (packet, rest) = first.next().await?
+  assert(packet == Packet::Line(b"want 1\n"))
+  let (text, _) = first.text().await?
+  assert(text == Option::Some("want 1"))
+  let (packet, rest) = rest.next().await?
+  assert(packet == Packet::Delimiter)
+  let (packet, rest) = rest.next().await?
+  assert(packet == Packet::Line(b"\n"))
+  let (text, rest) = rest.text().await?
+  assert(text == Option::None && !rest.is_over().await?)
+  let (packet, rest) = rest.next().await?
+  assert(packet == Packet::Line(b""))
+  let (packet, rest) = rest.next().await?
+  assert(packet == Packet::Line(b"\xff\n") && rest.is_over().await?)
+}
+
+test "an answer that makes no sense is an error" {
+  for data in [b"", b"000", b"0009abc", b"zzzz", b"0002", b"0003", b"ffffabc", b"<html>"] {
+    assert(whole(data).next().await is Result::Err)
+  }
+}

@@ -1,0 +1,171 @@
+// What to tell a server that we have, so that it can leave that out of what it sends. It's told of our commits, the
+// latest first, until it knows enough: once it says that it has one too, there's no use in telling it of those before.
+use root::src::error::{ GitError }
+use root::src::oid::{ Oid }
+use root::src::queue
+use root::src::queue::{ Queue }
+use root::src::walk
+use root::src::walk::{ Source, Step }
+
+pub struct Haves {
+  source: Source,
+  waiting: Queue<Step>,
+  parents: Map<Oid, [Oid]>, // of each commit that's been met
+  given: Map<Oid, boolean>, // the commits that aren't waiting any more
+  common: Map<Oid, boolean>, // those the server has, which it isn't told of
+  theirs: Map<Oid, boolean>, // those it has too, but may not know that we do
+  left: i32, // how many are waiting that it may not have
+}
+
+// `tips` are the commits that our refs lead to, and `theirs` those that the server's do.
+pub f start(source: Source, tips: [Oid], theirs: Map<Oid, boolean>): Task<Result<Haves, GitError>> {
+  let none = Haves {
+    source,
+    waiting: Queue {},
+    parents: [:],
+    given: [:],
+    common: [:],
+    theirs,
+    left: 0,
+  }
+  for id in tips |none| |haves| met(haves, id, false).await?
+}
+
+pub struct Some { ids: [Oid], haves: Haves }
+
+// The next `count` commits to tell the server of. There are fewer only if there are no more.
+pub f some(haves: Haves, count: i32): Task<Result<Some, GitError>> {
+  let none: [Oid] = []
+  while s.ids.length() < count && s.haves.left > 0 |Some { ids: none, haves }| |s| {
+    let step = s.haves.waiting.items[0].item
+    let is_common = s.haves.common.has(step.id)
+    let stops = is_common || s.haves.theirs.has(step.id)
+    let left = Haves {
+      ...s.haves,
+      waiting: queue::without_first(s.haves.waiting),
+      given: s.haves.given.set(step.id, true),
+      left: s.haves.left - (if is_common { 0 } else { 1 }),
+    }
+    Some {
+      ids: if is_common { s.ids } else { s.ids.push(step.id) },
+      haves: for parent in step.links.parents |left| |haves| met(haves, parent, stops).await?,
+    }
+  }
+}
+
+// Now that the server has said it has `id`, it has all that's before it.
+pub f shared_with(haves: Haves, id: Oid): Haves {
+  let start = { haves, next: [id], count: 1i32 }
+  let done = while s.count > 0 |start| |s| {
+    let id = s.next[s.count - 1]
+    let rest = { ...s, count: s.count - 1 }
+    match s.haves.parents.get(id) {
+      Option::Some(parents) => if s.haves.common.has(id) {
+        rest
+      } else {
+        let marked = Haves {
+          ...s.haves,
+          common: s.haves.common.set(id, true),
+          left: s.haves.left - (if s.haves.given.has(id) { 0 } else { 1 }),
+        }
+        for parent in parents |{ ...rest, haves: marked }| |s| {
+          ...s,
+          next: if s.count < s.next.length() {
+            s.next.set(s.count, parent)
+          } else {
+            s.next.push(parent)
+          },
+          count: s.count + 1,
+        }
+      },
+      Option::None => rest,
+    }
+  }
+  done.haves
+}
+
+f met(haves: Haves, id: Oid, is_common: boolean): Task<Result<Haves, GitError>> =
+  if haves.parents.has(id) {
+    if is_common { shared_with(haves, id) } else { haves }
+  } else {
+    match walk::step_at(haves.source, id).await {
+      Result::Ok(step) => Haves {
+        ...haves,
+        waiting: queue::with(haves.waiting, step.links.time, step),
+        parents: haves.parents.set(id, step.links.parents),
+        common: if is_common { haves.common.set(id, true) } else { haves.common },
+        left: haves.left + (if is_common { 0 } else { 1 }),
+      },
+      // (One that should be here and isn't: the server had better send it again.)
+      Result::Err(GitError::NotFound) => haves,
+      Result::Err(error) => Result::Err(error)?,
+    }
+  }
+
+use root::src::fixture
+use root::src::fixture::{ Fixture }
+use root::src::oid::{ Hash }
+use root::src::store
+use time
+
+let none_shallow: Map<Oid, boolean> = [:]
+
+f ids_of(text: string): [Oid] = (for line in text.split("\n") {
+  match Oid::parse(line, Hash::Sha1) { Option::Some(id) => [id], Option::None => [] }
+}).flatten()
+
+f source_in(made: Fixture): Task<Result<Source, GitError>> = Source {
+  store: store::open(made.path + "/.git/objects", Hash::Sha1).await?,
+  shallow: none_shallow,
+}
+
+// Every commit that would be told of, when the server says it has those of `shared`, the first few at a time.
+f all_told(haves: Haves, shared: [Oid]): Task<Result<[Oid], GitError>> {
+  let none: [Oid] = []
+  let done = while !s.is_over |{ haves, ids: none, is_over: false }| |s| {
+    let next = some(s.haves, 3).await?
+    let left = for id in next.ids where shared.contains(id) |next.haves| |haves|
+      shared_with(haves, id)
+    { haves: left, ids: s.ids + next.ids, is_over: next.ids.length() == 0 }
+  }
+  done.ids
+}
+
+test "tells of each commit once, and of none before one that's shared" {
+  for seed in 1..6 {
+    with let made = fixture::tangled(80, seed).await? {
+      let source = source_in(made).await?
+      let tips = ids_of(made.git(["for-each-ref", "--format=%(objectname)"]).await?)
+      let all = ids_of(made.git(["rev-list", "--all"]).await?)
+      let haves = start(source, tips, none_shallow).await?
+      let told = all_told(haves, []).await?
+      assert(told.length() == all.length() && told.to_set() == all.to_set())
+
+      // The server has everything before one of them, and says so.
+      let middle = all[all.length() / 2]
+      let old = ids_of(made.git(["rev-list", middle.hex()]).await?)
+      let before = old.to_set()
+      let told = all_told(haves, old).await?
+      let extra = told.count(f(id) = before.has(id))
+      assert((for id in all where !before.has(id) { told.contains(id) }).all(f(is_told) = is_told))
+      assert(extra <= before.length() && told.distinct().length() == told.length())
+
+      // It has the same refs, so only those are told of.
+      let theirs = for id in tips |none_shallow| |all| all.set(id, true)
+      let told = all_told(start(source, tips, theirs).await?, []).await?
+      assert(told.length() > 0 && told.all(f(id) = tips.contains(id)))
+    }
+  }
+}
+
+test "the server isn't told of what's before a commit that it has" {
+  with let made = fixture::history(Hash::Sha1).await? {
+    let source = source_in(made).await?
+    let line = ids_of(made.git(["rev-list", "main"]).await?)
+    let haves = start(source, [line[0]], none_shallow).await?
+    let first = some(haves, 2).await?
+    assert(first.ids == line.slice(0, 2))
+    let after = some(shared_with(first.haves, line[1]), 50).await?
+    assert(after.ids == [] && after.haves.left == 0)
+  }
+}
