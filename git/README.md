@@ -182,6 +182,7 @@ That makes `git/cli/output/llvm/dgit`. It takes git's own flags, and prints what
 | `repack` | What it's to pack and what becomes of the rest: see `--help` |
 | `prune`, `prune-packed` | `-n`, `-v`, `--expire` and what else is in use, and `-n`, `-q` |
 | `pack-refs` | `--all`, `--[no-]prune` |
+| `fsck` | `--full`, `--connectivity-only`, `--strict`, `--unreachable`, `--[no-]dangling`, `--[no-]reflogs`, `--cache`, `--root`, `--tags`, `--name-objects`, `--lost-found`, or what's in use |
 
 `dgit <command> --help` lists them.
 
@@ -283,6 +284,10 @@ And in these:
 - `gc` and `repack` keep what a merge or rebase that isn't done yet put aside. Git can lose it if it's old. A commit graph
   that they write has nothing on which paths each commit changed, even if the old one did.
 - `reflog expire` leaves a log alone if all of it stays, and takes `-n`, as newer versions of git do.
+- `fsck` goes on after what stops git, such as an object that can't be read with `--connectivity-only`, or a pack that ends
+  too early. It says so if a log has a line that makes no sense, and doesn't check bitmaps and `.rev` files. If something
+  leads to an object of another kind, it's in other words. A `.gitmodules` that's wrong ends it with the same status
+  whether or not that's in a pack.
 - `add . ':!build'` is fine if `build` is ignored. Git 2.43 complains that it is.
 - `add ':(icase)a'` adds both `a` and `A`, and git only the first of them.
 - `checkout` goes on when a file is staged where the last commit had a folder. Git takes it for one that isn't in

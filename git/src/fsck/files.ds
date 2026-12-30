@@ -1,0 +1,113 @@
+// Checking what a repository has only to be quick: a commit graph, and an index that several packs share. All that's in them
+// is said elsewhere, too, so they can be compared with that. Each of these gives what's wrong.
+use file
+use root::src::error::{ GitError, io, io_if_there }
+use root::src::object
+use root::src::object::{ Kind, Links }
+use root::src::oid::{ Hash, Oid }
+use root::src::store::{ Store }
+use root::src::store::graph
+use root::src::store::pack
+use root::src::store::several
+
+let none: [string] = []
+
+// Whether a file ends in the hash of all that's before that.
+pub f is_summed(path: string, hash: Hash): Task<Result<boolean, GitError>> {
+  let data = io(file::read_bytes(path).await)?
+  let end = data.length() - hash.width()
+  end >= 0 && hash.of(data.slice(0, end)) == data.slice(end)
+}
+
+pub f in_graph(store: Store): Task<Result<[string], GitError>> {
+  let all = for folder in store.folders {
+    match graph::in_folder(folder, store.hash).await {
+      Result::Ok(Option::Some(graph)) => {
+        let summed = for _ in graph.unsummed() {
+          "the commit-graph file has incorrect checksum and is likely corrupt"
+        }
+        let wrong = for at in 0..graph.length() {
+          let id = graph.id(at)?
+          match graph.links(at) {
+            Result::Ok(links) => compared(id, links, links_of(store, id).await),
+            Result::Err(error) => told(error),
+          }
+        }
+        summed + wrong.flatten()
+      },
+      Result::Ok(Option::None) => none,
+      Result::Err(error) => told(error),
+    }
+  }
+  all.flatten()
+}
+
+// What the commit `id` leads to, if it's there and that can be read.
+f links_of(store: Store, id: Oid): Task<Option<Links>> = match store.read_if_there(id).await {
+  Result::Ok(Option::Some({ kind, data })) where kind == Kind::Commit =>
+    match object::read_links(data, store.hash) {
+      Result::Ok(links) => Option::Some(links),
+      Result::Err(_) => Option::None,
+    },
+  _ => Option::None,
+}
+
+f compared(id: Oid, links: Links, own: Option<Links>): [string] = match own {
+  Option::None => ["failed to parse commit ${id} from object database for commit-graph"],
+  Option::Some(own) => {
+    let shown = f(ids: [Oid]): string = (for id in ids { "${id}" }).join(" ")
+    let differs = f(what: string, one: string, other: string): [string] = if one == other {
+      []
+    } else {
+      ["${what} for commit ${id} in commit-graph is ${one} != ${other}"]
+    }
+    differs("root tree OID", "${links.tree}", "${own.tree}")
+      + differs("parents", shown(links.parents), shown(own.parents))
+      + differs("commit date", "${links.time}", "${own.time}")
+  },
+}
+
+pub f in_several(store: Store): Task<Result<[string], GitError>> {
+  let all = for objects in store.folders {
+    let folder = objects + "/pack"
+    let path = folder + "/multi-pack-index"
+    match io_if_there(file::info(path).await)? {
+      Option::None => none,
+      Option::Some(info) => match in_index(folder, path, info.size as i64, store.hash).await {
+        Result::Ok(wrong) => wrong,
+        Result::Err(error) => told(error),
+      },
+    }
+  }
+  all.flatten()
+}
+
+f in_index(folder: string, path: string, size: i64, hash: Hash): Task<Result<[string], GitError>> {
+  let several = several::read(path, size, hash).await?
+  let summed = if is_summed(path, hash).await? {
+    none
+  } else {
+    ["incorrect checksum"]
+  }
+  let packs = for name in several.packs {
+    match pack::open("${folder}/${name}", hash).await {
+      Result::Ok(pack) => Option::Some(pack),
+      Result::Err(_) => Option::None,
+    }
+  }
+  let unread = for i in 0..packs.length() where packs[i] is Option::None {
+    "multi-pack-index has ${several.packs[i]}, which can't be read"
+  }
+  for { id, about } in several.table.all().await? |summed + unread| |all| {
+    let at = several.at(about).await?
+    match packs[at.pack] {
+      Option::None => all,
+      Option::Some(pack) => match pack.find(id).await? {
+        Option::Some(place) where place == at.place => all,
+        _ => all.push("multi-pack-index says that ${id} is where it isn't"),
+      },
+    }
+  }
+}
+
+f told(error: GitError): [string] = [error.message()]

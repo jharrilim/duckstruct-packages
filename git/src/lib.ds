@@ -47,6 +47,8 @@
 //                  expire.ds shortens the logs of refs, commit_graph.ds writes what each commit leads to, and
 //                  server_info.ds what a web server needs. store/graph.ds and store/several.ds read what's written to be
 //                  quicker
+// - fsck.ds        checks everything; in fsck/, content.ds looks at one object, special.ds at files that git heeds, files.ds
+//                  at what's there to be quicker, and rules.ds says what's how bad
 // - config.ds      settings, and config/edit.ds changes them
 use add
 use add::{ Change }

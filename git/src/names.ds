@@ -14,12 +14,40 @@ pub f is_safe_part(part: bytes): boolean {
     // (Most names end here.)
     true
   } else {
-    !is_windows_git(part) && !is_mac_git(part)
+    !is_git(part)
   }
 }
 
-// Whether the name is `.gitmodules`, or would be taken for it. Git won't have that as a link.
-pub f is_modules(part: bytes): boolean = lowered(seen_by_mac(part)) == b".gitmodules"
+// Whether the name is `.git`, or Windows or macOS would take it for that.
+pub f is_git(part: bytes): boolean = is_windows_git(part) || is_mac_git(part)
+
+// Whether the name is one of these files, or would be taken for it. Git won't have `.gitmodules` as a link.
+pub f is_modules(part: bytes): boolean = is_like(part, b".gitmodules", b"gi7eba")
+pub f is_attributes(part: bytes): boolean = is_like(part, b".gitattributes", b"gi7d29")
+pub f is_ignore(part: bytes): boolean = is_like(part, b".gitignore", b"gi250a")
+pub f is_mailmap(part: bytes): boolean = is_like(part, b".mailmap", b"maba30")
+
+// The same for any such name. Windows also gives each file a short name: the first 6 letters, `~` and a number up to 4. If
+// those are all taken, it's `other`, which is made from the whole name, with a number in place of its end.
+f is_like(part: bytes, name: bytes, other: bytes): boolean = if lowered(seen_by_mac(part)) == name {
+  true
+} else {
+  let lower = lowered(part)
+  let colon = while at < lower.length() && lower[at] != 58u8 |0i32| |at| at + 1
+  let end = while at > 0 && (lower[at - 1] == 32u8 || lower[at - 1] == 46u8) |colon| |at| at - 1
+  let text = lower.slice(0, end)
+  let tilde = while at < text.length() && text[at] != 126u8 |0i32| |at| at + 1
+  let number = text.slice(tilde + 1).to_array()
+  text == name
+    || text.length() == 8
+      && number.length() > 0
+      && number[0] > 48u8
+      && number.all(f(byte) = byte >= 48u8 && byte <= 57u8)
+      && (
+        text.slice(0, tilde) == name.slice(1, 7) && number[0] < 53u8
+          || text.slice(0, tilde) == other.slice(0, tilde)
+      )
+}
 
 f is_letter_g(byte: u8): boolean = byte == 103u8 || byte == 71u8
 
@@ -118,4 +146,32 @@ test "knows the names that would be `.git`, or outside" {
     assert(!is_safe(path), path.to_text_lossy())
   }
   assert(is_modules(b".gitmodules") && is_modules(b".GitModules") && !is_modules(b".gitmodule"))
+}
+
+test "knows the names that would be `.gitmodules`" {
+  for name in [
+    b".gitmodules",
+    b".GitModules",
+    b".gitmodules . .",
+    b".gitmodules:$DATA",
+    b".git\xe2\x80\x8cmodules",
+    b"gitmod~1",
+    b"GITMOD~4",
+    b"gi7eba~1",
+    b"gi7eb~10",
+    b"g~123456 ",
+  ] { assert(is_modules(name), name.to_text_lossy()) }
+  for name in [
+    b"gitmodules",
+    b".gitmodules2",
+    b".gitmodules/",
+    b"gitmod~5",
+    b"gitmod~0",
+    b"gitmod~",
+    b"gi7eba~a",
+    b"gi7eb~1",
+    b"gi7d29~1",
+    b"",
+  ] { assert(!is_modules(name), name.to_text_lossy()) }
+  assert(is_attributes(b"GITATT~1") && is_ignore(b"gi250a~3") && is_mailmap(b"mailma~2"))
 }

@@ -1,0 +1,172 @@
+// Looking at `.gitmodules` and `.gitattributes`. Git reads them in every clone, so one made to attack could have it do what
+// whoever cloned doesn't expect.
+use root::src::config
+use root::src::fsck::rules::{ Broken }
+use root::src::text
+
+// More than this isn't looked at.
+let LARGEST = 104857600
+
+pub f in_modules(data: bytes): [Broken] = if data.length() > LARGEST {
+  [Broken { rule: "gitmodulesLarge", why: ".gitmodules too large to parse" }]
+} else {
+  match config::in_data(data, ".gitmodules", "blob") {
+    Result::Err(_) => [Broken { rule: "gitmodulesParse", why: "could not parse gitmodules blob" }],
+    Result::Ok(config) => (for { name, value } in config.section("submodule") {
+      let end = name.last_index_of(".")
+      if end < 0 {
+        []
+      } else {
+        let value = match value { Option::Some(value) => value, Option::None => "" }
+        wrong_name(name.slice(0, end)) + wrong_value(name.slice(end + 1), value)
+      }
+    }).flatten(),
+  }
+}
+
+// (It's the name of a folder in `.git/modules`.)
+f wrong_name(name: string): [Broken] = if name == ""
+  || name.replace("\\", "/").split("/").contains("..") {
+  [Broken { rule: "gitmodulesName", why: "disallowed submodule name: ${name}" }]
+} else {
+  []
+}
+
+f wrong_value(key: string, value: string): [Broken] = match key {
+  "url" where value != "" && is_bad_url(value) => [
+    Broken { rule: "gitmodulesUrl", why: "disallowed submodule url: ${value}" },
+  ],
+  "path" where value.starts_with("-") => [
+    Broken { rule: "gitmodulesPath", why: "disallowed submodule path: ${value}" },
+  ],
+  "update" where value.starts_with("!") => [
+    Broken {
+      rule: "gitmodulesUpdate",
+      why: "disallowed submodule update setting: ${value}",
+    },
+  ],
+  _ => [],
+}
+
+// Whether a URL could be taken for an option, or could have a password sent to where it doesn't belong: with a line's end
+// in it, without a server, or if it's from this repository's, with so many `..` that it changes the server.
+f is_bad_url(url: string): boolean = if url.starts_with("-") {
+  true
+} else if url.starts_with("./") || url.starts_with("../") {
+  let rest = while s.text.starts_with("./") || s.text.starts_with("../") |{
+    text: url,
+    ups: 0,
+  }| |s| {
+    let is_up = s.text.starts_with("../")
+    { text: s.text.slice(if is_up { 3 } else { 2 }), ups: s.ups + (if is_up { 1 } else { 0 }) }
+  }
+  has_line_end(url) || rest.ups > 0 && (rest.text.starts_with(":") || rest.text.starts_with("/"))
+} else {
+  let schemes = ["http", "https", "ftp", "ftps"]
+  let inner = schemes.find(f(name) = url.starts_with(name + "::"))
+  match inner {
+    Option::Some(name) => is_bad_place(url.slice(name.length() + 2)),
+    Option::None => schemes.any(f(name) = url.starts_with(name + "://")) && is_bad_place(url),
+  }
+}
+
+f is_bad_place(url: string): boolean {
+  let start = url.index_of("://")
+  let host = url.slice(start + 3).replace("?", "/").replace("#", "/").split("/")[0]
+  let host = host.slice(host.last_index_of("@") + 1)
+  start < 1 || host == "" || host.starts_with(":") || has_line_end(url)
+}
+
+// Whether there's a line's end in it, or a `%` that isn't part of a character.
+f has_line_end(url: string): boolean {
+  let data = url.to_bytes()
+  let parts = data.split(b"%")
+  data.contains(b"\n") || parts.slice(1).any(f(part) = match hex_of(part.slice(0, 2)) {
+    Option::Some(byte) => byte == 10i64,
+    Option::None => true,
+  })
+}
+
+f hex_of(digits: bytes): Option<i64> = if digits.length() < 2 {
+  Option::None
+} else {
+  let values = for byte in digits.to_array() {
+    if text::is_digit(byte) { (byte - 48u8) as i64 }
+    else if byte >= 97u8 && byte <= 102u8 { (byte - 87u8) as i64 }
+    else if byte >= 65u8 && byte <= 70u8 { (byte - 55u8) as i64 }
+    else { -100i64 }
+  }
+  let value = values[0] * 16i64 + values[1]
+  if values.contains(-100i64) { Option::None } else { Option::Some(value) }
+}
+
+// Longer lines aren't read.
+let LONGEST_LINE = 2048
+
+pub f in_attributes(data: bytes): [Broken] = if data.length() > LARGEST {
+  [Broken { rule: "gitattributesLarge", why: ".gitattributes too large to parse" }]
+} else {
+  let is_long = while s.at < data.length() && !s.found |{ at: 0i32, found: false }| |s| {
+    let end = text::line_end(data, s.at)
+    { at: end + 1, found: end - s.at >= LONGEST_LINE }
+  }
+  if is_long.found {
+    [
+      Broken {
+        rule: "gitattributesLineLength",
+        why: ".gitattributes has too long lines to parse",
+      },
+    ]
+  } else {
+    []
+  }
+}
+
+test "knows what's wrong with `.gitmodules`" {
+  let rules = f(text: string): [string] = for one in in_modules(text.to_bytes()) { one.rule }
+  let url = f(url: string): boolean =
+    rules("[submodule \"a\"]\n\turl = \"${url}\"\n") == ["gitmodulesUrl"]
+  for bad in [
+    "-a",
+    "./x%0ay",
+    "../../:x",
+    "..//:x/y",
+    "http://",
+    "http:///x",
+    "http://x/%0ahost=y",
+    "https://x/a?%0ab",
+    "https://a@:80/x",
+    "http::-x",
+    "ftp://x/%z",
+    "http://x/\\ny",
+  ] { assert(url(bad), bad) }
+  for good in [
+    "../a",
+    "./-a",
+    "./:x",
+    "git@x:y",
+    "ext::sh -c x",
+    "file:///x",
+    "ssh://-x/y",
+    "http://a:b@x:80",
+    "http::http://x",
+    "https://x/%41",
+  ] { assert(!url(good), good) }
+  assert(rules("") == [] && rules("[submodule]\n\tpath = -x\n") == [])
+  assert(rules("[submodule \"a\"\n") == ["gitmodulesParse"])
+  for name in ["", "..", "a/../b", "a\\\\..\\\\b", "../a"] {
+    assert(rules("[submodule \"${name}\"]\n\tx = y\n") == ["gitmodulesName"], name)
+  }
+  assert(
+    rules("[submodule \"a..b\"]\n\tpath = -a\n\tupdate = !x\n\turl\n")
+      == ["gitmodulesPath", "gitmodulesUpdate"],
+  )
+}
+
+test "knows which `.gitattributes` git can't read" {
+  assert(
+    in_attributes(b"").length() == 0
+      && in_attributes(("x".repeat(2047) + "\na").to_bytes()).length() == 0,
+  )
+  assert(in_attributes(("a\n" + "x".repeat(2048)).to_bytes()).length() == 1)
+}
