@@ -38,6 +38,13 @@ f zeros(count: i32): bytes = (for _ in 0..count { 0u8 }).to_bytes()
 
 pub struct Oid { raw: bytes }
 
+// What a hex digit is worth: 255 for anything else.
+f digit(byte: u8): u8 =
+  if byte >= 48u8 && byte <= 57u8 { byte - 48u8 }
+  else if byte >= 97u8 && byte <= 102u8 { byte - 87u8 }
+  else if byte >= 65u8 && byte <= 70u8 { byte - 55u8 }
+  else { 255u8 }
+
 impl Oid {
   // The one written as `text`, all of whose digits have to be there.
   f parse(text: string, hash: Hash): Option<Oid> = if text.length() != hash.width() * 2 {
@@ -47,6 +54,21 @@ impl Oid {
       Result::Ok(raw) => Option::Some(Oid { raw }),
       Result::Err(_) => Option::None,
     }
+  }
+
+  // The same, from bytes.
+  f read(digits: bytes, hash: Hash): Option<Oid> {
+    let width = hash.width()
+    let nothing: [u8] = []
+    let done = if digits.length() != width * 2 {
+      { raw: nothing, wrong: true }
+    } else {
+      for i in 0..width |{ raw: nothing, wrong: false }| |s| {
+        let (high, low) = (digit(digits[2 * i]), digit(digits[2 * i + 1]))
+        { raw: s.raw.push(high << 4 | low & 15u8), wrong: s.wrong || high > 15u8 || low > 15u8 }
+      }
+    }
+    if done.wrong { Option::None } else { Option::Some(Oid { raw: done.raw.to_bytes() }) }
   }
 
   f hex(self): string = self.raw.to_hex()
@@ -66,5 +88,11 @@ test "ids are written in hex" {
   assert(id.hex() == text && "${id}" == text && id.short() == "e69de29")
   assert(Oid::parse(text, Hash::Sha256) == Option::None)
   assert(Oid::parse("zz9de29bb2d1d6434b8b29ae775ad8c2e48c5391", hash) == Option::None)
+  for text in [text, text.to_uppercase()] {
+    assert(Oid::read(text.to_bytes(), hash) == Option::Some(id))
+  }
+  for text in ["", "zz" + text.slice(2), text.slice(1), text.slice(0, 39) + ":"] {
+    assert(Oid::read(text.to_bytes(), hash) == Option::None)
+  }
   assert(!id.is_zero() && hash.zero().is_zero() && Hash::Sha256.zero().raw.length() == 32)
 }

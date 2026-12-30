@@ -93,6 +93,29 @@ pub f read_tree(data: bytes, hash: Hash): Result<[TreeEntry], GitError> {
   read.entries
 }
 
+// The entry of the tree `data` that's called `name`. It's quicker than to read them all.
+pub f entry_in(data: bytes, name: bytes, hash: Hash): Result<Option<TreeEntry>, GitError> {
+  let width = hash.width()
+  let length = data.length()
+  let found = while s.at < length && s.space < 0 |{ at: 0i32, space: -1i32, end: 0i32 }| |s| {
+    let space = text::find(data, text::SPACE, s.at)
+    let end = if space < 0 { -1 } else { text::find(data, 0u8, space) }
+    if end < 0 || end + 1 + width > length {
+      damaged("a tree", "it ends partway through an entry")?
+    }
+    if end - space - 1 == name.length() && data.slice(space + 1, end) == name {
+      { ...s, space, end }
+    } else {
+      { ...s, at: end + 1 + width }
+    }
+  }
+  if found.space < 0 {
+    Option::None
+  } else {
+    read_tree(data.slice(found.at, found.end + 1 + width), hash)?.first()
+  }
+}
+
 // The bytes of a tree that holds `entries`, whatever order they're in.
 pub f write_tree(entries: [TreeEntry]): bytes = for entry in entries.sort_by(sort_name) |b""| |out|
   out + octal(entry.mode).to_bytes() + b" " + entry.name + b"\0" + entry.id.raw
@@ -206,7 +229,7 @@ f id_in(headers: [Header], name: bytes, what: string, hash: Hash): Result<Oid, G
     GitError::Damaged { what, why: "it has no `${name.to_text_lossy()}`" },
   )?
   need(
-    Oid::parse(value.to_text_lossy(), hash),
+    Oid::read(value, hash),
     GitError::Damaged { what, why: "its `${name.to_text_lossy()}` isn't an id" },
   )?
 }
@@ -225,7 +248,7 @@ pub f read_commit(data: bytes, hash: Hash): Result<Commit, GitError> {
   let tree = id_in(headers, b"tree", "a commit", hash)?
   let parents = for h in headers where h.name == b"parent" {
     need(
-      Oid::parse(h.value.to_text_lossy(), hash),
+      Oid::read(h.value, hash),
       GitError::Damaged { what: "a commit", why: "its `parent` isn't an id" },
     )?
   }
@@ -321,7 +344,7 @@ f starts_at(data: bytes, at: i32, word: bytes): boolean = data.slice(at, at + wo
 f link_at(data: bytes, at: i32, word: bytes, digits: i32, hash: Hash): Result<Oid, GitError> {
   let start = at + word.length()
   let id = if starts_at(data, at, word) {
-    Oid::parse(data.slice(start, start + digits).to_text_lossy(), hash)
+    Oid::read(data.slice(start, start + digits), hash)
   } else {
     Option::None
   }

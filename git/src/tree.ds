@@ -16,8 +16,8 @@ pub f at(store: Store, id: Oid, path: bytes): Task<Result<Option<TreeEntry>, Git
   if path.length() == 0 {
     Option::Some(TreeEntry { mode: object::FOLDER, name: b"", id })
   } else {
-    let entries = object::read_tree(store.read_kind(id, Kind::Tree).await?, store.hash)?
-    match entries.find(f(entry) = entry.name == name) {
+    let data = store.read_kind(id, Kind::Tree).await?
+    match object::entry_in(data, name, store.hash)? {
       Option::Some(entry) => if slash < 0 {
         Option::Some(entry)
       } else if !entry.is_folder() {
@@ -107,7 +107,7 @@ pub f entries(store: Store, id: Oid, path: bytes = b""): Task<Result<[Entry], Gi
 }
 
 // One of the modes that git writes now. Old trees have some others.
-f canonical(mode: i32): i32 = if mode & 0xf000 != 0x8000 {
+pub f canonical(mode: i32): i32 = if mode & 0xf000 != 0x8000 {
   mode
 } else if mode & 0x40 != 0 {
   object::EXECUTABLE

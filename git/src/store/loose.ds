@@ -56,22 +56,31 @@ pub f write(objects: string, id: Oid, kind: Kind, data: bytes): Task<Result<bool
 
 // The ids that start with `prefix`, which is in hex: all of them, if it's "".
 pub f matching(objects: string, prefix: string, hash: Hash): Task<Result<[Oid], GitError>> {
-  let folders = match io_if_there(file::list(objects).await)? {
-    Option::Some(names) => for name in names where name.length() == 2
-      && name.starts_with(prefix.slice(0, 2)) { name },
+  let folders = if prefix.length() >= 2 {
+    [prefix.slice(0, 2)]
+  } else {
+    match io_if_there(file::list(objects).await)? {
+      Option::Some(names) => for name in names where name.length() == 2
+        && name.starts_with(prefix) { name },
+      Option::None => [],
+    }
+  }
+  let none: [Oid] = []
+  for folder in folders |none| |found| for id in within(objects, folder, hash).await? where id
+    .hex()
+    .starts_with(prefix) |found| |found| found.push(id)
+}
+
+// Those in one of its folders, which has the first two digits of theirs as its name.
+pub f within(objects: string, folder: string, hash: Hash): Task<Result<[Oid], GitError>> {
+  let names = match io_if_there(file::list("${objects}/${folder}").await)? {
+    Option::Some(names) => names,
     Option::None => [],
   }
   let none: [Oid] = []
-  for folder in folders |none| |found| {
-    let names = match io_if_there(file::list("${objects}/${folder}").await)? {
-      Option::Some(names) => names,
-      Option::None => [],
-    }
-    for name in names where (folder + name).starts_with(prefix) |found| |found|
-      match Oid::parse(folder + name, hash) {
-        Option::Some(id) => found.push(id),
-        Option::None => found, // something else that's in the folder
-      }
+  for name in names |none| |found| match Oid::parse(folder + name, hash) {
+    Option::Some(id) => found.push(id),
+    Option::None => found, // something else that's in the folder
   }
 }
 
