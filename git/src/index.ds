@@ -118,15 +118,6 @@ impl Index {
       && entry.stage == 0
       && (entry.seen.modified.0 as i64) >= self.written / 1000000000i64
 
-  // As it has to be before it's written with other changes: once it is, it would be the later one, and
-  // files that are too new would no longer seem so.
-  f settled(self): Index = Index {
-    ...self,
-    entries: for entry in self.entries {
-      if self.is_too_new(entry) { doubted(entry) } else { entry }
-    },
-  }
-
   // The paths that have conflicts.
   f conflicts(self): [bytes] {
     let none: [bytes] = []
@@ -152,11 +143,92 @@ impl Index {
     ) |all| |all| all.set(folder, true)
     let files: Map<bytes, boolean> = [:]
     let files = for entry in added |files| |all| all.set(entry.path, true)
-    let kept = for entry in self.entries where !changes.has(entry.path)
-      && !folders.has(entry.path)
-      && !(files.length() > 0 && folders_of(entry.path).any(f(one) = files.has(one))) { entry }
-    Index { ...self, entries: merged(kept, added) }
+    let stays = f(entry: Entry) =
+      !changes.has(entry.path)
+        && !folders.has(entry.path)
+        && !(files.length() > 0 && folders_of(entry.path).any(f(one) = files.has(one)))
+    let sides = for entry in self.entries where entry.stage > 0 && !stays(entry) { entry }
+    Index {
+      ...self,
+      entries: merged(for entry in self.entries where stays(entry) { entry }, added),
+      resolved: with_resolved(self.resolved, sides, added),
+    }
   }
+}
+
+// `resolved` with those of `lost` that were part of a conflict which `added` has no more: so that it can be
+// brought back.
+f with_resolved(resolved: bytes, lost: [Entry], added: [Entry]): bytes {
+  let sides = for entry in lost where !added.any(f(one) = one.path == entry.path && one.stage > 0) {
+    entry
+  }
+  if sides.length() == 0 {
+    resolved
+  } else {
+    let all = for side in sides |known(resolved, side_width(sides))| |all| {
+      let old = match all.get(side.path) { Option::Some(old) => old, Option::None => [] }
+      let rest = for entry in old where entry.stage != side.stage { entry }
+      all.set(side.path, rest.push(side).sort_by(f(entry) = entry.stage))
+    }
+    for path in all.keys().sort() |b""| |out| {
+      let its = match all.get(path) { Option::Some(its) => its, Option::None => [] }
+      let modes = for stage in 1..=3 |b""| |out| {
+        let mode = match its.find(f(entry) = entry.stage == stage) {
+          Option::Some(entry) => entry.mode,
+          Option::None => 0,
+        }
+        out + octal(mode).to_bytes() + b"\0"
+      }
+      let ids = for entry in its |b""| |out| out + entry.id.raw
+      out + path + b"\0" + modes + ids
+    }
+  }
+}
+
+f side_width(sides: [Entry]): i32 = sides[0].id.raw.length()
+
+f octal(mode: i32): string = if mode < 8 { "${mode}" } else { octal(mode >> 3) + "${mode & 7}" }
+
+// The sides of each conflict in `resolved`, by path. For each it has the path, three modes in octal, and the
+// ids of those that aren't 0. If that's not how it is, there's nothing: it's only there as a help.
+f known(resolved: bytes, width: i32): Map<bytes, [Entry]> {
+  let none: Map<bytes, [Entry]> = [:]
+  let nothing: [Entry] = []
+  let read = while s.at >= 0 && s.at < resolved.length() |{ at: 0i32, all: none }| |s| {
+    let name_end = text::find(resolved, 0u8, s.at)
+    let path = if name_end < 0 { b"" } else { resolved.slice(s.at, name_end) }
+    let first = { at: name_end + 1, sides: nothing }
+    let modes = for stage in 1..=3 |first| |m| {
+      let end = if m.at <= 0 { -1 } else { text::find(resolved, 0u8, m.at) }
+      let mode = if end < 0 {
+        Option::None
+      } else {
+        text::number_in(resolved.slice(m.at, end), 8i64)
+      }
+      match mode {
+        Option::Some(mode) => {
+          at: end + 1,
+          sides: if mode == 0i64 {
+            m.sides
+          } else {
+            m.sides.push(Entry { path, mode: mode as i32, id: Oid { raw: b"" }, stage })
+          },
+        },
+        Option::None => { at: 0, sides: nothing },
+      }
+    }
+    let next = modes.at + modes.sides.length() * width
+    if modes.at <= 0 || next > resolved.length() {
+      { at: -1, all: none }
+    } else {
+      let its = for i in 0..modes.sides.length() {
+        let from = modes.at + i * width
+        Entry { ...modes.sides[i], id: Oid { raw: resolved.slice(from, from + width) } }
+      }
+      { at: next, all: s.all.set(path, its) }
+    }
+  }
+  read.all
 }
 
 // The folders that `path` is in: `a` and `a/b`, for `a/b/c`.

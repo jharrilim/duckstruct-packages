@@ -3,34 +3,42 @@ use attributes
 use attributes::{ Attributes }
 use convert
 use convert::{ Added }
-use error::{ GitError, io }
+use error::{ GitError, fail, io, need }
 use file
 use file::{ FileKind, Info }
+use fs
+use fs::{ Lock }
 use index
 use index::{ Entry, Index, Seen }
 use object
 use object::{ Kind }
-use oid::{ Oid }
+use oid::{ Hash, Oid }
 use pattern
 use refs
 use refs::{ Ref }
 use repository
 use repository::{ Repo }
+use time
 
 // What there is where an entry's file should be.
 pub struct Current {
-  mode: i32, // as an entry would have it: 0 if there's no file
+  mode: i32, // as an entry would have it: 0 if there's no file, and `ODD` if it's none that can be kept
   same: boolean, // whether it's what the entry says
   seen: Option<Seen>, // what the entry should say it was like, if that's all that's different
 }
 
 let AS_IT_WAS = Option::None
+let NONE_YET: [Current] = []
+let GONE = Current { mode: 0, same: false, seen: AS_IT_WAS }
+
+// What's there is a pipe, a socket or a device.
+pub let ODD = -1
 
 // How far to go by what the system says of a file: see `core.fileMode`, `core.symlinks`,
 // `core.trustctime` and `core.checkStat`.
-struct Trust { modes: boolean, links: boolean, changed: boolean, all: boolean, empty: Oid }
+pub struct Trust { modes: boolean, links: boolean, changed: boolean, all: boolean, empty: Oid }
 
-f trust(repo: Repo): Trust {
+pub f trust(repo: Repo): Trust {
   let config = repo.config
   Trust {
     modes: config.is_on("core.filemode", true),
@@ -50,10 +58,14 @@ pub f place(top: string, path: bytes): bytes =
 // The folder that `path` is in: "", or one that ends in `/`.
 pub f folder_of(path: bytes): bytes = path.slice(0, path.length() - pattern::name_of(path).length())
 
-// What there is for each of the index's entries, in order.
-pub f compare(repo: Repo, top: string, index: Index): Task<Result<[Current], GitError>> {
+// What there is for each of `entries`, which are some of the index's, or all, in order.
+pub f compare(
+  repo: Repo,
+  top: string,
+  index: Index,
+  entries: [Entry],
+): Task<Result<[Current], GitError>> {
   let trust = trust(repo)
-  let entries = index.entries
   let infos = infos_of(top, for entry in entries { entry.path }).await
   let quick = for i in 0..entries.length() { at_a_glance(trust, index, entries[i], infos[i]) }
   // What's left are the files that have to be read.
@@ -65,16 +77,24 @@ pub f compare(repo: Repo, top: string, index: Index): Task<Result<[Current], Git
   } else {
     attributes::read(repo, top, index, folders.keys()).await?
   }
-  for i in 0..entries.length() {
-    match quick[i] {
-      Option::Some(current) => current,
-      Option::None => match infos[i] {
-        Option::Some(info) =>
-          read_one(repo, top, trust, index, attributes, entries[i], info).await?,
-        Option::None => Current { mode: 0, same: false, seen: AS_IT_WAS },
-      },
-    }
+  let slow = for i in 0..entries.length() where quick[i] is Option::None
+    && infos[i] is Option::Some {
+    { entry: entries[i], info: infos[i] }
   }
+  let read = fs::each(
+    slow,
+    f(one: { entry: Entry, info: Option<Info> }) =
+      read_one(repo, top, trust, index, attributes, one.entry, one.info),
+  ).await?
+  let start = { all: NONE_YET, at: 0i32 }
+  (for i in 0..entries.length() |start| |s| match quick[i] {
+    Option::Some(current) => { ...s, all: s.all.push(current) },
+    Option::None => if infos[i] is Option::Some {
+      { all: s.all.push(read[s.at]), at: s.at + 1 }
+    } else {
+      { ...s, all: s.all.push(GONE) }
+    },
+  }).all
 }
 
 // What's at each of `paths`, unless that's nothing, or it's reached through a link.
@@ -116,7 +136,7 @@ pub f infos_of(top: string, paths: [bytes]): Task<[Option<Info>]> {
 }
 
 // The mode that a file has in the index: `old` is what it had, or 0.
-f mode_of(trust: Trust, info: Info, old: i32): i32 = match info.kind {
+pub f mode_of(trust: Trust, info: Info, old: i32): i32 = match info.kind {
   FileKind::Link => object::LINK,
   FileKind::Folder => object::SUBMODULE,
   FileKind::File => if old == object::LINK && !trust.links {
@@ -128,7 +148,7 @@ f mode_of(trust: Trust, info: Info, old: i32): i32 = match info.kind {
   } else {
     object::FILE
   },
-  FileKind::Other => 0,
+  FileKind::Other => ODD,
 }
 
 // Whether its owner may run a file with this mode, such as "755".
@@ -143,7 +163,7 @@ f at_a_glance(trust: Trust, index: Index, entry: Entry, info: Option<Info>): Opt
     Option::Some(Current { mode: entry.mode, same: true, seen: AS_IT_WAS })
   } else {
     match info {
-      Option::None => Option::Some(Current { mode: 0, same: false, seen: AS_IT_WAS }),
+      Option::None => Option::Some(GONE),
       Option::Some(info) => {
         let mode = mode_of(trust, info, entry.mode)
         if mode == object::SUBMODULE {
@@ -190,11 +210,12 @@ f read_one(
   index: Index,
   attributes: Attributes,
   entry: Entry,
-  info: Info,
+  there: Option<Info>,
 ): Task<Result<Current, GitError>> {
+  let info = need(there, GitError::NotFound { what: "`${entry.path.to_text_lossy()}`" })?
   let mode = mode_of(trust, info, entry.mode)
   if mode == object::SUBMODULE {
-    let id = submodule_head(top, entry.path).await?
+    let id = submodule_head(top, entry.path, repo.hash).await?
     match id {
       Option::Some(id) =>
         Current { mode, same: entry.mode == mode && entry.id == id, seen: AS_IT_WAS },
@@ -217,8 +238,9 @@ f read_one(
   }
 }
 
-// The commit that's checked out in the repository in the folder `path`, if there's one there.
-pub f submodule_head(top: string, path: bytes): Task<Result<Option<Oid>, GitError>> {
+// The commit that's checked out in the repository in the folder `path`, if there's one there. One whose ids are
+// of the other kind has none that an index with `ours` could hold.
+pub f submodule_head(top: string, path: bytes, ours: Hash): Task<Result<Option<Oid>, GitError>> {
   let whole = place(top, path)
   if !repository::is_nested(whole).await? {
     Option::None
@@ -226,7 +248,7 @@ pub f submodule_head(top: string, path: bytes): Task<Result<Option<Oid>, GitErro
     let folder = repository::folder_in(whole.to_text_lossy()).await?
     let hash = repository::hash_of(folder).await?
     match refs::open(folder, hash).resolve("HEAD").await? {
-      Option::Some(head) => Option::Some(head.id),
+      Option::Some(head) => if hash == ours { Option::Some(head.id) } else { Option::None },
       Option::None => Option::None,
     }
   }
@@ -300,9 +322,133 @@ pub f refreshed(index: Index, current: [Current]): Index {
   Index { ...index, entries }
 }
 
+// Takes the file `path` out of the working tree, and each folder it was in that has nothing else in it, but
+// for the one we're in. It's `false` if there was none. One that's reached through a link isn't ours to remove.
+// With `is_folder`, it's to be an empty folder, as a submodule that isn't checked out has.
+pub f remove(
+  repo: Repo,
+  top: string,
+  path: bytes,
+  is_folder: boolean = false,
+): Task<Result<boolean, GitError>> {
+  let there = (infos_of(top, [path]).await)[0]
+  match there {
+    Option::Some(info) => {
+      if info.kind is FileKind::Folder && !is_folder {
+        fail(GitError::Invalid { why: "'${path.to_text_lossy()}': Is a directory" })?
+      }
+      io(file::remove(place(top, path)).await)?
+    },
+    Option::None => false,
+  }
+  remove_empty(top, folder_of(path), repo.prefix.to_bytes()).await
+  there is Option::Some
+}
+
+// Takes away `folder` and those it's in, up to the first that has something in it, or is `ours`. (What's
+// there now may be no folder, or be reached through a link.)
+f remove_empty(top: string, folder: bytes, ours: bytes): Task<boolean> {
+  let name = folder.slice(0, folder.length() - 1)
+  let is_real = folder.length() > 0 && folder != ours && match (infos_of(top, [name]).await)[0] {
+    Option::Some(info) => info.kind is FileKind::Folder,
+    Option::None => false,
+  }
+  if !is_real || file::remove(place(top, name)).await is Result::Err {
+    true
+  } else {
+    remove_empty(top, folder_of(name), ours).await
+  }
+}
+
+// Whether a second has only just ended, or ends before an index that we start to write is there. (The clock
+// that files go by can be a little late.)
+pub f is_ending(): boolean {
+  let ms = (time::now() as i64) % 1000i64
+  ms < 20i64 || ms > 900i64
+}
+
+// `index` as it has to be to be written now, if we've read files since `from`, in milliseconds. A file that
+// was changed since then may have been changed again right after we read it. If that was in the same second, it
+// would seem to be as we read it once the index is from a later one. So this looks at those files again, and
+// doubts the ones that can't be told. If the second is just about to end, it waits for that.
+pub f sure(top: string, index: Index, from: number): Task<Index> {
+  let second = f(ms: number) = (ms / 1000) as i64
+  let last = second(time::now() - 20)
+  if is_ending() && index.entries.any(f(entry) = (entry.seen.modified.0 as i64) == last) {
+    time::sleep(140).await
+  }
+  let now = time::now()
+  let (first, over, next) = (second(from - 20), second(now - 20), second(now + 100))
+  let is_unsure = f(entry: Entry) =
+    entry.seen != index::NEVER
+      && (entry.seen.modified.0 as i64) >= first
+      && (entry.seen.modified.0 as i64) < next
+  let unsure = for entry in index.entries where is_unsure(entry) { entry }
+  if unsure.length() == 0 {
+    index
+  } else {
+    let infos = infos_of(top, for entry in unsure { entry.path }).await
+    let none: Map<bytes, boolean> = [:]
+    let doubted = for i in 0..unsure.length() |none| |all| {
+      let is_same = (unsure[i].seen.modified.0 as i64) < over && match infos[i] {
+        Option::Some(info) =>
+          index::seen(info) == unsure[i].seen
+            && info.modified_ns < ((now - 20) as i64) * 1000000i64,
+        Option::None => false,
+      }
+      if is_same { all } else { all.set(unsure[i].path, true) }
+    }
+    Index {
+      ...index,
+      entries: for entry in index.entries {
+        if doubted.has(entry.path) { index::doubted(entry) } else { entry }
+      },
+    }
+  }
+}
+
+// Does `work` on the index while no other program may change it, and writes what comes of it if that's
+// different. It gives what else `work` does.
+pub f change<T>(
+  repo: Repo,
+  top: string,
+  work: f(Index): Task<Result<(Index, T), GitError>>,
+): Task<Result<T, GitError>> = fs::locked(repo.index, f(lock: Lock): Task<Result<T, GitError>> {
+  let from = time::now()
+  let before = index::open(repo.index, repo.hash).await?
+  let (after, what) = work(before).await?
+  if after != before {
+    let settled = settled(repo, top, before, after).await?
+    let data =
+      index::write(sure(top, settled, from).await, repo.hash, summed=index::is_summed(repo.config))
+    lock.replace(data).await?
+  }
+  what
+}).await?
+
+// `after` as it has to be before it's written in place of `before`. Once it is, it's the later one, and then
+// files that were too new for `before` no longer seem so. This reads those, and doubts the ones that have changed.
+f settled(repo: Repo, top: string, before: Index, after: Index): Task<Result<Index, GitError>> {
+  let new = for entry in after.entries where before.is_too_new(entry)
+    && before.get(entry.path) == Option::Some(entry) { entry }
+  if new.length() == 0 {
+    after
+  } else {
+    let current = compare(repo, top, before, new).await?
+    let none: Map<bytes, Entry> = [:]
+    let now = for i in 0..new.length() |none| |all| all.set(new[i].path, match current[i].seen {
+      Option::Some(seen) => Entry { ...new[i], seen },
+      Option::None => if current[i].same { new[i] } else { index::doubted(new[i]) },
+    })
+    let entries = for entry in after.entries {
+      match now.get(entry.path) { Option::Some(entry) => entry, Option::None => entry }
+    }
+    Index { ...after, entries }
+  }
+}
+
 use config::{ Config }
 use fixture
-use oid::{ Hash }
 
 test "a file that's written over at once is read, even if it's empty now" {
   for check in ["default", "minimal"] {
@@ -318,7 +464,7 @@ test "a file that's written over at once is read, even if it's empty now" {
         entries: for entry in index.entries { index::doubted(entry) },
       }
       let are_same = f(index: Index) =
-        for current in compare(repo, made.path, index).await? { current.same }
+        for current in compare(repo, made.path, index, index.entries).await? { current.same }
       assert(are_same(index).await? == [true, true] && are_same(doubted).await? == [true, true])
       file::write(made.path + "/a", "").await?
       assert(are_same(index).await? == [false, true] && are_same(doubted).await? == [false, true])

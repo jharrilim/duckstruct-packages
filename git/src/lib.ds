@@ -13,12 +13,15 @@
 //                  what it needs
 // - format.ds      commits as `git log` shows them, with date.ds, mailmap.ds and notes.ds
 // - index.ds       what the next commit will hold; names.ds says which paths it may have
+// - add.ds         puts what's in the working tree in the index, remove.ds takes files out of both, and
+//                  move.ds moves them
 // - status.ds      what's different between a commit, the index and the working tree: worktree.ds compares
 //                  those two, untracked.ds finds what's there besides, and rename.ds what was moved
 // - pathspec.ds    the paths that commands are given; ignore.ds and attributes.ds what `.gitignore` and
 //                  `.gitattributes` say, with pattern.ds for theirs
 // - convert.ds     what git changes in a file as it adds it, and as it checks it out
 // - config.ds      settings
+use add
 use attributes
 use config
 use convert
@@ -33,6 +36,7 @@ use history::{ Choice, History }
 use ignore
 use index
 use mailmap
+use move
 use names
 use notes
 use object

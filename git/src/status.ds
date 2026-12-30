@@ -16,6 +16,7 @@ use rename::{ Side }
 use repository
 use repository::{ Repo }
 use revision
+use time
 use tree
 use untracked
 use untracked::{ Ignored, Others }
@@ -61,13 +62,15 @@ pub struct Status {
   rows: [Row], // by path
   others: Others,
   index: Index, // as it's to be written, if `fresher`
+  from: number, // when we began to read files, in milliseconds
   fresher: boolean, // whether files were found to be as the index says, but not as they were then
 }
 
 // `head` is the tree to compare the index with, or `None` if there are no commits yet.
 pub f find(repo: Repo, top: string, head: Option<Oid>, look: Look): Task<Result<Status, GitError>> {
+  let from = time::now()
   let index = index::open(repo.index, repo.hash).await?
-  let current = worktree::compare(repo, top, index).await?
+  let current = worktree::compare(repo, top, index, index.entries).await?
   let is_asked = f(entry: Entry) =
     look.paths.is_all() || matches(look.paths, entry.path, entry.mode)
   let none: [Entry] = []
@@ -94,6 +97,7 @@ pub f find(repo: Repo, top: string, head: Option<Oid>, look: Look): Task<Result<
     rows: joined(staged, changed),
     others,
     index: worktree::refreshed(index, current),
+    from,
     fresher: worktree::is_stale(index, current),
   }
 }
@@ -216,7 +220,13 @@ f changed(
 ): Task<Result<[Row], GitError>> {
   let none: [Row] = []
   let rows = for i in 0..index.entries.length() where is_asked(index.entries[i]) |none| |rows| {
-    let (entry, now) = (index.entries[i], current[i])
+    let entry = index.entries[i]
+    // (Git shows a pipe, or anything else that's odd, as a file.)
+    let now = if current[i].mode == worktree::ODD {
+      Current { ...current[i], mode: object::FILE }
+    } else {
+      current[i]
+    }
     let last = rows.length() - 1
     let start = Row {
       ...row(repo, entry.path),
@@ -295,7 +305,7 @@ f changed(
 }
 
 // What's different in the submodule at `entry`, if it's checked out.
-f inside(repo: Repo, top: string, entry: Entry, now: Current): Task<Result<Inside, GitError>> {
+pub f inside(repo: Repo, top: string, entry: Entry, now: Current): Task<Result<Inside, GitError>> {
   let place = worktree::place(top, entry.path).to_text_lossy()
   let folder = repository::folder_in(place).await?
   if folder == "" || !repository::is_nested(place.to_bytes()).await? {
@@ -354,15 +364,20 @@ f joined(staged: [Row], changed: [Row]): [Row] {
 }
 
 // Writes the index anew if what's in it of files is out of date, so that it's quicker the next time. It does
-// nothing if another program is changing it, or has.
-pub f save(repo: Repo, status: Status): Task<boolean> = if !status.fresher {
+// nothing if another program is changing it, or has, or if it would have to wait: see `worktree::sure`.
+pub f save(repo: Repo, top: string, status: Status): Task<boolean> = if !status.fresher
+  || worktree::is_ending() {
   false
 } else {
   let saved = fs::locked(repo.index, f(lock: Lock): Task<Result<boolean, GitError>> {
     match file::info(repo.index).await {
       Result::Ok(info) => if info.modified_ns == status.index.written {
         lock.replace(
-          index::write(status.index, repo.hash, summed=index::is_summed(repo.config)),
+          index::write(
+            worktree::sure(top, status.index, status.from).await,
+            repo.hash,
+            summed=index::is_summed(repo.config),
+          ),
         ).await?
       } else {
         false

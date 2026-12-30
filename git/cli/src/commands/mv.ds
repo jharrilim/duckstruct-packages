@@ -1,0 +1,114 @@
+use file
+use file::{ FileKind }
+use flags::{ FlagError, Flags }
+use git::error::{ GitError }
+use git::index
+use git::index::{ Index }
+use git::move
+use git::move::{ Checked, Move }
+use git::pathspec
+use git::worktree
+use os
+use root::src::args::{ Usage }
+use root::src::out
+use root::src::paths
+use root::src::setup::{ Setup }
+
+pub f flags(): Flags =
+  Flags::new("dgit mv", "Moves files and folders, in the index and the working tree.")
+    .switch("verbose", "v", "Say what it does")
+    .switch("dry-run", "n", "Only say what it would do")
+    .switch("force", "f", "Even if there's another file where one goes")
+    .switch("skip", "k", "Leave out those that can't be moved")
+    .positional("paths", "What to move, and then where to")
+
+pub f run(
+  setup: Setup,
+  args: [string],
+): Task<Result<i32, GitError | FlagError | ProcessError | Usage>> {
+  let given = flags().parse(args)?
+  let repo = setup.open().await?
+  let top = paths::top(repo)?
+  let named = given.rest()
+  if named.length() < 2 {
+    Result::Err(Usage { why: "it takes what to move, and then where to" })?
+  }
+  let (asking, skips) = (given.on("dry-run"), given.on("skip"))
+  let at = f(path: string) = pathspec::within(repo.prefix, path, top)?.to_bytes()
+  let sources = for path in named.slice(0, named.length() - 1) { without_slashes(at(path)?) }
+  let last = named[named.length() - 1]
+  // `mv folder new/` is fine, but `mv file new/` isn't if there's no such folder.
+  let is_renamed = sources.length() == 1 && is_folder(named[0]).await && !is_folder(last).await
+  let to = if is_renamed { without_slashes(at(last)?) } else { at(last)? }
+
+  let work = f(index: Index) {
+    let plan = move::plan(top, index, sources, to, given.on("force"), !skips).await?
+    let moves = (for one in plan {
+      match one {
+        Checked::Fine(move) => [move],
+        Checked::Wrong => [],
+      }
+    }).flatten()
+    let after = if asking { index } else { move::all(repo, top, index, moves, !skips).await? }
+    (after, { plan, moves })
+  }
+  let done = if asking {
+    (work(index::open(repo.index, repo.hash).await?).await?).1
+  } else {
+    worktree::change(repo, top, work).await?
+  }
+  let line = f(start: string, from: bytes, middle: string, to: bytes, end: string) =
+    start.to_bytes() + from + middle.to_bytes() + to + end.to_bytes()
+  let checks = for one in done.plan where asking |out::NOTHING| |out| match one {
+    Checked::Fine(move) =>
+      out.put(line("Checking rename of '", move.from, "' to '", move.to, "'\n"))?,
+    Checked::Wrong { from, to } =>
+      out.put(line("Checking rename of '", from, "' to '", to, "'\n"))?,
+  }
+  for move in done.moves where move.over && given.on("verbose") {
+    os::eprint("warning: overwriting '${move.to.to_text_lossy()}'")
+  }
+  let lines = for move in done.moves where asking || given.on("verbose") |checks| |out|
+    out.put(line("Renaming ", move.from, " to ", move.to, "\n"))?
+  lines.flush()?
+  0
+}
+
+f without_slashes(path: bytes): bytes {
+  let end = while i > 0 && path[i - 1] == 47u8 |path.length()| |i| i - 1
+  path.slice(0, end)
+}
+
+f is_folder(path: string): Task<boolean> = match file::info(path).await {
+  Result::Ok(info) => info.kind is FileKind::Folder,
+  Result::Err(_) => false,
+}
+
+use git::oid::{ Hash }
+use root::src::commands::add
+
+test "moves what git does" {
+  for args in [
+    ["same", "new"],
+    ["same", "src"],
+    ["src", "new"],
+    ["src", "new/"],
+    ["same", "new/"],
+    ["same", "none/x"],
+    ["same", "changed"],
+    ["-f", "same", "changed"],
+    ["src", "src/in"],
+    ["-k", "none", "same", "src"],
+    ["-n", "same", "new"],
+    ["same", "changed", "new"],
+    ["none", "new"],
+  ] {
+    // (Paths are from the folder we're in, so these are whole.)
+    add::compared(Hash::Sha1, ["mv"] + args, f(setup: Setup) {
+      let whole = for arg in args {
+        if arg.starts_with("-") { arg } else { setup.work_tree + "/" + arg }
+      }
+      run(setup, whole).await?
+    }).await?
+  }
+}

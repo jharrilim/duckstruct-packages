@@ -14,8 +14,9 @@ use repository::{ Repo }
 use text
 
 // What to do with files that are ignored: leave them out, list them too, or list them alone. `Matching`
-// lists them as the rules name them, not by a folder that holds nothing else.
-pub enum Ignored { Hidden, Shown, Matching, Only }
+// lists them as the rules name them, not by a folder that holds nothing else. `Named` lists only what the paths
+// name, or a folder that's in: that's what someone asked for in vain.
+pub enum Ignored { Hidden, Named, Shown, Matching, Only }
 
 pub struct Look {
   paths: Pathspec = pathspec::ALL,
@@ -65,12 +66,16 @@ pub f find(repo: Repo, top: string, index: Index, look: Look): Task<Result<Other
   let is_new = f(path: bytes) = index.stages(without_slash(path)).length() == 0
   let files = (for path in all.files where is_new(path) { path }).sort()
   Others {
-    files: if look.ignored is Ignored::Hidden || look.ignored is Ignored::Only {
+    files: if look.ignored is Ignored::Hidden
+      || look.ignored is Ignored::Named
+      || look.ignored is Ignored::Only {
       files
     } else {
       outermost(files)
     },
-    ignored: (for path in all.ignored where is_new(path) { path }).sort(),
+    ignored: (for path in all.ignored where look.ignored is Ignored::Named || is_new(path) {
+      path
+    }).sort(),
     closed: all.closed.sort(),
   }
 }
@@ -161,6 +166,9 @@ f one(
     s
   } else if is_out && look.ignored is Ignored::Hidden {
     State { ...s, most: larger(s.most, IGNORED) }
+  } else if is_out && look.ignored is Ignored::Named {
+    let ignored = if look.paths.names(path) { s.found.ignored.push(path) } else { s.found.ignored }
+    State { most: larger(s.most, IGNORED), found: Others { ...s.found, ignored } }
   } else if is_folder {
     inner(walk, path + b"/", rules, is_out, asking, s).await?
   } else if (kind is FileKind::File || kind is FileKind::Link) && look.paths.matches(path) {
@@ -182,7 +190,7 @@ f add(walk: Walk, path: bytes, what: i32, asking: boolean, s: State): State {
       Ignored::Only => Others { ...s.found, files: s.found.files.push(path) },
       Ignored::Shown | Ignored::Matching =>
         Others { ...s.found, ignored: s.found.ignored.push(path) },
-      Ignored::Hidden => s.found,
+      Ignored::Hidden | Ignored::Named => s.found,
     }
   } else if look is Ignored::Only {
     s.found
@@ -229,7 +237,9 @@ f inner(
     add(walk, path, IGNORED, asking, s)
   } else if is_out && (!is_hiding || is_matching) {
     add(walk, path, IGNORED, asking, s)
-  } else if !is_out && !is_hiding && look.ignored is Ignored::Hidden {
+  } else if !is_out
+    && !is_hiding
+    && (look.ignored is Ignored::Hidden || look.ignored is Ignored::Named) {
     add(walk, path, OTHER, asking, s)
   } else {
     // What's in it says what it is.

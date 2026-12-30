@@ -1,13 +1,16 @@
 // The program `dgit`: git's commands, over the library in the folder above.
 use args::{ Usage }
+use commands::add
 use commands::cat_file
 use commands::hash_object
 use commands::init
 use commands::log
 use commands::ls_files
 use commands::ls_tree
+use commands::mv
 use commands::rev_list
 use commands::rev_parse
+use commands::rm
 use commands::show_ref
 use commands::status
 use commands::write_tree
@@ -25,6 +28,9 @@ Usage: dgit [-C <folder>] [-c <name>=<value>] [--git-dir=<folder>] [--work-tree=
   hash-object   Gives the id a file has as an object, and can keep it
   cat-file      Shows an object, or what it is
   ls-tree       Lists what's in a tree
+  add           Puts what's in the working tree in the index
+  rm            Takes files out of the index and the working tree
+  mv            Moves files
   status        Shows what's changed, and what isn't in the repository
   ls-files      Lists the files in the index, or in the working tree
   write-tree    Makes a tree of what's in the index
@@ -51,12 +57,15 @@ f run(
     "--work-tree" => run(rest.slice(1), Setup { ...setup, work_tree: next }).await?,
     "--no-pager" | "-P" | "--no-replace-objects" => run(rest, setup).await?,
     "--no-optional-locks" => run(rest, Setup { ...setup, only_needed: true }).await?,
+    "add" => add::run(setup, rest).await?,
     "init" => init::run(setup, rest).await?,
     "hash-object" => hash_object::run(setup, rest).await?,
     "cat-file" => cat_file::run(setup, rest).await?,
     "ls-files" => ls_files::run(setup, rest).await?,
     "ls-tree" => ls_tree::run(setup, rest).await?,
     "status" => status::run(setup, rest).await?,
+    "rm" => rm::run(setup, rest).await?,
+    "mv" => mv::run(setup, rest).await?,
     "show-ref" => show_ref::run(setup, rest).await?,
     "rev-parse" => rev_parse::run(setup, rest).await?,
     "rev-list" => rev_list::run(setup, rest).await?,

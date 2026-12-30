@@ -4,6 +4,17 @@ use file
 use file::{ OpenMode }
 use path
 use random
+use time
+
+// What `work` gives for each of `all`, in order. It does several at once, as nearly all of the time goes to
+// waiting for files.
+pub f each<T, R>(all: [T], work: f(T): Task<Result<R, GitError>>): Task<Result<[R], GitError>> {
+  let done = for group in all.chunks(64) {
+    let tasks = for one in group { work(one) }
+    for result in tasks.await { result? }
+  }
+  done.flatten()
+}
 
 // Writes `data` to a new file and moves it to `to`, in place of what's there. The file has `mode`,
 // less the umask.
@@ -92,6 +103,19 @@ pub f real(path: string): Task<string> {
     }
   }
   if end.at == "" { "/" } else { end.at }
+}
+
+test "gives what comes of each in order" {
+  let double = f(number: i32): Task<Result<i32, GitError>> {
+    time::sleep(((number * 7) % 5) as f64).await
+    if number < 0 { Result::Err(GitError::NotFound { what: "it" })? }
+    number * 2
+  }
+  let all = for i in 0..150 { i }
+  assert(each(all, double).await? == for i in all { i * 2 })
+  let none: [i32] = []
+  assert(each(none, double).await? == none)
+  assert(each([1, -1, 2], double).await is Result::Err)
 }
 
 test "only one at a time can change a file" {

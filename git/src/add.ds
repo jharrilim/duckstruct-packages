@@ -1,0 +1,226 @@
+// Putting what's in the working tree in the index, as `git add` does.
+use attributes
+use error::{ GitError, fail }
+use file
+use file::{ FileKind, Info }
+use fs
+use index
+use index::{ Entry, Index }
+use names
+use object
+use object::{ Kind }
+use pathspec
+use pathspec::{ Pathspec }
+use repository::{ Repo }
+use status
+use text
+use untracked
+use untracked::{ Ignored, Others }
+use worktree
+
+pub struct Look {
+  paths: Pathspec = pathspec::ALL,
+  others: boolean = true, // add files that aren't in the index, too
+  gone: boolean = true, // take out those that are gone
+  forced: boolean = false, // even add what's ignored
+  promised: boolean = false, // only promise what isn't in the index: see `Entry.intended`
+  asking: boolean = false, // keep nothing in the repository, as it's only to find out
+}
+
+pub struct Change { path: bytes, is_gone: boolean }
+
+pub struct Added {
+  index: Index,
+  changes: [Change], // what was added or taken out: first of what the index had, then of the rest
+  ignored: [bytes], // what the paths name that isn't added, as it's ignored
+  nested: [bytes], // repositories of their own that were added, as submodules are
+  warnings: [string],
+}
+
+// What becomes of `index`. The objects it needs are kept, unless we're only asking.
+pub f find(repo: Repo, top: string, index: Index, look: Look): Task<Result<Added, GitError>> {
+  within_reach(top, index, look.paths).await?
+  let others = if look.others {
+    untracked::find(repo, top, index, untracked::Look {
+      paths: look.paths,
+      folded: false,
+      ignored: if look.forced { Ignored::Hidden } else { Ignored::Named },
+      standard: !look.forced,
+    }).await?
+  } else {
+    Others { files: [], ignored: [], closed: [] }
+  }
+  all_there(top, index, look.paths, others.files).await?
+
+  let entries = for entry in index.entries where status::matches(
+    look.paths,
+    entry.path,
+    entry.mode,
+  ) { entry }
+  let current = worktree::compare(repo, top, index, entries).await?
+  let none: [bytes] = []
+  let start = { gone: none, changed: none }
+  let known = for i in 0..entries.length() |start| |s| {
+    let entry = entries[i]
+    // (A conflict has more than one entry for its path.)
+    if current[i].same && entry.stage == 0 || i > 0 && entries[i - 1].path == entry.path {
+      s
+    } else if current[i].mode == 0 {
+      if entry.stage > 0 && !look.gone {
+        // Whether it's to be there or not is what the conflict is about.
+        fail(GitError::NotFound { what: "'${entry.path.to_text_lossy()}'" })?
+      }
+      { ...s, gone: s.gone.push(entry.path) }
+    } else {
+      { ...s, changed: s.changed.push(entry.path) }
+    }
+  }
+
+  let paths = known.changed + for path in others.files { untracked::without_slash(path) }
+  let made = kept(repo, top, index, paths, look).await?
+  let nothing: Map<bytes, [Entry]> = [:]
+  let gone = if look.gone { known.gone } else { [] }
+  let all = for path in gone |nothing| |all| all.set(path, [])
+  // (There's nothing to promise about what the index has.)
+  let is_there = f(one: Kept) = look.promised && index.get(one.entry.path) is Option::Some
+  let all = for one in made where !is_there(one) |all| |all| all.set(one.entry.path, [one.entry])
+  let is_other = f(one: Kept) = match index.get(one.entry.path) {
+    Option::Some(old) => old.id != one.entry.id || old.mode != one.entry.mode,
+    Option::None => true,
+  }
+  let taken = for path in gone { Change { path, is_gone: true } }
+  let put = for one in made where is_other(one) { Change { path: one.entry.path, is_gone: false } }
+  // Those that the index had come first, in its order.
+  let was_known = f(change: Change) = index.stages(change.path).length() > 0
+  let first = (taken + for one in put where was_known(one) { one }).sort_by(f(one) = one.path)
+  Added {
+    index: index.with(all),
+    changes: first + for one in put where !was_known(one) { one },
+    ignored: others.ignored,
+    nested: for path in others.files where path.ends_with(b"/") { untracked::without_slash(path) },
+    warnings: for one in made where one.warning != "" && !look.asking { one.warning },
+  }
+}
+
+// It's an error to name something that's reached through a link, or that's in a submodule.
+pub f within_reach(top: string, index: Index, paths: Pathspec): Task<Result<boolean, GitError>> {
+  let submodules = if paths.is_all() {
+    []
+  } else {
+    for entry in index.entries where entry.mode == object::SUBMODULE { entry.path }
+  }
+  for item in paths.items where !item.except {
+    for folder in index::folders_of(item.path) {
+      let is_link = match file::info(worktree::place(top, folder), follow_links=false).await {
+        Result::Ok(info) => info.kind is FileKind::Link,
+        Result::Err(_) => false,
+      }
+      if is_link {
+        fail(GitError::Invalid { why: "pathspec '${item.given}' is beyond a symbolic link" })?
+      }
+    }
+    for path in submodules where item.path.starts_with(path + b"/")
+      && item.path.length() > path.length() + 1 {
+      fail(GitError::Invalid {
+        why: "Pathspec '${item.given}' is in submodule '${path.to_text_lossy()}'",
+      })?
+    }
+  }
+  true
+}
+
+// It's an error if one of the paths is for nothing at all. For something that's ignored, it's another one.
+f all_there(
+  top: string,
+  index: Index,
+  paths: Pathspec,
+  others: [bytes],
+): Task<Result<boolean, GitError>> {
+  let all = others + for entry in index.entries {
+    if entry.mode == object::SUBMODULE { entry.path + b"/" } else { entry.path }
+  }
+  for item in paths.unused(all) where item.path.length() > 0 {
+    let is_there =
+      !item.any_case
+        && file::info(worktree::place(top, item.path), follow_links=false).await is Result::Ok
+    if !is_there {
+      fail(GitError::Invalid { why: "pathspec '${item.given}' did not match any files" })?
+    }
+  }
+  true
+}
+
+struct Kept { entry: Entry, warning: string }
+
+// An entry for each of `paths`, with what's in the working tree now.
+f kept(
+  repo: Repo,
+  top: string,
+  index: Index,
+  paths: [bytes],
+  look: Look,
+): Task<Result<[Kept], GitError>> {
+  let trust = worktree::trust(repo)
+  let attributes = if paths.length() == 0 || look.promised {
+    attributes::NONE
+  } else {
+    let folders: Map<bytes, boolean> = [:]
+    let folders = for path in paths |folders| |all| all.set(worktree::folder_of(path), true)
+    attributes::read(repo, top, index, folders.keys()).await?
+  }
+  let infos = worktree::infos_of(top, paths).await
+  let all = for i in 0..paths.length() { (paths[i], infos[i]) }
+  fs::each(all, f(one: (bytes, Option<Info>)): Task<Result<Kept, GitError>> {
+    let path = one.0
+    let shown = path.to_text_lossy()
+    if !names::is_safe(path) { fail(GitError::Invalid { why: "invalid path '${shown}'" })? }
+    match one.1 {
+      Option::None => Result::Err(GitError::NotFound { what: "'${shown}'" })?,
+      Option::Some(info) => {
+        let mode = worktree::mode_of(trust, info, mode_before(index, path))
+        if mode == worktree::ODD {
+          fail(GitError::Invalid {
+            why: "${shown}: can only add regular files, symbolic links or git-directories",
+          })?
+        }
+        let head = if mode == object::SUBMODULE {
+          worktree::submodule_head(top, path, repo.hash).await?
+        } else {
+          Option::None
+        }
+        if mode == object::SUBMODULE && head is Option::None {
+          fail(GitError::Invalid { why: "'${shown}/' does not have a commit checked out" })?
+        }
+        if look.promised {
+          let id = keep(repo, b"", look.asking).await?
+          Kept { entry: Entry { path, mode, id, intended: true }, warning: "" }
+        } else {
+          let seen = index::seen(info)
+          match head {
+            Option::Some(id) => Kept { entry: Entry { path, mode, id, seen }, warning: "" },
+            Option::None => {
+              let data = worktree::content(repo, top, index, attributes, path, info).await?
+              let id = keep(repo, data.data, look.asking).await?
+              Kept { entry: Entry { path, mode, id, seen }, warning: data.warning }
+            },
+          }
+        }
+      },
+    }
+  }).await?
+}
+
+f keep(repo: Repo, data: bytes, asking: boolean) = if asking {
+  object::id_of(repo.hash, Kind::Blob, data)
+} else {
+  repo.store.write(Kind::Blob, data).await?
+}
+
+// The mode that the index has for `path`, or 0. If it has a conflict, that's ours, or else what it was before.
+f mode_before(index: Index, path: bytes): i32 {
+  let stages = index.stages(path)
+  match stages.find(f(entry) = entry.stage == 2) {
+    Option::Some(entry) => entry.mode,
+    Option::None => if stages.length() > 0 { stages[0].mode } else { 0 },
+  }
+}

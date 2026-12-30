@@ -1,0 +1,156 @@
+use flags::{ FlagError, Flags }
+use git::error::{ GitError }
+use git::index
+use git::index::{ Entry, Index }
+use git::pathspec
+use git::pathspec::{ Item, Pathspec }
+use git::remove
+use git::remove::{ Look, Lost }
+use git::repository::{ Repo }
+use git::status
+use git::worktree
+use os
+use root::src::args::{ Usage }
+use root::src::out
+use root::src::paths
+use root::src::setup::{ Setup }
+
+pub f flags(): Flags =
+  Flags::new("dgit rm", "Takes files out of the index, and out of the working tree.")
+    .switch("dry-run", "n", "Only say what it would do")
+    .switch("quiet", "q", "Don't say what it does")
+    .switch("cached", "", "Only out of the index")
+    .switch("force", "f", "Even if that would lose changes")
+    .switch("recursive", "r", "Folders too, with all that's in them")
+    .switch("ignore-unmatch", "", "It's all right if a path is for nothing")
+    .positional("paths", "What to take out")
+
+pub f run(
+  setup: Setup,
+  args: [string],
+): Task<Result<i32, GitError | FlagError | ProcessError | Usage>> {
+  let given = flags().parse(args)?
+  let repo = setup.open().await?
+  let top = paths::top(repo)?
+  let named = given.rest()
+  if named.length() == 0 && repo.prefix == "" {
+    Result::Err(GitError::Invalid {
+      why: "No pathspec was given. Which files should I remove?",
+    })?
+  }
+  // (From a folder, it's that folder.)
+  let here = pathspec::read(["."], repo.prefix, top)?
+  let look = Look {
+    paths: if named.length() == 0 {
+      Pathspec { items: for item in here.items { Item { ...item, given: repo.prefix } } }
+    } else {
+      pathspec::read(named, repo.prefix, top, whole=true)?
+    },
+    folders: given.on("recursive"),
+    kept: given.on("cached"),
+    forced: given.on("force"),
+    any: given.on("ignore-unmatch"),
+  }
+  let work = f(index: Index) {
+    let entries = remove::find(index, look)?
+    let lost = if look.forced {
+      remove::NOTHING
+    } else {
+      remove::lost(repo, top, index, entries, status::head_tree(repo).await?, look).await?
+    }
+    let after = if lost != remove::NOTHING || given.on("dry-run") {
+      index
+    } else {
+      remove::remove(repo, top, index, entries, look).await?
+    }
+    (after, { entries, lost })
+  }
+  let done = if given.on("dry-run") {
+    (work(index::open(repo.index, repo.hash).await?).await?).1
+  } else {
+    worktree::change(repo, top, work).await?
+  }
+  if done.lost != remove::NOTHING {
+    say(repo, done.lost)
+    1
+  } else {
+    // (Each path once, though a conflict has more than one entry.)
+    let paths = (for entry in done.entries { entry.path }).distinct()
+    let lines = for path in paths where !given.on("quiet") |out::NOTHING| |out|
+      out.put(b"rm '" + path + b"'\n")?
+    lines.flush()?
+    0
+  }
+}
+
+// Why it did nothing.
+f say(repo: Repo, lost: Lost) {
+  let hints = repo.config.is_on("advice.rmhints", true)
+  let list = f(paths: [bytes], one: string, more: string, hint: string) {
+    if paths.length() > 0 {
+      let names = for path in paths { "\n    " + path.to_text_lossy() }
+      let what = if paths.length() == 1 { one } else { more }
+      os::eprint("error: ${what}${names.join("")}${if hints { "\n(${hint})" } else { "" }}")
+    }
+  }
+  list(
+    lost.both,
+    "the following file has staged content different from both the\nfile and the HEAD:",
+    "the following files have staged content different from both the\nfile and the HEAD:",
+    "use -f to force removal",
+  )
+  let hint = "use --cached to keep the file, or -f to force removal"
+  list(
+    lost.staged,
+    "the following file has changes staged in the index:",
+    "the following files have changes staged in the index:",
+    hint,
+  )
+  list(
+    lost.changed,
+    "the following file has local modifications:",
+    "the following files have local modifications:",
+    hint,
+  )
+}
+
+use file
+use git::fixture
+use git::oid::{ Hash }
+use root::src::commands::add
+
+test "takes out what git does, and loses nothing" {
+  for args in [
+    ["same"],
+    ["-r", "src"],
+    ["src"],
+    ["-r", "-f", "src"],
+    ["-r", "-f", "."],
+    ["--cached", "-r", "."],
+    ["-n", "same"],
+    ["-f", "none"],
+    ["-f", "--ignore-unmatch", "none"],
+    [":!src"],
+    [],
+  ] {
+    add::compared(Hash::Sha1, ["rm"] + args, f(setup: Setup) {
+      let done = run(setup, ["-q"] + args).await?
+      // (Here, git failing is an error.)
+      if done == 1 { Result::Err(Usage { why: "changes would be lost" })? } else { done }
+    }).await?
+  }
+}
+
+test "nothing that's reached through a link is removed" {
+  with let made = fixture::empty(Hash::Sha1).await? {
+    file::make_folder(made.path + "/a").await?
+    file::make_folder(made.path + "/b").await?
+    made.commit("One", "a/x", "x\n").await?
+    file::remove_all(made.path + "/a").await?
+    file::write(made.path + "/b/x", "x\n").await?
+    file::make_link("b", made.path + "/a").await?
+    let setup = Setup { repository: made.path + "/.git", work_tree: made.path }
+    assert(run(setup, ["-q", "-r", "-f", ":(top)*x"]).await? == 0)
+    assert(file::read(made.path + "/b/x").await? == "x\n" && file::exists(made.path + "/a").await)
+  }
+}

@@ -166,7 +166,7 @@ f shown(
     move_look: rename::Look { least: least(given.get("find-renames"))?, most: most(setting)? },
   }
   let all = status::find(repo, top, status::head_tree(repo).await?, look).await?
-  if !setup.only_needed { status::save(repo, all).await }
+  if !setup.only_needed { status::save(repo, top, all).await }
   for folder in all.others.closed {
     os::eprint("warning: could not open directory '${folder.to_text_lossy()}': Permission denied")
   }
@@ -491,9 +491,9 @@ f short_branch(show: Show): Result<Out, GitError | ProcessError> {
       } else {
         part(" [")
           + (if other.ahead > 0 { part("ahead ") + count(colors.local, other.ahead) } else { "" })
-          + (if other.ahead > 0 && other.behind > 0 { ", " } else { "" })
           + (if other.behind > 0 {
-            part("behind ") + count(colors.remote, other.behind)
+            part(if other.ahead > 0 { ", behind " } else { "behind " })
+              + count(colors.remote, other.behind)
           } else {
             ""
           })

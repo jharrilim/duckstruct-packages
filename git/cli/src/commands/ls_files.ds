@@ -128,9 +128,8 @@ pub f run(
   } else {
     for entry in chosen where is_out(repo, top, look, entry.path).await? { entry }
   }
-  let own = Index { ...index, entries: chosen }
   let current: [Current] = if deleted || modified {
-    worktree::compare(repo, top, own).await?
+    worktree::compare(repo, top, index, chosen).await?
   } else {
     []
   }
