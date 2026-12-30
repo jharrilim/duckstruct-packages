@@ -1,0 +1,357 @@
+use flags::{ FlagError, Flags, Parsed }
+use git::date
+use git::error::{ GitError }
+use git::oid::{ Oid }
+use git::refs
+use git::refspec::{ Refspec }
+use git::remote
+use git::remote::{ Fetched, Order, Outcome, Tags, Updated }
+use git::remote::address
+use git::repository::{ Repo }
+use os
+use root::src::args::{ Usage }
+use root::src::ask
+use root::src::heard
+use root::src::setup::{ Setup }
+
+pub f flags(): Flags =
+  Flags::new("dgit fetch", "Gets what another repository has that this one doesn't.")
+    .switch("all", "", "From every one that the settings name")
+    .switch("append", "a", "Add to FETCH_HEAD, instead of starting it again")
+    .option("depth", "", "", "Only so many commits back from each branch")
+    .option("deepen", "", "", "So many commits more than there are now")
+    .switch("unshallow", "", "All the commits that were left out before")
+    .switch("tags", "t", "All its tags, too")
+    .switch("no-tags", "n", "No tags, not even those of what's fetched")
+    .switch("prune", "p", "Remove our refs for those it doesn't have any more")
+    .switch("no-prune", "", "Leave them, whatever the settings say")
+    .switch("force", "f", "Have refs go to any commit, and not only on from where they are")
+    .switch("update-head-ok", "u", "Even the branch that's checked out")
+    .switch("dry-run", "", "Only say what would be done to refs")
+    .switch("no-write-fetch-head", "", "Leave FETCH_HEAD as it is")
+    .switch("quiet", "q", "Say nothing, unless it can't")
+    .switch("verbose", "v", "Say which refs were up to date, too")
+    .switch("progress", "", "Show what the server says, even without a terminal")
+    .switch("no-progress", "", "Don't show it")
+    .switch("no-recurse-submodules", "", "Not submodules. (They never are, so far)")
+    .positional("repository", "Its address, or what the settings call it")
+    .positional("refs", "What to fetch, as `main`, `main:theirs`, `tag v1.0` or an id")
+
+pub f run(
+  setup: Setup,
+  args: [string],
+): Task<Result<i32, GitError | FlagError | ProcessError | Usage>> {
+  let given = flags().parse(args)?
+  let named = given.rest()
+  let repo = setup.open().await?
+  let words = for arg in args { if arg.contains("://") { address::shown(arg) } else { arg } }
+  let why = (["fetch"] + words).join(" ")
+  let names = if given.on("all") {
+    if named.length() > 0 {
+      Result::Err(Usage { why: "fetch --all does not take a repository argument" })?
+    }
+    remote::names(repo.config)
+  } else if named.length() > 0 {
+    [named[0]]
+  } else {
+    [remote::usual(repo).await?]
+  }
+  let quiet = given.on("quiet")
+  let said = if given.on("no-progress") {
+    Option::None
+  } else {
+    heard::usual(quiet, given.on("progress"))
+  }
+  let specs = specs_in(for name in named.slice(1) where !name.starts_with("^") { name })?
+  let excluded = for name in named.slice(1) where name.starts_with("^") {
+    Refspec::parse(name.slice(1))
+  }
+  let depth = depth_in(repo, given)?
+  let begun = { repo, status: 0 }
+  let ended = for (i, name) in names.enumerate() |begun| |s| {
+    let from = remote::find(repo.config, name)
+    if named.length() == 0 && from.name == "" {
+      Result::Err(GitError::Invalid {
+        why: "No remote repository specified.  Please, specify either a URL or a\nremote name from which new revisions should be fetched.",
+      })?
+    }
+    if given.on("all") && !quiet { print("Fetching ${name}") }
+    let done = remote::fetch(
+      s.repo,
+      Order {
+        remote: from,
+        specs,
+        excluded,
+        tags: if given.on("tags") {
+          Option::Some(Tags::All)
+        } else if given.on("no-tags") {
+          Option::Some(Tags::None)
+        } else {
+          Option::None
+        },
+        depth,
+        forced: given.on("force"),
+        prunes: if given.on("prune") {
+          Option::Some(true)
+        } else if given.on("no-prune") {
+          Option::Some(false)
+        } else {
+          Option::None
+        },
+        only_tries: given.on("dry-run"),
+        notes: !given.on("no-write-fetch-head"),
+        adds: given.on("append") || i > 0,
+        changes_head: given.on("update-head-ok"),
+        why,
+      },
+      ask::at_terminal,
+      said,
+    ).await?
+    if !quiet { say(done, given.on("verbose")).await? }
+    let is_refused = done.refs.any(f(one) = one.outcome is Outcome::Refused)
+    { repo: done.repo, status: if is_refused { 1 } else { s.status } }
+  }
+  ended.status
+}
+
+// What to fetch: `tag` before a name is for a tag, to be the same here.
+f specs_in(names: [string]): Result<[Refspec], Usage | GitError> {
+  let none: [Refspec] = []
+  let done = for name in names |{ all: none, is_tag: false }| |s| if s.is_tag {
+    { all: s.all.push(Refspec::parse("refs/tags/${name}:refs/tags/${name}")), is_tag: false }
+  } else if name == "tag" {
+    { ...s, is_tag: true }
+  } else {
+    { ...s, all: s.all.push(Refspec::parse(name)) }
+  }
+  if done.is_tag { Result::Err(Usage { why: "you need to specify a tag name" })? }
+  for spec in done.all where !is_valid(spec.from) || !is_valid(spec.to) {
+    let to = if spec.to == "" { "" } else { ":${spec.to}" }
+    Result::Err(GitError::Invalid { why: "invalid refspec '${spec.from}${to}'" })?
+  }
+  done.all
+}
+
+// Whether `name`, one side of a refspec, could be that: part of a ref's name, with one `*` at most.
+f is_valid(name: string): boolean =
+  name == "" || name.split("*").length() <= 2 && refs::is_valid("refs/x/" + name.replace("*", "x"))
+
+// How much history, as the server is to be told. It's shared with `clone`.
+pub f depth_of(text: string): Result<[string], GitError> = if text == "" {
+  []
+} else {
+  match text.to_number() {
+    Option::Some(count) => if count >= 1 {
+      ["deepen ${count as i32}"]
+    } else {
+      Result::Err(no_depth(text))?
+    },
+    Option::None => Result::Err(no_depth(text))?,
+  }
+}
+
+f no_depth(text: string): GitError = GitError::Invalid {
+  why: "depth ${text} is not a positive number",
+}
+
+f depth_in(repo: Repo, given: Parsed): Result<[string], GitError> {
+  let (depth, more, all) = (given.get("depth"), given.get("deepen"), given.on("unshallow"))
+  if (if depth != "" { 1 } else { 0 })
+    + (if more != "" { 1 } else { 0 })
+    + (if all { 1 } else { 0 })
+    > 1 {
+    Result::Err(GitError::Invalid {
+      why: "only one of --depth, --deepen and --unshallow can be used",
+    })?
+  }
+  if all && repo.shallow.length() == 0 {
+    Result::Err(GitError::Invalid {
+      why: "--unshallow on a complete repository does not make sense",
+    })?
+  }
+  if all {
+    ["deepen 2147483647"]
+  } else if more != "" {
+    depth_of(more)? + ["deepen-relative"]
+  } else {
+    depth_of(depth)?
+  }
+}
+
+f short_name(name: string): string = match ["refs/heads/", "refs/tags/", "refs/remotes/"].find(
+  f(start) = name.starts_with(start),
+) {
+  Option::Some(start) => name.slice(start.length()),
+  Option::None => name,
+}
+
+// Says what became of each ref, as git does.
+f say(done: Fetched, verbose: boolean): Task<Result<boolean, GitError>> {
+  let none: [{ code: string, what: string, from: string, to: string, why: string }] = []
+  let lines = for one in done.refs where verbose || !(one.outcome is Outcome::Same) |none| |lines|
+    lines.push(line_for(done.repo, one).await?)
+  if lines.length() > 0 {
+    os::eprint("From ${done.address}")
+    let most = f(least: i32, all: [i32]) = for one in all |least| |most| if one > most {
+      one
+    } else {
+      most
+    }
+    // (One that's too long for a terminal's line isn't lined up with the others.)
+    let names = most(10, for line in lines where line.to != "FETCH_HEAD" {
+      let own = line.from.length()
+      if 25 + own + line.to.length() >= 80 { 0 } else { own }
+    })
+    let whats =
+      most(17, for line in lines { if line.what.contains("..") { line.what.length() } else { 0 } })
+    for line in lines {
+      let why = if line.why == "" { "" } else { "  (${line.why})" }
+      os::eprint(" ${line.code} ${line.what.pad_end(whats)} ${line.from.pad_end(names)} -> ${line.to}${why}")
+    }
+  }
+  true
+}
+
+f line_for(
+  repo: Repo,
+  one: Updated,
+): Task<Result<{ code: string, what: string, from: string, to: string, why: string }, GitError>> {
+  let (from, to) = (short_name(one.theirs), short_name(one.ours))
+  let kind = if one.theirs.starts_with("refs/tags/") {
+    "tag"
+  } else if one.theirs.starts_with("refs/heads/") {
+    "branch"
+  } else {
+    "ref"
+  }
+  let line = f(code: string, what: string, why: string) = { code, what, from, to, why }
+  match one.outcome {
+    Outcome::Same => line("=", "[up to date]", ""),
+    Outcome::New => line("*", "[new ${kind}]", ""),
+    Outcome::Forward => line(" ", between(repo, one, "..").await?, ""),
+    Outcome::Forced => if one.ours.starts_with("refs/tags/") {
+      line("t", "[tag update]", "")
+    } else {
+      line("+", between(repo, one, "...").await?, "forced update")
+    },
+    Outcome::Gone => { code: "-", what: "[deleted]", from: "(none)", to, why: "" },
+    Outcome::Noted => {
+      code: "*",
+      what: if one.theirs.starts_with("refs/remotes/") {
+        "remote-tracking branch"
+      } else if kind == "tag" {
+        "tag"
+      } else {
+        "branch"
+      },
+      from,
+      to: "FETCH_HEAD",
+      why: "",
+    },
+    Outcome::Refused { why } => line("!", "[rejected]", why),
+  }
+}
+
+f between(repo: Repo, one: Updated, dots: string): Task<Result<string, GitError>> {
+  let short = f(id: Oid): Task<Result<string, GitError>> = repo.store.short(id, repo.digits).await?
+  "${short(one.from).await?}${dots}${short(one.to).await?}"
+}
+
+use file
+use git::fixture
+use git::fixture::{ Fixture }
+use git::oid::{ Hash }
+use git::remote::served
+use git::remote::served::{ Manner, Served }
+
+test "fetches what git does, and notes it as git does" {
+  for hash in [Hash::Sha1, Hash::Sha256] {
+    with let from = fixture::history(hash).await? {
+      with let server = served::serve(from.path, Manner {}).await? {
+        with let ours = fixture::empty(hash).await? {
+          with let theirs = fixture::empty(hash).await? {
+            let address = server.address + "/.git"
+            let state = f(made: Fixture) {
+              let own = f(name: string) = match file::read("${made.path}/.git/${name}").await {
+                Result::Ok(text) => text,
+                Result::Err(_) => "none",
+              }
+              let refs = made.git(["for-each-ref"]).await?
+              let names = made.git(["for-each-ref", "--format=%(refname)", "refs/remotes/"]).await?
+              // (Who did it, and when, aren't the same.)
+              let logs = for name in names.trim().split("\n") {
+                (for line in own("logs/" + name).await.split("\n") {
+                  let end = line.index_of("\t")
+                  if end < 0 { line } else { line.slice(0, hash.width() * 4 + 1) + line.slice(end) }
+                }).join("\n")
+              }
+              let all = made.git(["rev-list", "--objects", "--all"]).await?.split("\n").length()
+              made.git(["fsck", "--strict", "--no-dangling"]).await?
+              "${refs}${own("FETCH_HEAD").await}${own("shallow").await}${logs.join("")}${all}"
+            }
+            for made in [ours, theirs] {
+              made.git(["remote", "add", "origin", address]).await?
+              made.git(["config", "user.name", "A Duck"]).await?
+              made.git(["config", "user.email", "duck@example.com"]).await?
+            }
+            let setup = Setup { repository: ours.path + "/.git", work_tree: ours.path }
+            let fetches = f(args: string) {
+              let args = args.replace("URL", address).split(" ")
+              let did = run(setup, ["-q"] + args).await
+              let status = match did { Result::Ok(status) => status, Result::Err(_) => 128 }
+              let git = theirs.git(["fetch", "-q"] + args).await
+              assert((status == 0) == (git is Result::Ok), args.join(" "))
+              assert(state(ours).await? == state(theirs).await?, args.join(" "))
+            }
+            fetches("--depth 1 URL main~2").await?
+            fetches("--depth 1 URL ${from.git(["rev-parse", "main~2"]).await?.trim()}").await?
+            fetches("--depth 1 origin main").await?
+            fetches("--deepen 2 origin main").await?
+            fetches("origin").await?
+            fetches("--unshallow origin").await?
+            fetches("--unshallow origin").await?
+            from.git(["checkout", "-q", "-f", "main"]).await?
+            from.commit("More", "more.txt", "more\n").await?
+            from.git(["tag", "-a", "-m", "v2", "v2.0"]).await?
+            from.git(["branch", "-f", "side", "main~4"]).await?
+            from.git(["branch", "-D", "topic/one"]).await?
+            fetches("origin main:mine tag light").await?
+            fetches("--dry-run").await?
+            fetches("--no-tags").await?
+            fetches("--prune origin").await?
+            from.git(["tag", "-f", "light", "main~1"]).await?
+            fetches("--tags").await?
+            fetches("--tags --force --append").await?
+            fetches("origin side:mine").await?
+            fetches("origin +side:mine ^refs/heads/main").await?
+            fetches("origin none").await?
+            fetches("--all --no-write-fetch-head").await?
+          }
+        }
+      }
+    }
+  }
+}
+
+test "says it as git does" {
+  let one = f(theirs: string, ours: string, outcome: Outcome) =
+    Updated { theirs, ours, from: Hash::Sha1.zero(), to: Hash::Sha1.zero(), outcome }
+  with let made = fixture::empty(Hash::Sha1).await? {
+    let repo = (Setup { repository: made.path + "/.git" }).open().await?
+    let said = f(updated: Updated): Task<Result<string, GitError>> {
+      let line = line_for(repo, updated).await?
+      [line.code, line.what, line.from, line.to, line.why].join("|")
+    }
+    let (main, tag) = ("refs/heads/main", "refs/tags/v1")
+    let here = "refs/remotes/origin/main"
+    assert(said(one(main, here, Outcome::New)).await? == "*|[new branch]|main|origin/main|")
+    assert(said(one(tag, tag, Outcome::New)).await? == "*|[new tag]|v1|v1|")
+    assert(said(one(tag, tag, Outcome::Forced)).await? == "t|[tag update]|v1|v1|")
+    assert(said(one("", here, Outcome::Gone)).await? == "-|[deleted]|(none)|origin/main|")
+    assert(said(one("HEAD", "", Outcome::Noted)).await? == "*|branch|HEAD|FETCH_HEAD|")
+    let refused = Outcome::Refused { why: "non-fast-forward" }
+    assert(
+      said(one(main, here, refused)).await? == "!|[rejected]|main|origin/main|non-fast-forward",
+    )
+  }
+}

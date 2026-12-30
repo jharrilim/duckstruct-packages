@@ -3,11 +3,14 @@ use args::{ Usage }
 use commands::add
 use commands::cat_file
 use commands::checkout
+use commands::clone
 use commands::commit_tree
+use commands::fetch
 use commands::hash_object
 use commands::init
 use commands::log
 use commands::ls_files
+use commands::ls_remote
 use commands::ls_tree
 use commands::mv
 use commands::rev_list
@@ -29,6 +32,9 @@ let HELP = "dgit - git, written in Duckstruct.
 Usage: dgit [-C <folder>] [-c <name>=<value>] [--git-dir=<folder>] [--work-tree=<folder>] <command>
 
   init          Makes a repository
+  clone         Makes one of what another has
+  fetch         Gets what another repository has that this one doesn't
+  ls-remote     Lists another repository's refs
   hash-object   Gives the id a file has as an object, and can keep it
   cat-file      Shows an object, or what it is
   ls-tree       Lists what's in a tree
@@ -65,6 +71,9 @@ f run(
     "--no-optional-locks" => run(rest, Setup { ...setup, only_needed: true }).await?,
     "add" => add::run(setup, rest).await?,
     "init" => init::run(setup, rest).await?,
+    "clone" => clone::run(setup, rest).await?,
+    "fetch" => fetch::run(setup, rest).await?,
+    "ls-remote" => ls_remote::run(setup, rest).await?,
     "checkout" => checkout::run(setup, rest).await?,
     "commit-tree" => commit_tree::run(setup, rest).await?,
     "hash-object" => hash_object::run(setup, rest).await?,

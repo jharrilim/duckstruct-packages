@@ -1,0 +1,34 @@
+// Asking whoever's at the terminal, even if what we read or print goes elsewhere.
+use os
+
+// (The shell reads it, as it can have the terminal not show what's typed, and be as it was after.)
+let SCRIPT = "
+exec 3>&1 </dev/tty >/dev/tty 2>/dev/null || exit 1
+if [ \"$2\" = secret ]; then
+  before=$(stty -g) || exit 1
+  trap 'stty \"$before\"' EXIT
+  trap 'exit 1' HUP INT TERM
+  stty -echo
+fi
+printf %s \"$1\"
+IFS= read -r line || exit 1
+[ \"$2\" = secret ] && echo
+printf %s \"$line\" >&3
+"
+
+// What's typed after `prompt`, or `None` if there's no terminal, or we were told not to ask.
+pub f at_terminal(prompt: string, is_secret: boolean): Task<Option<string>> {
+  let may = match os::env("GIT_TERMINAL_PROMPT") {
+    Option::Some(value) => !["0", "false", "no", "off"].contains(value.to_lowercase()),
+    Option::None => true,
+  }
+  if may {
+    let what = if is_secret { "secret" } else { "" }
+    match os::run("sh", ["-c", SCRIPT, "sh", prompt, what]).await {
+      Result::Ok(done) => if done.ok() { Option::Some(done.text()) } else { Option::None },
+      Result::Err(_) => Option::None,
+    }
+  } else {
+    Option::None
+  }
+}

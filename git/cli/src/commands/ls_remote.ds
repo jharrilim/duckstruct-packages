@@ -1,0 +1,102 @@
+use flags::{ FlagError, Flags }
+use git::error::{ GitError }
+use git::glob
+use git::remote
+use git::remote::address
+use git::remote::http
+use git::remote::protocol
+use os
+use root::src::args::{ Usage }
+use root::src::ask
+use root::src::out
+use root::src::setup::{ Setup }
+
+pub f flags(): Flags =
+  Flags::new("dgit ls-remote", "Lists the refs of another repository, and what they lead to.")
+    .switch("heads", "h", "Only branches")
+    .switch("branches", "b", "Only branches")
+    .switch("tags", "t", "Only tags")
+    .switch("refs", "", "Without HEAD, and what tags are of")
+    .switch("symref", "", "Say which ref HEAD leads to, too")
+    .switch("quiet", "q", "Don't say where from")
+    .switch("exit-code", "", "Exit with 2 if there are none")
+    .switch("get-url", "", "Only say its address, as the settings have it")
+    .positional("repository", "Its address, or what the settings call it. `origin`, if not given")
+    .positional("names", "Only refs that end so: `main`, `v1.*`")
+
+pub f run(
+  setup: Setup,
+  args: [string],
+): Task<Result<i32, GitError | FlagError | ProcessError | Usage>> {
+  let given = flags().parse(args)?
+  let named = given.rest()
+  let repo = setup.open_if_any().await?
+  let config = match repo {
+    Option::Some(repo) => repo.config,
+    Option::None => setup.config().await?,
+  }
+  let name = if named.length() > 0 {
+    named[0]
+  } else {
+    match repo {
+      Option::Some(repo) => remote::usual(repo).await?,
+      Option::None => "origin",
+    }
+  }
+  let from = remote::find(config, name)
+  if named.length() == 0 && from.name == "" {
+    Result::Err(GitError::Invalid { why: "No remote configured to list refs from." })?
+  }
+  if given.on("get-url") {
+    out::NOTHING.line(address::rewritten(config, from.address))?.flush()?
+    0
+  } else {
+    let link = http::open(config, from.name, from.address, ask::at_terminal).await?
+    let (heads, tags) = (given.on("heads") || given.on("branches"), given.on("tags"))
+    let kinds =
+      (if heads { ["refs/heads/"] } else { [] }) + (if tags { ["refs/tags/"] } else { [] })
+    let listing = protocol::list(link, kinds).await?
+    if named.length() == 0 && !given.on("quiet") { os::eprint("From ${link.address}") }
+    let globs = for text in named.slice(1) { glob::compile("*/${text}".to_bytes()) }
+    let is_wanted = f(name: string) =
+      (kinds.length() == 0 || kinds.any(f(start) = name.starts_with(start)))
+        && (globs.length() == 0 || globs.any(f(glob) = glob.matches("/${name}".to_bytes())))
+        && !(given.on("refs") && !name.starts_with("refs/"))
+    let lines = (for one in listing.refs {
+      let link = if given.on("symref") && one.leads_to != "" {
+        ["ref: ${one.leads_to}\t${one.name}"]
+      } else {
+        []
+      }
+      let own = if is_wanted(one.name) { link + ["${one.id}\t${one.name}"] } else { [] }
+      match one.peeled {
+        Option::Some(id) => if !given.on("refs") && is_wanted(one.name + "^{}") {
+          own.push("${id}\t${one.name}^{}")
+        } else {
+          own
+        },
+        Option::None => own,
+      }
+    }).flatten()
+    (for line in lines |out::NOTHING| |out| out.line(line)?).flush()?
+    if given.on("exit-code") && lines.length() == 0 { 2 } else { 0 }
+  }
+}
+
+use git::fixture
+use git::oid::{ Hash }
+use git::remote::served
+use git::remote::served::{ Manner, Served }
+
+test "fails if there's no such repository, or nothing in it that's asked for" {
+  with let made = fixture::history(Hash::Sha1).await? {
+    with let server = served::serve(made.path, Manner {}).await? {
+      let setup = Setup { repository: made.path + "/.git" }
+      let address = server.address + "/.git"
+      assert(run(setup, ["--exit-code", address, "none"]).await? == 2)
+      assert(run(setup, [address, "none"]).await? == 0)
+      assert(run(setup, [server.address + "/none"]).await is Result::Err)
+      assert(run(setup, []).await is Result::Err)
+    }
+  }
+}
