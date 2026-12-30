@@ -29,6 +29,19 @@ pub f stands_for_revisions(arg: string): boolean =
       "--exclude=",
     ].any(f(start) = arg.starts_with(start))
 
+// Whether of two switches that say the opposite, `--<name>` comes later than `--<other>` or `-<short>`, or is the only one.
+pub f is_last(args: [string], name: string, other: string, short: string = "\0"): boolean {
+  let flags = args.take_while(f(arg) = arg != "--")
+  for arg in flags |false| |is_it| if arg == "--${name}" {
+    true
+  } else if arg == "--${other}"
+    || arg.starts_with("-") && !arg.starts_with("--") && arg.contains(short) {
+    false
+  } else {
+    is_it
+  }
+}
+
 test "takes a count, and puts what stands for revisions among them" {
   assert(
     prepared(["-3", "main", "--not", "--all", "-x", "--", "-4", "--all"])

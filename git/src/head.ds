@@ -1,5 +1,5 @@
 // What's checked out, a branch or a commit alone, and going from one to another.
-use error::{ GitError, io, io_if_there }
+use error::{ GitError, io, io_if_there, need }
 use file
 use history
 use history::{ Choice, History }
@@ -14,7 +14,7 @@ use repository::{ Repo }
 use revision
 use text
 use walk
-use walk::{ Point, Route, Step }
+use walk::{ Point, Route, Source, Step }
 
 let BRANCHES = "refs/heads/"
 
@@ -97,6 +97,59 @@ pub f move(
     if to.branch == "" || alone { Target::Id(to.commit) } else { Target::Name(to.branch) }
   repo.refs.set("HEAD", target, to.commit, note).await?
 }
+
+// Has the branch that HEAD is on, or HEAD alone if it's on none, go to `to`. `why` is for its log. It's an error if it
+// isn't where `from` says any more.
+pub f advance(repo: Repo, from: Head, to: Oid, why: string): Task<Result<boolean, GitError>> {
+  let name = if from.branch == "" { "HEAD" } else { from.branch }
+  let note = Note {
+    by: person::find(repo.config, Role::Committer, strict=false)?,
+    why,
+    begins: refs::is_logged(repo.config, name),
+  }
+  if from.branch == "" {
+    repo.refs.set("HEAD", Target::Id(to), to, note).await?
+  } else {
+    repo.refs.update(from.branch, from.commit, to, note).await?
+  }
+}
+
+// What the next commit is to end, if something is under way: a merge has more parents, and a pick is of another commit.
+pub enum Under { Nothing, Merge, Pick }
+
+pub f under(repo: Repo): Task<Under> = if file::exists(repo.folder + "/MERGE_HEAD").await {
+  Under::Merge
+} else if file::exists(repo.folder + "/CHERRY_PICK_HEAD").await {
+  Under::Pick
+} else {
+  Under::Nothing
+}
+
+// The commits being merged, as their ids are written: one may be a tag's.
+pub f merged(repo: Repo): Task<Result<[Oid], GitError>> =
+  match io_if_there(file::read_bytes(repo.folder + "/MERGE_HEAD").await)? {
+    Option::Some(data) => for line in text::lines(data) where line.length() > 0 {
+      need(Oid::read(text::trimmed(line), repo.hash), GitError::Damaged {
+        what: "MERGE_HEAD",
+        why: "a line has no id",
+      })?
+    },
+    Option::None => [],
+  }
+
+// Those of `ids` that no other one leads to.
+pub f best(repo: Repo, ids: [Oid]): Task<Result<[Oid], GitError>> {
+  let ids = ids.distinct()
+  let source = revision::source_of(repo)
+  for id in ids where !led_to(source, id, ids).await? { id }
+}
+
+f led_to(
+  source: Source,
+  id: Oid,
+  by: [Oid],
+): Task<Result<boolean, GitError>> = for other in by |false| |found|
+  found || other != id && walk::is_ancestor(source, id, other).await?
 
 // The working tree, other than ours, that has `branch` checked out. Two shouldn't have the same one.
 pub f elsewhere(repo: Repo, branch: string): Task<Result<Option<string>, GitError>> {

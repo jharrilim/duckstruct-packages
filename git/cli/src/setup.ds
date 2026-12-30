@@ -65,6 +65,29 @@ impl Setup {
     Setup { ...self, settings }
   }
 
+  // What programs that we run, such as hooks, are to have in their environment, for git to work on the same.
+  f env(self): Result<Map<string, string>, GitError> {
+    let nothing: Map<string, string> = [:]
+    let place = f(all: Map<string, string>, name: string, path: string) = if path == "" {
+      all
+    } else {
+      all.set(name, io(os::absolute(path))?)
+    }
+    let start = place(place(nothing, "GIT_DIR", self.repository)?, "GIT_WORK_TREE", self.work_tree)?
+    let all = self.settings.all
+    let start = if all.length() == 0 {
+      start
+    } else {
+      start.set("GIT_CONFIG_COUNT", "${all.length()}")
+    }
+    for i in 0..all.length() |start| |env| env
+      .set("GIT_CONFIG_KEY_${i}", all[i].name)
+      .set(
+        "GIT_CONFIG_VALUE_${i}",
+        match all[i].value { Option::Some(value) => value, Option::None => "true" },
+      )
+  }
+
   // The settings that aren't a repository's.
   f config(self): Task<Result<Config, GitError>> = config::of_user().await?.with(self.settings)
 

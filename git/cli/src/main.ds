@@ -4,6 +4,7 @@ use commands::add
 use commands::cat_file
 use commands::checkout
 use commands::clone
+use commands::commit
 use commands::commit_tree
 use commands::diff
 use commands::fetch
@@ -21,6 +22,7 @@ use commands::show
 use commands::show_ref
 use commands::status
 use commands::write_tree
+use editor
 use flags::{ FlagError }
 use git::error::{ GitError, io }
 use git::fs
@@ -44,6 +46,7 @@ Usage: dgit [-C <folder>] [-c <name>=<value>] [--git-dir=<folder>] [--work-tree=
   rm            Takes files out of the index and the working tree
   mv            Moves files
   status        Shows what's changed, and what isn't in the repository
+  commit        Makes a commit of what's in the index, or of files as they are
   diff          Shows how files differ between commits, the index and the working tree
   show          Shows a commit and what it changed, or a tag, tree or file
   checkout      Goes to another branch or commit
@@ -79,6 +82,7 @@ f run(
     "fetch" => fetch::run(setup, rest).await?,
     "ls-remote" => ls_remote::run(setup, rest).await?,
     "checkout" => checkout::run(setup, rest).await?,
+    "commit" => commit::run(setup, rest).await?,
     "commit-tree" => commit_tree::run(setup, rest).await?,
     "hash-object" => hash_object::run(setup, rest).await?,
     "cat-file" => cat_file::run(setup, rest).await?,
@@ -113,9 +117,11 @@ f started(): Task<Result<i32, GitError | FlagError | ProcessError | Usage>> =
 
 // Told to stop, it leaves nothing locked.
 for (signal, number) in [(Signal::Hup, 1), (Signal::Int, 2), (Signal::Term, 15)] {
-  os::on_signal(signal, f(_: Signal) {
-    fs::let_go().await
-    os::exit(128 + number)
+  os::on_signal(signal, f(signal: Signal) {
+    if !(signal is Signal::Int && editor::is_open()) {
+      fs::let_go().await
+      os::exit(128 + number)
+    }
   })
 }
 

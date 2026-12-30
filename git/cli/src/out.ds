@@ -1,15 +1,20 @@
 // What the program prints, gathered up so it's written in a few large pieces.
 use os
 
-pub struct Out { held: bytes }
+pub struct Out {
+  held: bytes,
+  is_kept: boolean = false, // whether to hold all of it until it's asked for
+}
 
 pub let NOTHING = Out { held: b"" }
+
+pub let KEPT = Out { held: b"", is_kept: true }
 
 impl Out {
   f put(self, data: bytes): Result<Out, ProcessError> {
     let held = self.held + data
-    if held.length() < 65536 {
-      Out { held }
+    if self.is_kept || held.length() < 65536 {
+      Out { ...self, held }
     } else {
       os::stdout().write_bytes(held)?
       NOTHING

@@ -72,6 +72,45 @@ pub f find(config: Config, role: Role, strict: boolean = true): Result<Person, G
   }
 }
 
+// Who's the author of a commit that's made of another one, which `from` wrote, or that's said to be by `who`, a name and an
+// email, or from `when`, a time and minutes from UTC. What isn't said is as `find` has it.
+pub f author(
+  config: Config,
+  from: Option<Person>,
+  who: Option<(string, string)>,
+  when: Option<(i64, i32)>,
+): Result<Person, GitError> {
+  let own = match from {
+    Option::Some(from) => from,
+    // (If we're told who, it doesn't matter that nobody else is known.)
+    Option::None => find(config, Role::Author, strict=who is Option::None)?,
+  }
+  let named = match who {
+    Option::Some((name, email)) =>
+      Person { ...own, name: cleaned(name).to_bytes(), email: cleaned(email).to_bytes() },
+    Option::None => own,
+  }
+  if named.name.length() == 0 {
+    fail(GitError::Invalid {
+      why: "empty ident name (for <${named.email.to_text_lossy()}>) not allowed",
+    })?
+  }
+  match when {
+    Option::Some((time, offset)) =>
+      Person { ...named, time, offset, zone: date::zone(offset).to_bytes() },
+    Option::None => named,
+  }
+}
+
+// Whether we've been told who's making commits, and it isn't only guessed from this machine's names.
+pub f is_given(config: Config): boolean {
+  let is_said = f(name: string) =
+    os::env("GIT_COMMITTER_${name.to_uppercase()}") is Option::Some
+      || config.get("committer.${name}") is Option::Some
+      || config.get("user.${name}") is Option::Some
+  is_said("name") && (is_said("email") || os::env("EMAIL") is Option::Some)
+}
+
 // Without what would end a name or an email, or what makes no sense at either end of one.
 f cleaned(name: string): string {
   let odd = f(char: string) = char <= " " || ",:;<>\"\\'".contains(char)

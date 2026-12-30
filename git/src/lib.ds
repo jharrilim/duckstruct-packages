@@ -54,10 +54,12 @@ use glob
 use head
 use history
 use history::{ Choice, History }
+use hooks
 use ignore
 use index
 use index::{ Index }
 use mailmap
+use message
 use move
 use names
 use notes

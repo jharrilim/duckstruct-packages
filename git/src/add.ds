@@ -9,11 +9,13 @@ use index::{ Entry, Index }
 use names
 use object
 use object::{ Kind }
+use oid::{ Oid }
 use pathspec
 use pathspec::{ Pathspec }
 use repository::{ Repo }
 use status
 use text
+use tree
 use untracked
 use untracked::{ Ignored, Others }
 use worktree
@@ -24,6 +26,7 @@ pub struct Look {
   gone: boolean = true, // take out those that are gone
   forced: boolean = false, // even add what's ignored
   promised: boolean = false, // only promise what isn't in the index: see `Entry.intended`
+  any: boolean = false, // let the paths be for nothing at all
   asking: boolean = false, // keep nothing in the repository, as it's only to find out
 }
 
@@ -50,7 +53,7 @@ pub f find(repo: Repo, top: string, index: Index, look: Look): Task<Result<Added
   } else {
     Others { files: [], ignored: [], closed: [] }
   }
-  all_there(top, index, look.paths, others.files).await?
+  if !look.any { all_there(top, index, look.paths, others.files).await? }
 
   let entries = for entry in index.entries where status::matches(
     look.paths,
@@ -99,6 +102,55 @@ pub f find(repo: Repo, top: string, index: Index, look: Look): Task<Result<Added
     ignored: others.ignored,
     nested: for path in others.files where path.ends_with(b"/") { untracked::without_slash(path) },
     warnings: for one in made where one.warning != "" && !look.asking { one.warning },
+  }
+}
+
+// What to commit if it's only to have the files `paths` as they are in the working tree, and the rest as in the tree
+// `head`, or as in none. `after` is what the index is to have then, `index` being what's there. `missing` has what's in
+// neither, as it was given.
+pub struct Partial { index: Index, after: Index, missing: [string] }
+
+pub f only(
+  repo: Repo,
+  top: string,
+  index: Index,
+  head: Option<Oid>,
+  paths: Pathspec,
+): Task<Result<Partial, GitError>> {
+  let old = match head {
+    Option::Some(id) => tree::entries(repo.store, id).await?,
+    Option::None => [],
+  }
+  let is_meant = f(entry: Entry) = status::matches(paths, entry.path, entry.mode)
+  let name = f(entry: Entry) =
+    if entry.mode == object::SUBMODULE { entry.path + b"/" } else { entry.path }
+  let missing = for item in paths.unused(for entry in index.entries + old { name(entry) }) {
+    item.given
+  }
+  if missing.length() > 0 {
+    Partial { index, after: index, missing }
+  } else {
+    let nothing: Map<bytes, [Entry]> = [:]
+    let back = for entry in old where is_meant(entry)
+      && index.stages(entry.path).length() == 0 |nothing| |all| all.set(entry.path, [entry])
+    let after = find(repo, top, index.with(back), Look { paths, others: false }).await?.index
+    let now = for entry in after.entries where is_meant(entry) { entry }
+    let rest = for entry in old where !is_meant(entry) {
+      // (What's known of the file is, too, so that nobody has to read it again.)
+      match after.get(entry.path) {
+        Option::Some(own) => if own.id == entry.id && own.mode == entry.mode { own } else { entry },
+        Option::None => entry,
+      }
+    }
+    Partial {
+      index: Index {
+        ...index::EMPTY,
+        version: after.version,
+        entries: (now + rest).sort_by(f(entry) = entry.path),
+      },
+      after,
+      missing: [],
+    }
   }
 }
 

@@ -1,0 +1,1040 @@
+use file
+use flags::{ FlagError, Flags, Parsed }
+use git::add
+use git::commit
+use git::commit::{ New }
+use git::date
+use git::diff
+use git::diff::{ Source }
+use git::diff::show::{ Manner }
+use git::diff::stat
+use git::error::{ GitError, fail, io, io_if_there }
+use git::format
+use git::fs
+use git::fs::{ Lock }
+use git::head
+use git::head::{ Head, Under }
+use git::hooks
+use git::index
+use git::index::{ Index }
+use git::message
+use git::message::{ Cleanup }
+use git::object
+use git::object::{ Commit, Header, Kind, Person }
+use git::oid::{ Oid }
+use git::pathspec
+use git::person
+use git::person::{ Role }
+use git::repository::{ Repo }
+use git::revision
+use git::text
+use git::tree
+use git::worktree
+use os
+use root::src::args
+use root::src::args::{ Usage }
+use root::src::commands::diff::{ text_of }
+use root::src::commands::log
+use root::src::commands::status
+use root::src::commands::status::{ Telling }
+use root::src::editor
+use root::src::out
+use root::src::paths
+use root::src::setup::{ Setup }
+use time
+
+// For a flag that wasn't given. (No argument can have one.)
+let NOT_GIVEN = "\0"
+
+pub f flags(): Flags =
+  Flags::new("dgit commit", "Makes a commit of what's in the index, and has the branch go to it.")
+    .many("message", "m", "A paragraph of its message. Without one, you write it in your editor")
+    .option("file", "F", "", "A file to read the message from, or `-` for stdin")
+    .switch("all", "a", "Put what's changed, or gone, in the index first")
+    .switch("include", "i", "Put the files that are named in the index first")
+    .switch(
+      "only",
+      "o",
+      "Only those, whatever else is in the index, which it does unless told otherwise",
+    )
+    .switch("amend", "", "In place of the last one")
+    .switch("edit", "e", "Look over the message in your editor")
+    .switch("no-edit", "", "Don't")
+    .option("reuse-message", "C", "", "Take the message, the author and the date of this commit")
+    .option("reedit-message", "c", "", "The same, but look over the message")
+    .option("fixup", "", "", "Have `rebase --autosquash` add it to this commit")
+    .option("squash", "", "", "The same, but with its message")
+    .switch("reset-author", "", "It's yours, and from now, with -C, -c or --amend")
+    .option("author", "", "", "Who wrote it, as `A Duck <duck@example.com>`")
+    .option("date", "", "", "When it was written")
+    .switch("signoff", "s", "Add a `Signed-off-by` with your name")
+    .switch("no-signoff", "", "Don't")
+    .switch("no-verify", "n", "Don't run the hooks `pre-commit` and `commit-msg`")
+    .switch("verify", "", "Do")
+    .switch("allow-empty", "", "Even if it changes nothing")
+    .switch("allow-empty-message", "", "Even without a message")
+    .option(
+      "cleanup",
+      "",
+      "",
+      "What to take out of the message: strip, whitespace, verbatim, scissors or default",
+    )
+    .option("template", "t", "", "A file to start the message with")
+    .switch("status", "", "Show what's changed below the message, in your editor")
+    .switch("no-status", "", "Don't")
+    .switch("verbose", "v", "Show the diff there too. Twice, also of what's not in the index")
+    .switch("quiet", "q", "Say nothing after it")
+    .switch("dry-run", "", "Only show what it'd commit")
+    .switch("short", "", "The same, with a line for each file")
+    .switch("branch", "", "The branch too, with --short")
+    .optional("porcelain", "", "", "v1", "The same, for programs")
+    .switch("long", "", "The same, with words")
+    .switch("zero", "z", "End each with a 0 byte")
+    .optional("untracked-files", "u", "", "all", "Which new files to show: no, normal or all")
+    .switch("no-post-rewrite", "", "Don't run the hook `post-rewrite`")
+    .switch("no-gpg-sign", "", "Don't sign it, which it can't")
+    .positional("paths", "The files to commit")
+
+let EMPTY_AMEND = "You asked to amend the most recent commit, but doing so would make
+it empty. You can repeat your command with --allow-empty, or you can
+remove the commit entirely with \"git reset HEAD^\"."
+
+let GUESSED = "Your name and email address were configured automatically based
+on your username and hostname. Please check that they are accurate.
+You can suppress this message by setting them explicitly. Run the
+following command and follow the instructions in your editor to edit
+your configuration file:
+
+    git config --global --edit
+
+After doing this, you may fix the identity used for this commit with:
+
+    git commit --amend --reset-author
+
+"
+
+struct Order {
+  quiet: boolean,
+  verbose: i32,
+  amends: boolean,
+  all: boolean,
+  adds: boolean, // the files that are named, to what's in the index
+  from: string, // another commit, for its message
+  is_edited: boolean,
+  checks: boolean, // whether hooks may stop it
+  is_new: boolean, // whether the author and date of another don't count
+  may_be_empty: boolean,
+  may_say_nothing: boolean,
+  cleanup: Cleanup,
+  template: string,
+  has_status: boolean,
+  shows: [string], // for `dgit status`, if it's only to show that
+  signs: boolean,
+}
+
+pub f run(
+  setup: Setup,
+  args: [string],
+): Task<Result<i32, GitError | FlagError | ProcessError | Usage>> {
+  let given = flags().parse(args)?
+  let repo = setup.open().await?
+  let top = paths::top(repo)?
+  let who = said_author(setup, given).await?
+  let head = head::find(repo).await?
+  let under = head::under(repo).await
+  let order = order_of(repo, top, given, head, under, args::is_last(args, "no-edit", "edit", "e"))?
+  let named = given.rest()
+  if !order.all && named.length() == 0 {
+    let (clashes, _) = worktree::change(repo, top, f(index: Index) {
+      let current = worktree::compare(repo, top, index, index.entries).await?
+      (worktree::refreshed(index, current), (index.conflicts(), true))
+    }).await?
+    refuse(clashes)?
+    make(setup, repo, repo.index, Option::None, head, under, order, given, who).await?
+  } else {
+    fs::locked(repo.index, f(lock: Lock) {
+      let from = time::now()
+      let before = index::open(repo.index, repo.hash).await?
+      let paths = pathspec::read(named, repo.prefix, top, whole=true)?
+      if order.all || order.adds {
+        let after =
+          add::find(repo, top, before, add::Look { paths, others: false, any: true }).await?.index
+        refuse(after.conflicts())?
+        lock.fill(worktree::written(repo, top, before, after, from).await?).await?
+        let own = repo.index + ".lock"
+        make(setup, repo, own, Option::Some(lock), head, under, order, given, who).await?
+      } else {
+        let what = match under { Under::Merge => "merge", Under::Pick => "cherry-pick", _ => "" }
+        if what != "" {
+          fail(GitError::Invalid { why: "cannot do a partial commit during a ${what}." })?
+        }
+        let old = match head.commit {
+          Option::Some(id) => revision::peel(repo.store, id, Option::Some(Kind::Tree)).await?,
+          Option::None => Option::None,
+        }
+        let part = add::only(repo, top, before, old, paths).await?
+        for one in part.missing {
+          os::eprint("error: pathspec '${one}' did not match any file(s) known to git")
+        }
+        if part.missing.length() > 0 {
+          1
+        } else {
+          lock.fill(worktree::written(repo, top, before, part.after, from).await?).await?
+          let own = "${repo.folder}/next-index-${os::pid()}.lock"
+          fs::ours(own)
+          let data = worktree::written(repo, top, index::EMPTY, part.index, from).await?
+          io(file::write_bytes(own, data).await)?
+          let done =
+            make(setup, repo, own, Option::Some(lock), head, under, order, given, who).await
+          let _ = file::remove(own).await
+          fs::not_ours(own)
+          done?
+        }
+      }
+    }).await?
+  }
+}
+
+// It's an error if there are conflicts.
+f refuse(clashes: [bytes]): Result<boolean, GitError | ProcessError> {
+  if clashes.length() > 0 {
+    for path in clashes { os::stdout().write_bytes(b"U\t" + path + b"\n")? }
+    os::eprint("error: Committing is not possible because you have unmerged files.")
+    os::eprint("hint: Fix them up in the work tree, and then use 'git add/rm <file>'")
+    os::eprint("hint: as appropriate to mark resolution and make a commit.")
+    fail(GitError::Invalid { why: "Exiting because of an unresolved conflict." })?
+  }
+  true
+}
+
+f order_of(
+  repo: Repo,
+  top: string,
+  given: Parsed,
+  head: Head,
+  under: Under,
+  is_not_edited: boolean,
+): Result<Order, GitError> {
+  let wrong = f(why: string) = fail(GitError::Invalid { why })
+  let both = f(names: [(string, boolean)]) {
+    let on = for (name, is_on) in names where is_on { "'${name}'" }
+    if on.length() == 2 { wrong("options ${on[0]} and ${on[1]} cannot be used together")? }
+    if on.length() > 2 {
+      let last = on[on.length() - 1]
+      wrong("options ${on.slice(0, on.length() - 1).join(", ")}, and ${last} cannot be used together")?
+    }
+    true
+  }
+  let has = f(name: string) = given.get(name) != ""
+  let has_message = given.all("message").length() > 0
+  let (amends, all, named) = (given.on("amend"), given.on("all"), given.rest())
+  both([
+    ("-C", has("reuse-message")),
+    ("-c", has("reedit-message")),
+    ("-F", has("file")),
+    ("--fixup", has("fixup")),
+  ])?
+  both([
+    ("-m", has_message),
+    ("-c", has("reedit-message")),
+    ("-C", has("reuse-message")),
+    ("-F", has("file")),
+  ])?
+  both([("--reset-author", given.on("reset-author")), ("--author", has("author"))])?
+  both([("--squash", has("squash")), ("--fixup", has("fixup"))])?
+  both([("-i/--include", given.on("include")), ("-o/--only", given.on("only")), ("-a/--all", all)])?
+  if amends {
+    if head.commit is Option::None { wrong("You have nothing to amend.")? }
+    if under is Under::Merge { wrong("You are in the middle of a merge -- cannot amend.")? }
+    if under is Under::Pick { wrong("You are in the middle of a cherry-pick -- cannot amend.")? }
+  }
+  if named.length() == 0 && (given.on("include") || given.on("only") && !amends) {
+    wrong("No paths with --include/--only does not make sense.")?
+  }
+  if given.get("fixup").contains(":") {
+    fail(GitError::Unsupported { what: "`--fixup=${given.get("fixup")}`" })?
+  }
+  if repo.config.is_on("commit.gpgsign", false) && !given.on("no-gpg-sign") {
+    fail(GitError::Unsupported {
+      what: "signing commits (`commit.gpgSign`; `--no-gpg-sign` makes one without)",
+    })?
+  }
+  if amends && repo.config.get("notes.rewriteref") is Option::Some {
+    fail(GitError::Unsupported { what: "`notes.rewriteRef`" })?
+  }
+  let from =
+    if has("reuse-message") { given.get("reuse-message") }
+    else if has("reedit-message") { given.get("reedit-message") }
+    else if amends && !has("fixup") { "HEAD" }
+    else { "" }
+  if from == "" && given.on("reset-author") && !(under is Under::Pick) {
+    wrong("--reset-author can be used only with -C, -c or --amend.")?
+  }
+  if all && named.length() > 0 { wrong("paths '${named[0]} ...' with -a does not make sense")? }
+  let is_edited =
+    if is_not_edited { false }
+    else if given.on("edit") { true }
+    else { !(has_message || has("file") || has("reuse-message") || has("fixup")) }
+  let mode = if has("cleanup") {
+    given.get("cleanup")
+  } else {
+    match repo.config.get("commit.cleanup") {
+      Option::Some(mode) => mode,
+      Option::None => "default",
+    }
+  }
+  let zero = given.on("zero")
+  let form =
+    (if given.on("short") { ["--short"] } else { [] })
+      + (if given.get("porcelain") != "" { ["--porcelain=${given.get("porcelain")}"] } else { [] })
+      + (if given.on("long") { ["--long"] } else { [] })
+  Order {
+    quiet: given.on("quiet"),
+    verbose: if given.count("verbose") > 0 {
+      given.count("verbose") as i32
+    } else if repo.config.is_on("commit.verbose", false) {
+      1
+    } else {
+      0
+    },
+    amends,
+    all,
+    adds: given.on("include"),
+    from,
+    is_edited,
+    checks: !given.on("no-verify") || given.on("verify"),
+    is_new: given.on("reset-author"),
+    may_be_empty: given.on("allow-empty"),
+    may_say_nothing: given.on("allow-empty-message"),
+    cleanup: match mode {
+      "default" => if is_edited { Cleanup::Strip } else { Cleanup::Whitespace },
+      "verbatim" => Cleanup::Verbatim,
+      "whitespace" => Cleanup::Whitespace,
+      "strip" => Cleanup::Strip,
+      "scissors" => if is_edited { Cleanup::Scissors } else { Cleanup::Whitespace },
+      _ => Result::Err(GitError::Invalid { why: "Invalid cleanup mode ${mode}" })?,
+    },
+    template: if has("template") {
+      given.get("template")
+    } else {
+      match repo.config.get_path("commit.template") {
+        Option::Some(path) => if path.starts_with("/") { path } else { "${top}/${path}" },
+        Option::None => "",
+      }
+    },
+    has_status: !given.on("no-status")
+      && (given.on("status") || repo.config.is_on("commit.status", true)),
+    shows: if given.on("dry-run") || form.length() > 0 || zero {
+      untracked(given)
+        + (if form.length() == 0 && !zero { ["--long"] } else { form })
+        + (if given.on("branch") { ["--branch"] } else { [] })
+        + (if zero { ["-z"] } else { [] })
+        + (for _ in 0..given.count("verbose") { "-v" })
+    } else {
+      []
+    },
+    signs: given.on("signoff") && !given.on("no-signoff"),
+  }
+}
+
+// Makes the commit of what's in the index file `file`. If it's not the repository's own, `lock` has what that's to be
+// after. It gives what we are to end with.
+f make(
+  setup: Setup,
+  repo: Repo,
+  file: string,
+  lock: Option<Lock>,
+  head: Head,
+  under: Under,
+  order: Order,
+  given: Parsed,
+  who: Option<(string, string)>,
+): Task<Result<i32, GitError | FlagError | ProcessError | Usage>> {
+  let setup = Setup { ...setup, index: file }
+  let old = if order.amends { "HEAD^1" } else { "HEAD" }
+  let before = revision::find(repo, "${old}^{tree}").await?
+  let is_first = before is Option::None
+  let telling = Telling { for_commit: true, before: old, is_first }
+  let tree_now = f(): Task<Result<Oid, GitError>> =
+    tree::write(repo.store, index::open(file, repo.hash).await?.entries).await?
+  let nothing = tree::write(repo.store, []).await?
+  let differs = f(tree: Oid): boolean = match before {
+    Option::Some(before) => before != tree,
+    Option::None => tree != nothing,
+  }
+  if order.shows.length() > 0 {
+    let is_ready = differs(tree_now().await?) || under is Under::Merge
+    status::shown(setup, order.shows, telling).await?.flush()?
+    if is_ready { 0 } else { 1 }
+  } else {
+    head::can_end(repo).await?
+    let nobody: Option<Commit> = Option::None
+    let other =
+      if order.from == "" { nobody } else { Option::Some(commit_of(repo, order.from).await?) }
+    let author = author_of(repo, order, given, other, under, who).await?
+    let env = setup.env()?.set("GIT_INDEX_FILE", file)
+    let env = if order.is_edited { env } else { env.set("GIT_EDITOR", ":") }
+    let hook = f(name: string, args: [string]) = hooks::run(repo, name, args=args, env=env)
+    if order.checks && hook("pre-commit", []).await?.failed() {
+      1
+    } else {
+      let committer = person::find(repo.config, Role::Committer)?
+      let written = message_of(repo, order, given, other, under).await?
+      let is_plain = order.cleanup is Cleanup::Verbatim || written.is_template
+      let text = if is_plain {
+        written.text
+      } else {
+        message::cleaned(written.text, Cleanup::Whitespace)
+      }
+      let who = committer.name + b" <" + committer.email + b">"
+      let comment = comment_in(repo)?
+      let text = if order.signs { message::signed(text, who, comment=comment) } else { text }
+      let comment = if comment == "" { free_comment(text)? } else { comment }
+      let is_merge = order.amends && commit_of(repo, "HEAD").await?.parents.length() > 1
+      let tree = tree_now().await?
+      let path = repo.folder + "/COMMIT_EDITMSG"
+      let more = if order.is_edited && order.has_status {
+        below(setup, repo, order, given, telling, under, comment, author, committer).await?
+      } else {
+        b""
+      }
+      io(file::write_bytes(path, text + more).await)?
+      if !differs(tree) && !(under is Under::Merge) && !order.may_be_empty && !is_merge {
+        status::shown(
+          setup,
+          ["--long"] + untracked(given) + for _ in 0..order.verbose { "-v" },
+          telling,
+        ).await?.flush()?
+        if order.amends { os::eprint(EMPTY_AMEND) }
+        if under is Under::Pick { os::eprint(empty_pick(repo).await) }
+        1
+      } else {
+        if hook("prepare-commit-msg", [near(repo, path)] + written.source).await?.failed() {
+          1
+        } else {
+          let is_edited = !order.is_edited || (match editor::edit(repo.config, path, env).await? {
+            Option::Some(_) => true,
+            Option::None => {
+              os::eprint("Please supply the message using either -m or -F option.")
+              false
+            },
+          })
+          if !is_edited || order.checks && hook("commit-msg", [near(repo, path)]).await?.failed() {
+            1
+          } else {
+            let raw = io(file::read_bytes(path).await)?
+            let is_cut = order.verbose > 0
+            let message = message::cleaned(raw, order.cleanup, comment=comment, is_cut=is_cut)
+            let template = if order.template == "" {
+              b""
+            } else {
+              message::cleaned(
+                io(file::read_bytes(order.template).await)?,
+                if order.cleanup is Cleanup::Strip {
+                  Cleanup::Strip
+                } else {
+                  Cleanup::Whitespace
+                },
+                comment=comment,
+              )
+            }
+            // (Whatever's in it, a message that's to be left as it is isn't looked at.)
+            let is_said =
+              order.may_say_nothing || order.cleanup is Cleanup::Verbatim && message.length() > 0
+            if !is_said && message::is_empty(message) {
+              os::eprint("Aborting commit due to empty commit message.")
+              1
+            } else if !is_said
+              && template.length() > 0
+              && message::is_empty(message, without=template) {
+              os::eprint("Aborting commit; you did not edit the message.")
+              1
+            } else {
+              let tree = tree_now().await?
+              let (parents, extra, why) = parents_of(repo, order, head, under).await?
+              let id = commit::write(repo.store, New {
+                tree,
+                parents,
+                author,
+                committer,
+                message,
+                encoding: commit::encoding_of(repo.config),
+                extra,
+              }).await?
+              let line = message.slice(0, text::line_end(message, 0)).to_text_lossy()
+              head::advance(repo, head, id, "${why}: ${line}").await?
+              head::end(repo).await?
+              match lock { Option::Some(lock) => lock.keep().await?, Option::None => true }
+              let own = env.set("GIT_INDEX_FILE", repo.index)
+              hooks::run(repo, "post-commit", env=own).await?
+              if order.amends && !given.on("no-post-rewrite") {
+                let was = match head.commit { Option::Some(id) => id, Option::None => id }
+                hooks::run(
+                  repo,
+                  "post-rewrite",
+                  args=["amend"],
+                  env=setup.env()?,
+                  input="${was} ${id}\n".to_bytes(),
+                ).await?
+              }
+              if !order.quiet {
+                let is_dated =
+                  given.get("date") != ""
+                    || order.from != "" && !order.is_new
+                    || under is Under::Pick
+                let first = head.commit is Option::None
+                out::NOTHING.put(summary(repo, id, is_dated, first).await?)?.flush()?
+              }
+              0
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+// `path` as git gives it to hooks, which are run at the top of the working tree.
+f near(repo: Repo, path: string): string = match repo.work_tree {
+  Option::Some(top) => match path.strip_prefix(top + "/") {
+    Option::Some(rest) => rest,
+    Option::None => path,
+  },
+  Option::None => path,
+}
+
+f commit_of(repo: Repo, name: string): Task<Result<Commit, GitError>> {
+  let id = match revision::find(repo, name).await? {
+    Option::Some(id) => revision::peel(repo.store, id, Option::Some(Kind::Commit)).await?,
+    Option::None => Option::None,
+  }
+  match id {
+    Option::Some(id) =>
+      object::read_commit(repo.store.read_kind(id, Kind::Commit).await?, repo.hash)?,
+    Option::None => Result::Err(GitError::Invalid { why: "could not lookup commit '${name}'" })?,
+  }
+}
+
+// Who's said to be the author, if anyone is.
+f said_author(
+  setup: Setup,
+  given: Parsed,
+): Task<Result<Option<(string, string)>, GitError | FlagError | ProcessError | Usage>> {
+  let said = given.get("author")
+  let nobody: Option<(string, string)> = Option::None
+  if said == "" {
+    nobody
+  } else {
+    match person_in(said) {
+      Option::Some(who) => Option::Some(who),
+      Option::None => {
+        // It may be a part of a name that's been there before.
+        let args = ["--all", "-i", "--author=${said}", "-1", "--format=%aN <%aE>"]
+        let found = log::shown(setup, args).await?.out.held.to_text_lossy().trim()
+        match person_in(found) {
+          Option::Some(who) => Option::Some(who),
+          Option::None => Result::Err(GitError::Invalid {
+            why: "--author '${said}' is not 'Name <email>' and matches no existing author",
+          })?,
+        }
+      },
+    }
+  }
+}
+
+f author_of(
+  repo: Repo,
+  order: Order,
+  given: Parsed,
+  other: Option<Commit>,
+  under: Under,
+  who: Option<(string, string)>,
+): Task<Result<Person, GitError>> {
+  let none: Option<Person> = Option::None
+  let from = if order.is_new {
+    none
+  } else if under is Under::Pick {
+    Option::Some(commit_of(repo, "CHERRY_PICK_HEAD").await?.author)
+  } else {
+    match other { Option::Some(other) => Option::Some(other.author), Option::None => none }
+  }
+  let never: Option<(i64, i32)> = Option::None
+  let given_date = given.get("date")
+  let when = if given_date == "" {
+    never
+  } else {
+    match date::exact(given_date) {
+      Option::Some(when) => Option::Some(when),
+      Option::None => match date::parse(given_date, date::now()) {
+        Result::Ok(time) =>
+          Option::Some((time, person::find(repo.config, Role::Committer)?.offset)),
+        Result::Err(_) =>
+          Result::Err(GitError::Invalid { why: "invalid date format: ${given_date}" })?,
+      },
+    }
+  }
+  person::author(repo.config, from, who, when)?
+}
+
+// `A Duck <duck@example.com>`, as a name and an email.
+f person_in(text: string): Option<(string, string)> {
+  let (start, end) = (text.index_of("<"), text.last_index_of(">"))
+  if start < 0 || end < start {
+    Option::None
+  } else {
+    Option::Some((text.slice(0, start).trim(), text.slice(start + 1, end).trim()))
+  }
+}
+
+// A message to begin with, and what the hook `prepare-commit-msg` is told of where it's from.
+struct Written { text: bytes, source: [string], is_template: boolean = false }
+
+f message_of(
+  repo: Repo,
+  order: Order,
+  given: Parsed,
+  other: Option<Commit>,
+  under: Under,
+): Task<Result<Written, GitError | ProcessError>> {
+  let there = f(name: string): Task<Result<Option<bytes>, GitError>> =
+    io_if_there(file::read_bytes("${repo.folder}/${name}").await)?
+  let parts = given.all("message")
+  let said = for part in parts |b""| |all| {
+    let gap = if all.length() > 0 { b"\n" } else { b"" }
+    let end = if part == "" || part.ends_with("\n") { "" } else { "\n" }
+    all + gap + (part + end).to_bytes()
+  }
+  let path = given.get("file")
+  let subject = f(word: string, name: string): Task<Result<bytes, GitError>> =
+    "${word}! ".to_bytes() + commit_of(repo, name).await?.subject() + b"\n\n"
+  let own = if parts.length() > 0 && given.get("fixup") == "" {
+    Written { text: said, source: ["message"] }
+  } else if path == "-" {
+    if os::is_tty() { os::eprint("(reading log message from standard input)") }
+    Written { text: os::stdin().read_to_end().await?, source: ["message"] }
+  } else if path != "" {
+    match file::read_bytes(path).await {
+      Result::Ok(text) => Written { text, source: ["message"] },
+      Result::Err(error) => Result::Err(GitError::Invalid {
+        why: "could not read log file '${path}': ${error.message()}",
+      })?,
+    }
+  } else if order.from != "" {
+    match other {
+      Option::Some(other) =>
+        Written { text: without_start(other.message), source: ["commit", order.from] },
+      Option::None => Written { text: b"", source: [] },
+    }
+  } else if given.get("fixup") != "" {
+    Written { text: subject("fixup", given.get("fixup")).await? + said, source: ["message"] }
+  } else {
+    match (there("MERGE_MSG").await?, there("SQUASH_MSG").await?) {
+      (Option::Some(text), Option::Some(squashed)) =>
+        Written { text: squashed + text, source: ["squash"] },
+      (Option::Some(text), _) => Written { text, source: ["merge"] },
+      (_, Option::Some(text)) => Written { text, source: ["squash"] },
+      _ => if order.template != "" {
+        match file::read_bytes(order.template).await {
+          Result::Ok(text) => Written { text, source: ["template"], is_template: true },
+          Result::Err(error) => Result::Err(GitError::Invalid {
+            why: "could not read '${order.template}': ${error.message()}",
+          })?,
+        }
+      } else {
+        Written {
+          text: b"",
+          source: match under {
+            Under::Merge => ["merge"],
+            Under::Pick => ["commit", "CHERRY_PICK_HEAD"],
+            _ => [],
+          },
+        }
+      },
+    }
+  }
+  let name = given.get("squash")
+  if name == "" {
+    own
+  } else {
+    Written {
+      text: (if name == order.from { b"squash! " } else { subject("squash", name).await? })
+        + own.text,
+      source: ["message", ""],
+    }
+  }
+}
+
+// Without the empty lines it starts with.
+f without_start(message: bytes): bytes {
+  let start = while i < message.length()
+    && text::trimmed(message.slice(i, text::line_end(message, i))).length() == 0 |0i32| |i|
+    text::line_end(message, i) + 1
+  message.slice(start)
+}
+
+// What comments start with, or "" if that's any character that no line of the message starts with.
+f comment_in(repo: Repo): Result<string, GitError> = match repo.config.get("core.commentchar") {
+  Option::Some("auto") => "",
+  Option::Some(own) => if own.to_bytes().length() == 1 {
+    own
+  } else {
+    Result::Err(GitError::Invalid { why: "core.commentChar should only be one ASCII character" })?
+  },
+  Option::None => "#",
+}
+
+f free_comment(message: bytes): Result<string, GitError> {
+  let starts = for line in text::lines(message) { line.slice(0, 1).to_text_lossy() }
+  match "#;@!$%^&|:".chars().find(f(one) = !starts.contains(one)) {
+    Option::Some(one) => one,
+    Option::None => Result::Err(GitError::Invalid {
+      why: "unable to select a comment character that is not used\nin the current commit message",
+    })?,
+  }
+}
+
+f untracked(given: Parsed): [string] {
+  let which = given.get("untracked-files")
+  if which == "" { [] } else { ["-u${which}"] }
+}
+
+// What's below the message in the editor, as comments: what it's for, and what's to be committed.
+f below(
+  setup: Setup,
+  repo: Repo,
+  order: Order,
+  given: Parsed,
+  telling: Telling,
+  under: Under,
+  comment: string,
+  author: Person,
+  committer: Person,
+): Task<Result<bytes, GitError | FlagError | ProcessError | Usage>> {
+  let mark = comment.to_bytes()
+  let as_comments = f(text: bytes): bytes = for line in text::lines(text) |b""| |all| {
+    let gap = if line.length() == 0 || line.starts_with(b"\t") { b"" } else { b" " }
+    all + mark + gap + line + b"\n"
+  }
+  let as_comment = f(text: string): string = as_comments(text.to_bytes()).to_text_lossy()
+  let cut = message::cut(comment)
+  let is_cut = order.cleanup is Cleanup::Scissors
+  let doing = match under {
+    Under::Merge => ("merge", "MERGE_HEAD"),
+    Under::Pick => ("cherry-pick", "CHERRY_PICK_HEAD"),
+    _ => ("", ""),
+  }
+  let what = if doing.0 == "" {
+    ""
+  } else {
+    (if is_cut { cut } else { "" })
+      + as_comment("\nIt looks like you may be committing a ${doing.0}.\nIf this is not correct, please run\n\tgit update-ref -d ${doing.1}\nand try again.\n\n")
+  }
+  let lines = if order.may_say_nothing { "" } else { "An empty message aborts the commit.\n" }
+  let how = match order.cleanup {
+    Cleanup::Strip => as_comment(
+      "Please enter the commit message for your changes. Lines starting\nwith '${comment}' will be ignored"
+        + (if order.may_say_nothing {
+          ".\n"
+        } else {
+          ", and an empty message aborts the commit.\n"
+        }),
+    ),
+    Cleanup::Scissors => if doing.0 == "" { cut } else { "" },
+    _ => as_comment("Please enter the commit message for your changes. Lines starting\nwith '${comment}' will be kept; you may remove them yourself if you want to.\n${lines}"),
+  }
+  let is_other = author.name != committer.name || author.email != committer.email
+  let shown = f(one: Person) = "${one.name.to_text_lossy()} <${one.email.to_text_lossy()}>"
+  let is_dated =
+    given.get("date") != "" || order.from != "" && !order.is_new || under is Under::Pick
+  let people = (if is_other { "Author:    ${shown(author)}\n" } else { "" })
+    + (if is_dated {
+      "Date:      ${date::shown(author, date::Look { style: date::Style::Normal }, date::now())?}\n"
+    } else {
+      ""
+    })
+    + (if person::is_given(repo.config) { "" } else { "Committer: ${shown(committer)}\n" })
+  let who = as_comment((if people == "" { "" } else { "\n" }) + people + "\n")
+
+  let args = ["--long"] + untracked(given)
+  let told = Telling { ...telling, hints: false, is_last: false, colored: false, out: out::KEPT }
+  let state = status::shown(setup, args, told).await?.held
+  let base = if !order.amends {
+    []
+  } else if telling.is_first {
+    [tree::write(repo.store, []).await?.hex()]
+  } else {
+    [telling.before]
+  }
+  let differs = f(
+    args: [string],
+  ): Task<Result<bytes, GitError | FlagError | ProcessError | Usage>> =
+    text_of(setup, ["--no-color"] + args).await?
+  let patch = if order.verbose == 0 {
+    b""
+  } else if order.verbose == 1 {
+    cut.to_bytes() + differs(["--cached"] + base).await?
+  } else {
+    let staged = differs(["--cached", "--src-prefix=c/", "--dst-prefix=i/"] + base).await?
+    let rest = differs(["--src-prefix=i/", "--dst-prefix=w/"]).await?
+    let line = "-".repeat(50)
+    let first = as_comments(b"\nChanges to be committed:\n")
+    let next = as_comments("${line}\nChanges not staged for commit:\n".to_bytes())
+    cut.to_bytes()
+      + (if staged.length() == 0 { b"" } else { first + staged })
+      + (if rest.length() == 0 { b"" } else { next + rest })
+  }
+  "${what}\n${how}${who}".to_bytes() + as_comments(state) + patch
+}
+
+f empty_pick(repo: Repo): Task<string> {
+  let start = "The previous cherry-pick is now empty, possibly due to conflict resolution.
+If you wish to commit it anyway, use:
+
+    git commit --allow-empty
+
+"
+  start + if file::exists(repo.folder + "/sequencer").await {
+    "and then use:
+
+    git cherry-pick --continue
+
+to resume cherry-picking the remaining commits.
+If you wish to skip this commit, use:
+
+    git cherry-pick --skip
+"
+  } else {
+    "Otherwise, please use 'git cherry-pick --skip'"
+  }
+}
+
+// The parents of the new commit, more headers for it, and what the log is to say was done.
+f parents_of(
+  repo: Repo,
+  order: Order,
+  head: Head,
+  under: Under,
+): Task<Result<([Oid], [Header], string), GitError>> {
+  let action = f(usual: string) = match os::env("GIT_REFLOG_ACTION") {
+    Option::Some(own) => own,
+    Option::None => usual,
+  }
+  let nothing: [Header] = []
+  if head.commit is Option::None {
+    ([], nothing, action("commit (initial)"))
+  } else if order.amends {
+    let old = commit_of(repo, "HEAD").await?
+    (old.parents, commit::extra_of(old), action("commit (amend)"))
+  } else {
+    after(repo, head, under, action).await?
+  }
+}
+
+let SIGNATURES = ["PGP SIGNATURE", "PGP MESSAGE", "SIGNED MESSAGE", "SSH SIGNATURE"]
+
+f is_signed(tag: bytes): boolean = text::lines(tag).any(
+  f(line) = SIGNATURES.any(f(one) = line == "-----BEGIN ${one}-----".to_bytes()),
+)
+
+f after(
+  repo: Repo,
+  head: Head,
+  under: Under,
+  action: f(string): string,
+): Task<Result<([Oid], [Header], string), GitError>> {
+  let own = match head.commit { Option::Some(id) => [id], Option::None => [] }
+  if under is Under::Merge {
+    let merged = head::merged(repo).await?
+    let mode = match io_if_there(file::read_bytes(repo.folder + "/MERGE_MODE").await)? {
+      Option::Some(mode) => mode,
+      Option::None => b"",
+    }
+    let peeled = for id in merged {
+      match revision::peel(repo.store, id, Option::Some(Kind::Commit)).await? {
+        Option::Some(id) => id,
+        Option::None => id,
+      }
+    }
+    // (A signed tag that was merged is kept in the commit.)
+    let tags = (for id in merged {
+      let object = repo.store.read(id).await?
+      if object.kind is Kind::Tag && is_signed(object.data) {
+        let data = object.data
+        let end = if data.ends_with(b"\n") { data.length() - 1 } else { data.length() }
+        [Header { name: b"mergetag", value: data.slice(0, end) }]
+      } else {
+        []
+      }
+    }).flatten()
+    let all = own + peeled
+    (if mode == b"no-ff" { all } else { head::best(repo, all).await? }, tags, "commit (merge)")
+  } else {
+    (own, [], action(if under is Under::Pick { "commit (cherry-pick)" } else { "commit" }))
+  }
+}
+
+// What's said of the new commit.
+pub f summary(
+  repo: Repo,
+  id: Oid,
+  is_dated: boolean,
+  is_first: boolean,
+): Task<Result<bytes, GitError>> {
+  let commit = object::read_commit(repo.store.read_kind(id, Kind::Commit).await?, repo.hash)?
+  let { author, committer } = commit
+  let head = head::find(repo).await?
+  let place = if head.branch == "" { "detached HEAD" } else { format::short_name(head.branch) }
+  let first = if is_first { " (root-commit)" } else { "" }
+  let short = repo.store.short(id, repo.digits).await?
+  let shown = f(one: Person) = one.name + b" <" + one.email + b">"
+  let date = date::shown(author, date::Look { style: date::Style::Normal }, date::now())?
+  let start =
+    "[${place}${first} ${short}] ".to_bytes()
+      + commit.subject()
+      + b"\n"
+      + (if shown(author) != shown(committer) { b" Author: " + shown(author) + b"\n" } else { b"" })
+      + (if is_dated { " Date: ${date}\n".to_bytes() } else { b"" })
+      + (if person::is_given(repo.config) {
+        b""
+      } else {
+        b" Committer: " + shown(committer) + b"\n" + (if repo.config.is_on(
+          "advice.implicitidentity",
+          true,
+        ) {
+          GUESSED.to_bytes()
+        } else {
+          b""
+        })
+      })
+  if commit.parents.length() > 1 {
+    start
+  } else {
+    let old = if commit.parents.length() == 0 {
+      Option::None
+    } else {
+      revision::peel(repo.store, commit.parents[0], Option::Some(Kind::Tree)).await?
+    }
+    let pairs = diff::trees(repo.store, old, Option::Some(commit.tree)).await?
+    let top = match repo.work_tree { Option::Some(top) => top, Option::None => "" }
+    let source = Source {
+      repo,
+      top,
+      index: index::EMPTY,
+      attributes: diff::attributes_for(repo, top, index::EMPTY, pairs).await?,
+    }
+    let pairs = diff::with_moves(source, pairs).await?
+    let manner = Manner {}
+    let nothing: [stat::Count] = []
+    let counts = for pair in pairs |nothing| |all| match stat::count(source, pair, manner).await? {
+      Option::Some(count) => all.push(count),
+      Option::None => all,
+    }
+    start
+      + (if counts.length() > 0 { stat::sum(counts) } else { b"" })
+      + (for pair in pairs |b""| |all| all + stat::summary(source, pair, manner))
+  }
+}
+
+use git::fixture
+use git::fixture::{ Fixture }
+use git::oid::{ Hash }
+
+// Runs git and ours in one copy each of a messy tree, and compares what's there then. `EDITOR` changes the message, so that
+// what's below it counts, too.
+// (These settings are over whatever the user's own say.)
+let OWN = ["user.name=B Duck", "user.email=b@example.com", "commit.gpgsign=false"]
+
+f ours_in(made: Fixture, settings: [string]): Setup {
+  let start = Setup { repository: made.path + "/.git", work_tree: made.path }
+  for one in OWN + settings |start| |setup| setup.with_setting(one)
+}
+
+f compared(hash: Hash, settings: [string], all: [[string]]) {
+  with let ours = fixture::messy(hash).await? {
+    with let theirs = fixture::messy(hash).await? {
+      let editor = "core.editor=sed -i 's/^. On branch/It was on/'"
+      let setup = ours_in(ours, [editor] + settings)
+      let env = [
+        "GIT_AUTHOR_NAME": "B Duck",
+        "GIT_AUTHOR_EMAIL": "b@example.com",
+        "GIT_COMMITTER_NAME": "B Duck",
+        "GIT_COMMITTER_EMAIL": "b@example.com",
+      ]
+      for args in all {
+        let did = match run(setup, ["-q"] + args).await {
+          Result::Ok(status) => status == 0,
+          Result::Err(_) => false,
+        }
+        let flags = (for one in [editor] + settings { ["-c", one] }).flatten()
+        let git = theirs.git(flags + ["commit", "-q"] + args, env=env).await
+        let shown = (settings + args).join(" ")
+        assert(did == (git is Result::Ok), shown)
+        let state = f(made: Fixture) {
+          let index = made.git(["ls-files", "-s", "-t"]).await?
+          let commits = made.git(["log", "--format=%T %an <%ae>%n%B", "--stat"]).await?
+          let log = made.git(["log", "-g", "--format=%gs", "main"]).await?
+          let message = made.git(["hash-object", "--no-filters", ".git/COMMIT_EDITMSG"]).await?
+          index + commits + log + message
+        }
+        assert(state(ours).await? == state(theirs).await?, shown)
+      }
+      ours.git(["fsck", "--strict", "--no-dangling"]).await?
+      assert(!file::exists(ours.path + "/.git/index.lock").await)
+    }
+  }
+}
+
+test "makes the commits git does" {
+  for hash in [Hash::Sha1, Hash::Sha256] {
+    // (Those that can't be made are here, too.)
+    compared(hash, [], [
+      ["-m", "One", "-m", "of  \n\n\nthem"],
+      ["-m", "Nothing's left"],
+      ["-m", "Two", "-a", "-s"],
+      ["--amend", "--no-edit"],
+      ["--amend", "-m", "Again", "--author=B Duck <b@example.com>", "--date=@1600000000 +0200"],
+      ["-m", "Empty", "--allow-empty"],
+      ["-m", "", "--allow-empty"],
+      ["-m", "x", "none"],
+    ]).await?
+    compared(hash, ["commit.verbose=true"], [
+      ["src", "gone"],
+      ["-i", "changed"],
+      ["--amend", "--date=2020-01-02T03:04:05Z"],
+    ]).await?
+    compared(hash, ["commit.cleanup=scissors", "core.commentChar=;"], [
+      [],
+      ["-C", "HEAD~", "--allow-empty"],
+      ["--fixup", "HEAD", "-a"],
+      ["--squash=HEAD~", "--allow-empty"],
+    ]).await?
+  }
+}
+
+test "runs hooks, which can stop it or change the message" {
+  with let made = fixture::messy(Hash::Sha1).await? {
+    let hook = f(name: string, script: string) {
+      let path = "${made.path}/.git/hooks/${name}"
+      file::make_folder(made.path + "/.git/hooks").await?
+      file::write(path, "#!/bin/sh\n" + script).await?
+      file::set_mode(path, "755").await?
+    }
+    let setup = ours_in(made, [])
+    let subject = f() = made.git(["log", "-1", "--format=%s"]).await?.trim()
+    hook("pre-commit", "exit 1").await?
+    assert(run(setup, ["-qm", "One"]).await? == 1 && subject().await? == "First")
+    assert(run(setup, ["-qnm", "One"]).await? == 0 && subject().await? == "One")
+    hook("pre-commit", "[ -n \"$GIT_INDEX_FILE\" ] && git add new").await?
+    hook("prepare-commit-msg", "echo \"$2\" >>\"$1\"").await?
+    hook("commit-msg", "sed -i s/One/Two/ \"$1\"").await?
+    hook("post-commit", "git rev-parse HEAD >seen").await?
+    hook("post-rewrite", "cat >rewritten").await?
+    assert(run(setup, ["-qam", "One"]).await? == 0 && subject().await? == "Two message")
+    let head = made.git(["rev-parse", "HEAD"]).await?
+    assert(file::read(made.path + "/seen").await? == head)
+    assert(made.git(["ls-files", "new"]).await? == "new\n")
+    assert(run(setup, ["-q", "--amend", "--no-edit"]).await? == 0)
+    let now = made.git(["rev-parse", "HEAD"]).await?.trim()
+    assert(file::read(made.path + "/rewritten").await? == "${head.trim()} ${now}\n")
+  }
+}

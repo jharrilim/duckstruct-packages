@@ -428,14 +428,21 @@ pub f change<T>(
     there
   }
   let (after, what) = work(before).await?
-  if after != before {
-    let settled = settled(repo, top, before, after).await?
-    let data =
-      index::write(sure(top, settled, from).await, repo.hash, summed=index::is_summed(repo.config))
-    lock.replace(data).await?
-  }
+  if after != before { lock.replace(written(repo, top, before, after, from).await?).await? }
   what
 }).await?
+
+// What an index file is to hold, for `after` in place of `before`. `from` is when we began to look at files.
+pub f written(
+  repo: Repo,
+  top: string,
+  before: Index,
+  after: Index,
+  from: number,
+): Task<Result<bytes, GitError>> {
+  let settled = settled(repo, top, before, after).await?
+  index::write(sure(top, settled, from).await, repo.hash, summed=index::is_summed(repo.config))
+}
 
 // The version that a new index is to have.
 f version_of(repo: Repo): i32 {

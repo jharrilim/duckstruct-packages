@@ -1,7 +1,8 @@
 // Making a commit.
+use config::{ Config }
 use error::{ GitError, fail }
 use object
-use object::{ Kind, Person }
+use object::{ Commit, Header, Kind, Person }
 use oid::{ Oid }
 use store::{ Store }
 use text
@@ -13,7 +14,20 @@ pub struct New {
   committer: Person,
   message: bytes,
   encoding: string = "", // of the message, if it isn't UTF-8: see `i18n.commitEncoding`
+  extra: [Header] = [], // more headers
 }
+
+// The encoding that messages are to have, or "" for UTF-8.
+pub f encoding_of(config: Config): string = match config.get("i18n.commitencoding") {
+  Option::Some(name) => if ["utf-8", "utf8", ""].contains(name.to_lowercase()) { "" } else { name },
+  Option::None => "",
+}
+
+let OWN = [b"tree", b"parent", b"author", b"committer", b"encoding", b"gpgsig", b"gpgsig-sha256"]
+
+// The headers of `commit` that another in its place is to have as well. A signature would be wrong.
+pub f extra_of(commit: Commit): [Header] =
+  for header in commit.headers where !OWN.contains(header.name) { header }
 
 // Keeps the commit, and gives its id. All it names has to be there.
 pub f write(store: Store, new: New): Task<Result<Oid, GitError>> {
@@ -44,6 +58,10 @@ pub f content(new: New): bytes {
     + line("author", object::write_person(new.author))
     + line("committer", object::write_person(new.committer))
     + (if new.encoding == "" { b"" } else { line("encoding", new.encoding.to_bytes()) })
+    + (for {
+      name,
+      value,
+    } in new.extra |b""| |all| all + name + b" " + text::replaced(value, b"\n", b"\n ") + b"\n")
     + b"\n"
     + (if new.encoding == "" { text::as_utf8(new.message) } else { new.message })
 }

@@ -56,10 +56,18 @@ pub f run(
   done.status
 }
 
-// What it prints, and what it ends with.
+// What it prints.
+pub f text_of(
+  setup: Setup,
+  args: [string],
+): Task<Result<bytes, GitError | FlagError | ProcessError | Usage>> =
+  shown(setup, args, out=out::KEPT).await?.out.held
+
+// The same, and what it ends with.
 f shown(
   setup: Setup,
   args: [string],
+  out: Out = out::NOTHING,
 ): Task<Result<{ out: Out, status: i32 }, GitError | FlagError | ProcessError | Usage>> {
   let given = flags().parse(diffs::prepared(args))?
   if given.on("no-index") { fail(GitError::Unsupported { what: "`--no-index`" })? }
@@ -141,7 +149,7 @@ f shown(
     attributes: diff::attributes_for(repo, top, index, pairs).await?,
   }
   // Those come first, next to both sides at once.
-  let start = for pair in clashes |out::NOTHING| |out| {
+  let start = for pair in clashes |out| |out| {
     let one = Joined {
       path: pair.old.path,
       parents: pair.sides,

@@ -56,21 +56,13 @@ pub f run(
       }
     }
   }
-  let encoding = match repo.config.get("i18n.commitencoding") {
-    Option::Some(name) => if ["utf-8", "utf8", ""].contains(name.to_lowercase()) {
-      ""
-    } else {
-      name
-    },
-    Option::None => "",
-  }
   let id = commit::write(repo.store, New {
     tree,
     parents,
     author: person::find(repo.config, Role::Author)?,
     committer: person::find(repo.config, Role::Committer)?,
     message,
-    encoding,
+    encoding: commit::encoding_of(repo.config),
   }).await?
   print(id.hex())
   0

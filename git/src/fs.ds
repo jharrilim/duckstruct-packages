@@ -47,13 +47,23 @@ pub struct Lock { path: string }
 impl Lock {
   // Puts `data` in place of what's there.
   f replace(self, data: bytes): Task<Result<boolean, GitError>> {
-    let beside = self.path + ".lock"
-    with let out = io(file::open(beside, OpenMode::Update).await)? {
+    self.fill(data).await?
+    self.keep().await?
+  }
+
+  // Puts `data` in `path.lock`, for others to see before it's kept.
+  f fill(self, data: bytes): Task<Result<boolean, GitError>> {
+    // (Some other program may have put another file there.)
+    with let out = io(file::open(self.path + ".lock", OpenMode::Write).await)? {
       io(out.write(data).await)?
       io(out.sync_to_disk().await)?
     }
-    io(file::rename(beside, self.path).await)?
+    true
   }
+
+  // Puts `path.lock` in place of what's there.
+  f keep(self): Task<Result<boolean, GitError>> =
+    io(file::rename(self.path + ".lock", self.path).await)?
 
   // Takes the file away.
   f remove(self): Task<Result<boolean, GitError>> {

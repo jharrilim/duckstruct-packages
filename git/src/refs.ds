@@ -187,11 +187,12 @@ impl Refs {
         Result::Err(GitError::Invalid { why: "'${name}' has been changed meanwhile" })?
       }
       let old = match now { Option::Some(id) => id, Option::None => self.hash.zero() }
-      keep(self, name, old, to, note).await?
+      // (If it's there already, only HEAD's log says that something was done.)
+      if old != to { keep(self, name, old, to, note).await? }
       if self.read("HEAD").await? == Option::Some(Target::Name(name)) {
         keep(self, "HEAD", old, to, note).await?
       }
-      lock.replace("${to}\n".to_bytes()).await?
+      old == to || lock.replace("${to}\n".to_bytes()).await?
     }).await?
   }
 

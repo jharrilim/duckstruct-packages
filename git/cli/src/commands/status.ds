@@ -19,6 +19,7 @@ use git::walk
 use git::walk::{ Point, Route }
 use os
 use root::src::args::{ Usage }
+use root::src::commands::diff::{ text_of }
 use root::src::out
 use root::src::out::{ Out }
 use root::src::paths
@@ -59,6 +60,7 @@ pub f flags(): Flags =
     )
     .switch("ahead-behind", "", "How many commits a branch has that the other doesn't")
     .switch("no-ahead-behind", "", "Only whether they're different")
+    .switch("verbose", "v", "The diff of what's staged too. Twice, also of the rest")
     .positional("paths", "The files to look at")
 
 struct Colors {
@@ -89,6 +91,17 @@ let NO_COLORS = Colors {
 
 enum Form { Long, Short, One, Two }
 
+// How `commit` has the same said.
+pub struct Telling {
+  hints: boolean = true,
+  for_commit: boolean = false,
+  before: string = "HEAD", // what the index is compared with: `HEAD^1` for a commit in place of another
+  is_first: boolean = false, // whether there's none of that
+  is_last: boolean = true, // whether to say why, if there's nothing to commit
+  colored: boolean = true,
+  out: Out = out::NOTHING, // where to put it
+}
+
 pub f run(
   setup: Setup,
   args: [string],
@@ -97,9 +110,10 @@ pub f run(
   0
 }
 
-f shown(
+pub f shown(
   setup: Setup,
   args: [string],
+  telling: Telling = Telling {},
 ): Task<Result<Out, GitError | FlagError | ProcessError | Usage>> {
   let given = flags().parse(args)?
   let repo = setup.open().await?
@@ -167,8 +181,15 @@ f shown(
     )?,
     move_look: rename::Look { least: least(given.get("find-renames"))?, most: most(setting)? },
   }
-  let all = status::find(repo, top, status::head_tree(repo).await?, look).await?
-  if !setup.only_needed { status::save(repo, top, all).await }
+  let old = if telling.is_first {
+    Option::None
+  } else if telling.before == "HEAD" {
+    status::head_tree(repo).await?
+  } else {
+    revision::find(repo, "${telling.before}^{tree}").await?
+  }
+  let all = status::find(repo, top, old, look).await?
+  if !setup.only_needed && !telling.for_commit { status::save(repo, top, all).await }
   for folder in all.others.closed {
     os::eprint("warning: could not open directory '${folder.to_text_lossy()}': Permission denied")
   }
@@ -195,15 +216,41 @@ f shown(
     repo,
     from: if is_near { repo.prefix } else { "" },
     zero,
-    colors: if is_plain { colors(repo, setting)? } else { NO_COLORS },
+    colors: if is_plain && telling.colored { colors(repo, setting)? } else { NO_COLORS },
     branch,
     with_branch,
     stashes,
   }
   match form {
     Form::Long => {
-      let hints = repo.config.is_on("advice.statushints", true)
-      long(show, all, untracked is Untracked::None, hints).await?
+      let hints = telling.hints && repo.config.is_on("advice.statushints", true)
+      let verbose = given.count("verbose")
+      let is_ready = all.rows.any(f(row) = row.staged is Option::Some)
+      let base = if telling.before == "HEAD" { [] } else { [telling.before] }
+      let differs = f(flags: [string]) = text_of(setup, flags + base).await?
+      let say = f(text: string): bytes =
+        (painted(show.colors.header, show.colors.none, text) + "\n").to_bytes()
+      let staged = if verbose == 0 {
+        b""
+      } else if verbose == 1 || !is_ready {
+        differs(["--cached"]).await?
+      } else {
+        let patch = differs(["--cached", "--src-prefix=c/", "--dst-prefix=i/"]).await?
+        say("Changes to be committed:") + patch
+      }
+      let rest = if verbose < 2 {
+        b""
+      } else {
+        text_of(setup, ["--src-prefix=i/", "--dst-prefix=w/"]).await?
+      }
+      let line = say("-".repeat(50))
+      let after = if rest.length() == 0 {
+        b""
+      } else {
+        line + say("Changes not staged for commit:") + rest
+      }
+      let told = Telling { ...telling, hints }
+      long(show, all, untracked is Untracked::None, told, staged + after).await?
     },
     Form::Two => two(show, all)?,
     _ => short(show, all, form is Form::Short)?,
@@ -625,9 +672,12 @@ f long(
   show: Show,
   all: Status,
   no_untracked: boolean,
-  hints: boolean,
+  telling: Telling,
+  patch: bytes, // to put before the last line
 ): Task<Result<Out, GitError | ProcessError>> {
   let { name, head, other } = show.branch
+  let hints = telling.hints
+  let is_first = head is Option::None || telling.is_first
   let colors = show.colors
   let paint = f(color: string, text: string) = painted(color, colors.none, text)
   let say = f(out: Out, text: string) = out.put((paint(colors.header, text) + "\n").to_bytes())?
@@ -645,17 +695,18 @@ f long(
     },
     _ => paint(colors.header, "On branch ") + paint(colors.branch, name),
   }
-  let start = out::NOTHING.put((paint(colors.header, "") + on + "\n").to_bytes())?
-  let start = match (other, head) {
-    (Option::Some(other), Option::Some(_)) => tracking::say(start, say, hint, other)?.line("")?,
+  let start = telling.out.put((paint(colors.header, "") + on + "\n").to_bytes())?
+  let start = match (other, is_first) {
+    (Option::Some(other), false) => tracking::say(start, say, hint, other)?.line("")?,
     _ => start,
   }
 
   let clashes = for row in all.rows where row.stages.length() > 0 { row }
   let doing = doing(show.repo).await?
   let start = in_progress(start, say, hint, doing, clashes.length() > 0)?
-  let start = if head is Option::None {
-    say(say(say(start, "")?, "No commits yet")?, "")?
+  let start = if is_first {
+    let what = if telling.for_commit { "Initial commit" } else { "No commits yet" }
+    say(say(say(start, "")?, what)?, "")?
   } else {
     start
   }
@@ -664,10 +715,11 @@ f long(
   let is_plain = !doing.merge && (doing.pick == "" || doing.pick == "-")
   let back = f(out: Out) = if !is_plain {
     out
-  } else if head is Option::None {
+  } else if is_first {
     hint(out, "use \"git rm --cached <file>...\" to unstage")?
   } else {
-    hint(out, "use \"git restore --staged <file>...\" to unstage")?
+    let from = if telling.before == "HEAD" { "" } else { "--source=${telling.before} " }
+    hint(out, "use \"git restore ${from}--staged <file>...\" to unstage")?
   }
   let staged = for row in all.rows where row.stages.length() == 0 && row.staged is Option::Some {
     row
@@ -762,9 +814,7 @@ f long(
   // A merge can be committed even if nothing's different. (Before the first commit, git takes a conflict for
   // something that can be, too.)
   let is_ready =
-    staged.length() > 0
-      || doing.merge && clashes.length() == 0
-      || head is Option::None && clashes.length() > 0
+    staged.length() > 0 || doing.merge && clashes.length() == 0 || is_first && clashes.length() > 0
   let done = if no_untracked {
     if !is_ready {
       start
@@ -782,8 +832,11 @@ f long(
       all.others.ignored,
     )?
   }
-  let end = if is_ready {
+  let done = done.put(patch)?
+  let end = if is_ready || !telling.is_last && telling.before == "HEAD" {
     done
+  } else if telling.before != "HEAD" {
+    say(done, "No changes")?
   } else if is_dirty {
     done.line(
       "no changes added to commit"
@@ -794,7 +847,7 @@ f long(
       "nothing added to commit but untracked files present"
         + (if hints { " (use \"git add\" to track)" } else { "" }),
     )?
-  } else if head is Option::None {
+  } else if is_first {
     done.line(
       "nothing to commit"
         + (if hints { " (create/copy files and use \"git add\" to track)" } else { "" }),

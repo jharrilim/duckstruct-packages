@@ -1,0 +1,72 @@
+// Programs of the user's own that are run at certain times, such as before a commit: those in the repository's `hooks`, or
+// where the setting `core.hooksPath` says.
+use error::{ GitError, io_if_there }
+use file
+use file::{ FileKind }
+use os
+use os::{ Exit, Stdio }
+use repository::{ Repo }
+
+// How it went. A hook that isn't there does nothing, and that's fine.
+pub enum Outcome { None, Fine, Failed }
+
+impl Outcome {
+  f failed(self): boolean = self is Outcome::Failed
+}
+
+// Runs the hook `name`, such as `pre-commit`, at the top of the working tree. What it prints goes to stderr. `env` is for it
+// besides our own environment, and `input` is for it to read.
+pub f run(
+  repo: Repo,
+  name: string,
+  args: [string] = [],
+  env: Map<string, string> = [:],
+  input: bytes = b"",
+): Task<Result<Outcome, GitError>> {
+  let folder = match repo.work_tree { Option::Some(top) => top, Option::None => repo.folder }
+  let place = match repo.config.get_path("core.hookspath") {
+    Option::Some(path) => if path.starts_with("/") { path } else { "${folder}/${path}" },
+    Option::None => "${repo.folder}/hooks",
+  }
+  let path = "${place}/${name}"
+  match io_if_there(file::info(path).await)? {
+    Option::None => Outcome::None,
+    Option::Some(info) => if !(info.kind is FileKind::File) {
+      Outcome::None
+    } else if !info.mode.chars().any(f(digit) = "1357".contains(digit)) {
+      if repo.config.is_on("advice.ignoredhook", true) {
+        os::eprint("hint: The '${name}' hook was ignored because it's not set as executable.")
+        os::eprint("hint: You can disable this warning with `git config advice.ignoredHook false`.")
+      }
+      Outcome::None
+    } else {
+      let env = env.set("GIT_PREFIX", repo.prefix)
+      // (The shell also runs a file that doesn't say what's to run it.)
+      let started = os::spawn(
+        "sh",
+        ["-c", "exec \"$0\" \"$@\" >&2", path] + args,
+        cwd=folder,
+        env=env,
+        stdin=if input.length() > 0 { Stdio::Pipe } else { Stdio::Null },
+        stdout=Stdio::Inherit,
+      )
+      let ended = match started {
+        Result::Ok(child) => with let child = child {
+          if input.length() > 0 {
+            // (It may not read what it's told, and then this fails.)
+            let _ = child.write(input).await
+            let _ = child.close_write().await
+          }
+          child.wait().await
+        },
+        Result::Err(error) => Result::Err(error),
+      }
+      match ended {
+        Result::Ok(Exit::Success) => Outcome::Fine,
+        Result::Ok(_) => Outcome::Failed,
+        Result::Err(error) =>
+          Result::Err(GitError::Invalid { why: "cannot run ${path}: ${error.message()}" })?,
+      }
+    },
+  }
+}

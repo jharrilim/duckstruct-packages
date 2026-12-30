@@ -1,0 +1,76 @@
+// Having someone write something, in the editor they've chosen.
+use git::config::{ Config }
+use git::error::{ GitError, io }
+use file
+use os
+use os::{ Exit, Stdio }
+use thread::{ shared, Shared }
+
+let open: Shared<boolean> = shared(false)
+
+// Whether an editor has the terminal. What's typed is for it then, even if that's Ctrl+C.
+pub f is_open(): boolean = open.get()
+
+// The editor, as a command for the shell, or `None` if there's no telling.
+pub f chosen(config: Config): Option<string> {
+  let is_dumb = match os::env("TERM") {
+    Option::Some(term) => term == "" || term == "dumb",
+    Option::None => true,
+  }
+  let all = [
+    os::env("GIT_EDITOR"),
+    config.get("core.editor"),
+    if is_dumb { Option::None } else { os::env("VISUAL") },
+    os::env("EDITOR"),
+    if is_dumb { Option::None } else { Option::Some("vi") },
+  ]
+  let none: Option<string> = Option::None
+  for one in all |none| |found| if found is Option::Some { found } else { one }
+}
+
+// Opens the file at `path`, waits, and gives what's in it then, or `None` if that went wrong, having said why.
+pub f edit(
+  config: Config,
+  path: string,
+  env: Map<string, string>,
+): Task<Result<Option<bytes>, GitError | ProcessError>> {
+  let editor = match chosen(config) { Option::Some(editor) => editor, Option::None => "" }
+  if editor == "" {
+    os::eprint("error: Terminal is dumb, but EDITOR unset")
+    Option::None
+  } else {
+    // (It's what git has for an editor that does nothing.)
+    let done = editor == ":" || run(config, editor, path, env).await?
+    if done { Option::Some(io(file::read_bytes(path).await)?) } else { Option::None }
+  }
+}
+
+f run(
+  config: Config,
+  editor: string,
+  path: string,
+  env: Map<string, string>,
+): Task<Result<boolean, ProcessError>> {
+  let says = os::stderr().is_tty() && config.is_on("advice.waitingforeditor", true)
+  if says { os::stderr().write_bytes(b"hint: Waiting for your editor to close the file... ")? }
+  open.set(true)
+  let started = os::spawn(
+    "sh",
+    ["-c", "${editor} \"$@\"", editor, path],
+    env=env,
+    stdin=Stdio::Inherit,
+    stdout=Stdio::Inherit,
+  )
+  let ended = match started {
+    Result::Ok(child) => with let child = child { child.wait().await },
+    Result::Err(error) => Result::Err(error),
+  }
+  open.set(false)
+  let is_fine = match ended { Result::Ok(ended) => ended is Exit::Success, Result::Err(_) => false }
+  if !is_fine {
+    os::eprint("error: There was a problem with the editor '${editor}'.")
+  } else if says {
+    os::stderr().write_bytes(b"\r\x1b[K")?
+  }
+  is_fine
+}
