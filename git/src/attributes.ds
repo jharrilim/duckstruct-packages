@@ -20,7 +20,7 @@ struct Line { pattern: Pattern, words: [Word] }
 
 pub struct Attributes {
   first: [Line], // the system's and the user's own
-  folders: Map<bytes, [Line]>, // those in each folder of the working tree that has any
+  folders: Map<bytes, [Line]>, // those in each folder of the working tree that's been read
   last: [Line], // the repository's own, in `info/attributes`
   names: Map<string, [Word]>, // names that stand for several, such as `binary`
 }
@@ -32,6 +32,39 @@ let BINARY = [
 ]
 
 pub let NONE = Attributes { first: [], folders: [:], last: [], names: ["binary": BINARY] }
+
+// `all`, and those in `folders` too, unless they've been read. What's in the repository's own `info/attributes` is still
+// what counts most.
+pub f with_folders(
+  all: Attributes,
+  repo: Repo,
+  top: string,
+  index: Index,
+  folders: [bytes],
+  first_index: boolean = false,
+  gone: Index = index::EMPTY,
+): Task<Result<Attributes, GitError>> {
+  let any_case = repo.config.is_on("core.ignorecase", false)
+  for folder in with_outer(folders) where !all.folders.has(folder) |all| |all| {
+    let path = folder + b".gitattributes"
+    // (A bare repository has no top.)
+    let on_disk = if top == ""
+      || first_index && (index.get(path) is Option::Some || gone.get(path) is Option::Some) {
+      Option::None
+    } else {
+      whole_if_there("${top}/".to_bytes() + path).await
+    }
+    let data = match on_disk {
+      Option::Some(data) => Option::Some(data),
+      Option::None => match index.get(path) {
+        Option::Some(entry) => Option::Some(repo.store.read_kind(entry.id, Kind::Blob).await?),
+        Option::None => Option::None,
+      },
+    }
+    let read = lines_in(all, data, folder, any_case)
+    Attributes { ...read.all, folders: read.all.folders.set(folder, read.lines) }
+  }
+}
 
 // Those for the files in `folders`, each of which is "" or ends in `/`. A file's own `.gitattributes` are the
 // ones in the working tree, or else in the index. With `first_index`, it's the other way round, as when
@@ -53,28 +86,8 @@ pub f read(
   let system = lines_in(start, whole_if_there("/etc/gitattributes".to_bytes()).await, b"", any_case)
   let users = lines_in(system.all, whole_if_there(own.to_bytes()).await, b"", any_case)
   let from = Attributes { ...users.all, first: system.lines + users.lines }
-  let inside = for folder in with_outer(folders) |from| |all| {
-    let path = folder + b".gitattributes"
-    let on_disk = if first_index
-      && (index.get(path) is Option::Some || gone.get(path) is Option::Some) {
-      Option::None
-    } else {
-      whole_if_there("${top}/".to_bytes() + path).await
-    }
-    let data = match on_disk {
-      Option::Some(data) => Option::Some(data),
-      Option::None => match index.get(path) {
-        Option::Some(entry) => Option::Some(repo.store.read_kind(entry.id, Kind::Blob).await?),
-        Option::None => Option::None,
-      },
-    }
-    let read = lines_in(all, data, folder, any_case)
-    if read.lines.length() == 0 {
-      read.all
-    } else {
-      Attributes { ...read.all, folders: read.all.folders.set(folder, read.lines) }
-    }
-  }
+  let inside =
+    with_folders(from, repo, top, index, folders, first_index=first_index, gone=gone).await?
   let last = lines_in(
     inside,
     whole_if_there("${repo.folder}/info/attributes".to_bytes()).await,

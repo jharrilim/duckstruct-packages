@@ -1,0 +1,19 @@
+// For tests: what a command prints next to what git does.
+use git::fixture::{ Fixture, GitFailed }
+use setup::{ Setup }
+
+// To run a command in the repository `made`, with these settings.
+pub f setup_for(made: Fixture, settings: [string] = []): Setup {
+  let start = Setup { repository: made.path + "/.git", work_tree: made.path, only_needed: true }
+  for one in settings |start| |setup| setup.with_setting(one)
+}
+
+// What git prints, with the same settings.
+pub f its(
+  made: Fixture,
+  settings: [string],
+  args: [string],
+): Task<Result<string, GitFailed | ProcessError>> {
+  let flags = (for one in settings { ["-c", one] }).flatten()
+  made.git(flags + ["--no-optional-locks"] + args).await?
+}

@@ -117,7 +117,7 @@ That makes `git/cli/output/llvm/dgit`. It takes git's own flags, and prints what
 | `ls-tree` | What to list and how, but not `--format` |
 | `show-ref` | What to list and how, but not `--exists` or `--exclude-existing` |
 | `rev-parse` | Those that name revisions, and those that say where things are |
-| `rev-list` | Which commits and in what order, `--objects`, `--count`, `--parents`, `--timestamp` |
+| `rev-list` | Which commits and in what order, of some paths too, `--objects`, `--count`, `--parents`, `--timestamp` |
 | `add` | `-A`, `-u`, `-f`, `-N`, `-n`, `-v`, `--chmod` |
 | `rm` | `-r`, `--cached`, `-f`, `-n`, `-q`, `--ignore-unmatch` |
 | `mv` | `-f`, `-k`, `-n`, `-v` |
@@ -126,7 +126,9 @@ That makes `git/cli/output/llvm/dgit`. It takes git's own flags, and prints what
 | `write-tree` | `--missing-ok`, `--prefix` |
 | `commit-tree` | `-p`, `-m`, `-F` |
 | `checkout` | `<commit>`, `<branch>` or `-`, with `-q`, `-f`, `--detach`, `--ignore-other-worktrees` |
-| `log` | The same choice of commits, `--format`, `--date`, `--decorate`, `--color`, notes and mailmaps |
+| `log` | The same choice of commits, `--author`, `--grep`, `--format`, `--date`, `--decorate`, `--color`, notes, mailmaps, and what `diff` has |
+| `show` | The same, for commits, tags, trees and files |
+| `diff` | Between commits, the index and the working tree: `-p`, `--stat`, `--numstat`, `--shortstat`, `--summary`, `--raw`, `--name-only`, `--name-status`, `-M`, `-R`, `-S`, `-G`, `--diff-filter`, `--relative`, and what counts as the same (`-w`, `-b`, `--ignore-blank-lines` and the like) |
 
 `dgit <command> --help` lists them.
 
@@ -152,7 +154,9 @@ Each of these is an error that says so. None is ignored.
 - **Certificates** that `http.sslCAInfo` and the like name, and `http.sslVerify=false`. If a connection fails, the
   error names those that are set. Servers are always checked, by the system's certificates or those in the file that
   `SSL_CERT_FILE` names.
-- **History:** of only some paths (`log <file>`), `--graph`, `--author`, `--grep` and patches.
+- **History:** `--graph` and `--follow`.
+- **Diffs:** `--word-diff`, `--check`, `--binary`, `-W`, `-C`, `--patience`, `--histogram`, `--no-index`, programs of
+  your own (`diff.external`), and the headings that git knows for some languages (`diff=python`).
 - **Formats:** `%G?`, `%w()`, `%<()` and `%(trailers)`, those for email, and output that isn't UTF-8.
 - **Notes** from more than one ref (`--notes=<ref>` and `notes.displayRef`).
 - **Names:** `main@{yesterday}`, `main@{push}`, and `:README`, which is in the index.
@@ -189,6 +193,9 @@ And in these:
 - In `GIT_AUTHOR_DATE` and the like, a date that isn't one, such as February 30, is an error, and so is one that
   can be read two ways, such as `02/03/2024`.
 - How much of a moved file is the same counts its last line even if that doesn't end, as in git since 2.44.
+- A merge's diff with no context (`-U0`) says that a file that's gone has 18446744073709551615 lines, in git. `dgit`
+  says 0. With `-w`, the two may also pair lines that a merge lost with others.
+- `diff --exit-code` is 1 when all there is are conflicts.
 - With more than one reason not to do something, it may give others than git does.
 - With commits whose clocks are wrong, which ones git lists can depend on how the ends are written: `main~2`,
   or its id. `dgit` lists the same for both.

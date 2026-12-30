@@ -24,7 +24,8 @@ use worktree
 use worktree::{ Current }
 
 // What was done to a file.
-pub enum Change { Added, Deleted, Modified, Retyped, Moved, Clash }
+// (`Copied` is only for `diff`.)
+pub enum Change { Added, Deleted, Modified, Retyped, Moved, Copied, Clash }
 
 // Which untracked files to look for. `Folders` has those in a folder with nothing else in it as one.
 pub enum Untracked { None, Folders, Each }
@@ -125,7 +126,7 @@ f row(repo: Repo, path: bytes): Row = Row {
 }
 
 // From the commit's files, `old`, to the index's, `new`: both are by path.
-f staged(repo: Repo, old: [Entry], new: [Entry], look: Look): Task<Result<[Row], GitError>> {
+pub f staged(repo: Repo, old: [Entry], new: [Entry], look: Look): Task<Result<[Row], GitError>> {
   let none: [Row] = []
   let version = f(entry: Entry) = Version { mode: entry.mode, id: entry.id }
   let start = { at: 0i32, rows: none }
@@ -210,7 +211,7 @@ f staged(repo: Repo, old: [Entry], new: [Entry], look: Look): Task<Result<[Row],
 }
 
 // From the index to the working tree.
-f changed(
+pub f changed(
   repo: Repo,
   top: string,
   index: Index,

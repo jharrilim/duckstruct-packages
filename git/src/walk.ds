@@ -17,6 +17,14 @@ pub enum Order {
 // Where to start from: an object whose history is wanted, or isn't.
 pub struct Point { id: Oid, wanted: boolean }
 
+// Whether only some paths count. Then commits that changed nothing there are left out, and of a merge only a parent
+// that already had it all is followed, if there's one.
+pub enum Narrow {
+  All,
+  Exact { at: f(Oid): Task<Result<bytes, GitError>> }, // something that says what a tree has there
+  Loose { same: f(Option<Oid>, Oid): Task<Result<boolean, GitError>> }, // whether two trees have the same there
+}
+
 // Which commits to give: those that the wanted points lead to, and the others don't. (Of commits at the
 // same time, those from an earlier point come first.)
 pub struct Route {
@@ -25,12 +33,25 @@ pub struct Route {
   first_parent: boolean = false, // whether to follow only the first parent of a merge
   since: Option<i64> = Option::None, // not those before this, or what they lead to
   until: Option<i64> = Option::None, // not those after this
+  narrow: Narrow = Narrow::All,
 }
 
 // Where commits are read from. The parents of those in `shallow` aren't there.
-pub struct Source { store: Store, shallow: Map<Oid, boolean> }
+pub struct Source {
+  store: Store,
+  shallow: Map<Oid, boolean>,
+  keeps: boolean = false, // whether steps are to have all of the commit
+}
 
-pub struct Step { id: Oid, links: Links }
+pub struct Step {
+  id: Oid,
+  links: Links,
+  data: bytes = b"", // the whole commit, if the source `keeps` those
+  same: boolean = false, // whether it changed nothing of what's asked for
+}
+
+// A commit that was read to compare one after it with, before it's its turn: what `Narrow::Exact` says of it too.
+struct Seen { step: Step, at: bytes }
 
 // A walk, and where it's got to. `more` goes on with it.
 pub struct Walk {
@@ -38,6 +59,7 @@ pub struct Walk {
   route: Route,
   waiting: Queue<Step>,
   met: Map<Oid, boolean>,
+  seen: Map<Oid, Seen> = [:],
   // Often, what comes first is only known at the end. Then every step is worked out at the start.
   ready: [Step],
   at: i32 = 0, // how many of those have been given
@@ -65,7 +87,11 @@ pub f start(source: Source, route: Route): Task<Result<Walk, GitError>> {
         for id in step.links.parents where found.unwanted.has(id) { id }
       }
     }).flatten()
-    Walk { ...nothing, ready: for step in sorted where !found.unwanted.has(step.id) { step }, edge }
+    Walk {
+      ...nothing,
+      ready: for step in sorted where !found.unwanted.has(step.id) && !step.same { step },
+      edge,
+    }
   }
 }
 
@@ -73,7 +99,10 @@ pub f start(source: Source, route: Route): Task<Result<Walk, GitError>> {
 f meet(walk: Walk, id: Oid): Task<Result<Walk, GitError>> = if walk.met.has(id) {
   walk
 } else {
-  let step = step_at(walk.source, id).await?
+  let step = match walk.seen.get(id) {
+    Option::Some(seen) => seen.step,
+    Option::None => step_at(walk.source, id).await?,
+  }
   Walk {
     ...walk,
     waiting: queue::with(walk.waiting, step.links.time, step),
@@ -93,15 +122,25 @@ pub f more(walk: Walk, count: i32): Task<Result<Part, GitError>> {
   let route = walk.route
   let begun = Part { walk: Walk { ...walk, at: end }, steps: walk.ready.slice(walk.at, end) }
   while part.steps.length() < count && part.walk.waiting.count > 0 |begun| |part| {
-    let step = part.walk.waiting.items[0].item
-    let left = Walk { ...part.walk, waiting: queue::without_first(part.walk.waiting) }
+    let { step, seen } = narrowed(
+      walk.source,
+      route,
+      part.walk.waiting.items[0].item,
+      part.walk.seen,
+      f(_) = true,
+    ).await?
+    let left = Walk { ...part.walk, waiting: queue::without_first(part.walk.waiting), seen }
     if is_before(step, route.since) {
       Part { walk: left, steps: part.steps }
     } else {
       let on = for id in followed(step, route) |left| |walk| meet(walk, id).await?
       Part {
         walk: on,
-        steps: if is_after(step, route.until) { part.steps } else { part.steps.push(step) },
+        steps: if step.same || is_after(step, route.until) {
+          part.steps
+        } else {
+          part.steps.push(step)
+        },
       }
     }
   }
@@ -113,15 +152,94 @@ f is_before(step: Step, time: Option<i64>): boolean =
 f is_after(step: Step, time: Option<i64>): boolean =
   match time { Option::Some(time) => step.links.time > time, Option::None => false }
 
+// What a commit is like next to its parents, at the paths asked for.
+struct Compared {
+  same: Option<Oid> = Option::None, // the first relevant one that has the same
+  any_relevant: boolean,
+  changed: boolean, // whether it's different from a relevant one
+  changed_other: boolean, // or from another
+  seen: Map<Oid, Seen>,
+}
+
+// `step` with only the parents that matter to the paths asked for. Those that aren't `relevant` are unwanted, and
+// don't say what to follow.
+f narrowed(
+  source: Source,
+  route: Route,
+  step: Step,
+  seen: Map<Oid, Seen>,
+  relevant: f(Oid): boolean,
+): Task<Result<{ step: Step, seen: Map<Oid, Seen> }, GitError>> = if route.narrow is Narrow::All {
+  { step, seen }
+} else {
+  let { tree, parents } = step.links
+  let own = match seen.get(step.id) {
+    Option::Some(seen) => seen.at,
+    Option::None => said_of(route.narrow, tree).await?,
+  }
+  let is_same = f(
+    old: Option<Oid>,
+    at: bytes,
+  ): Task<Result<boolean, GitError>> = match route.narrow {
+    Narrow::Loose { same } => same(old, tree).await?,
+    _ => at == own,
+  }
+  let left = seen.remove(step.id)
+  if parents.length() == 0 {
+    { step: Step { ...step, same: is_same(Option::None, b"").await? }, seen: left }
+  } else {
+    let compared = if route.first_parent { parents.slice(0, 1) } else { parents }
+    let nothing = Compared { any_relevant: false, changed: false, changed_other: false, seen: left }
+    let all = for id in compared |nothing| |s| if s.same is Option::Some {
+      s
+    } else {
+      let theirs = match s.seen.get(id) {
+        Option::Some(theirs) => theirs,
+        Option::None => {
+          let step = step_at(source, id).await?
+          Seen { step, at: said_of(route.narrow, step.links.tree).await? }
+        },
+      }
+      let is_relevant = relevant(id)
+      let now = Compared {
+        ...s,
+        any_relevant: s.any_relevant || is_relevant,
+        seen: s.seen.set(id, theirs),
+      }
+      if is_same(Option::Some(theirs.step.links.tree), theirs.at).await? {
+        if is_relevant { Compared { ...now, same: Option::Some(id) } } else { now }
+      } else if is_relevant {
+        Compared { ...now, changed: true }
+      } else {
+        Compared { ...now, changed_other: true }
+      }
+    }
+    let links = match all.same {
+      Option::Some(id) => Links { ...step.links, parents: [id] },
+      Option::None => step.links,
+    }
+    let same =
+      all.same is Option::Some || (if all.any_relevant { !all.changed } else { !all.changed_other })
+    { step: Step { ...step, links, same }, seen: all.seen }
+  }
+}
+
+f said_of(narrow: Narrow, tree: Oid): Task<Result<bytes, GitError>> =
+  match narrow { Narrow::Exact { at } => at(tree).await?, _ => b"" }
+
 // The parents to go on to from a commit that's wanted.
 f followed(step: Step, route: Route): [Oid] =
   if route.first_parent { step.links.parents.slice(0, 1) } else { step.links.parents }
 
 // The commit `id`, and what it leads to.
 pub f step_at(source: Source, id: Oid): Task<Result<Step, GitError>> {
-  let links =
-    object::read_links(source.store.read_kind(id, Kind::Commit).await?, source.store.hash)?
-  Step { id, links: if source.shallow.has(id) { Links { ...links, parents: [] } } else { links } }
+  let data = source.store.read_kind(id, Kind::Commit).await?
+  let links = object::read_links(data, source.store.hash)?
+  Step {
+    id,
+    links: if source.shallow.has(id) { Links { ...links, parents: [] } } else { links },
+    data: if source.keeps { data } else { b"" },
+  }
 }
 
 // How many more unwanted commits to go through once all that are waiting are unwanted, in case one
@@ -135,6 +253,7 @@ struct Limiting {
   wanted: Option<Oid>, // one that was waiting and wanted, when last we looked
   steps: [Step],
   extra: i32,
+  seen: Map<Oid, Seen> = [:],
 }
 
 // Every commit on the route, the latest first, among some that turned out to be unwanted.
@@ -164,6 +283,15 @@ f limited(
       let on = for id in step.links.parents |marked| |s| met_unwanted(source, s, id).await?
       closing(on)
     } else {
+      // (Those that were named count, even if they're unwanted.)
+      let is_relevant = f(id: Oid) =
+        !taken.unwanted.has(id) || route.points.any(f(point) = !point.wanted && point.id == id)
+      let { step, seen } = narrowed(source, route, step, taken.seen, is_relevant).await?
+      let taken = if route.narrow is Narrow::All {
+        taken
+      } else {
+        Limiting { ...taken, known: taken.known.set(step.id, step.links.parents), seen }
+      }
       let on = for id in followed(step, route) |taken| |s| met(source, s, id).await?
       if is_after(step, route.until) { on } else { Limiting { ...on, steps: on.steps.push(step) } }
     }

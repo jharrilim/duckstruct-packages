@@ -488,14 +488,19 @@ pub f write(repo: Repo, manner: Manner, id: Oid, commit: Commit): Task<Result<by
 
 // `text`, of one commit, with what's to come before it or after it. That's an empty line between those
 // that take several, and for a format either the end of its line, or one between two.
-pub f placed(format: Format, text: bytes, is_first: boolean): bytes = match format {
-  Format::Oneline => text + b"\n",
+pub f placed(
+  format: Format,
+  text: bytes,
+  is_first: boolean,
+  end: bytes = b"\n",
+): bytes = match format {
+  Format::Oneline => text + end,
   Format::Custom { ends, is_empty } => if ends {
-    if is_empty { text } else { text + b"\n" }
+    if is_empty { text } else { text + end }
   } else {
-    if is_first { text } else { b"\n" + text }
+    if is_first { text } else { end + text }
   },
-  _ => if is_first { text } else { b"\n" + text },
+  _ => if is_first { text } else { end + text },
 }
 
 f short_id(repo: Repo, id: Oid): Task<Result<string, GitError>> =

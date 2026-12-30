@@ -1,0 +1,334 @@
+// How commits are shown: the flags that `log` and `show` share, and what they print.
+use diffs
+use diffs::{ Wanted }
+use file
+use flags::{ Flags, Parsed }
+use git::attributes
+use git::attributes::{ Attributes }
+use git::config
+use git::date
+use git::diff
+use git::diff::{ Source }
+use git::diff::combined
+use git::error::{ GitError, fail, io_if_there }
+use git::format
+use git::format::{ Format, Manner }
+use git::index
+use git::mailmap
+use git::mailmap::{ Mailmap }
+use git::notes
+use git::object
+use git::object::{ Commit, Kind }
+use git::oid::{ Oid }
+use git::pathspec::{ Pathspec }
+use git::repository::{ Repo }
+use git::revision
+use git::walk::{ Step }
+use os
+use out::{ Out }
+
+// What stands for no format: an empty one is one too, that shows nothing. (`--help` shows this.)
+let NOT_GIVEN = "as the settings say"
+
+pub f with_flags(flags: Flags): Flags = flags
+  .switch("oneline", "", "Each on a line: a short id and its subject")
+  .optional(
+    "format",
+    "",
+    NOT_GIVEN,
+    "medium",
+    "How to show each: oneline, short, medium, full, fuller, raw, reference, or a format such as `%h %s`",
+  )
+  .optional("pretty", "", NOT_GIVEN, "medium", "The same as --format")
+  .switch("abbrev-commit", "", "Short ids")
+  .switch("no-abbrev-commit", "", "Whole ids")
+  .optional("decorate", "", "", "short", "The refs that lead to each: short, full, auto or no")
+  .switch("no-decorate", "", "No refs")
+  .option(
+    "date",
+    "",
+    "",
+    "How to show dates: default, iso, iso-strict, rfc, short, relative, raw, unix, local or format:%Y-%m-%d",
+  )
+  .optional("color", "", "", "always", "When to use colors: always, never or auto")
+  .switch("no-color", "", "No colors")
+  .switch("notes", "", "Notes, even with a format, which has none unless it asks for them")
+  .switch("no-notes", "", "No notes")
+  .switch("no-mailmap", "", "People as their commits have them, whatever `.mailmap` says")
+  .switch(
+    "cc",
+    "",
+    "What a merge changed next to all of its parents, but only where it isn't as one of them has it",
+  )
+  .switch("combined", "c", "The same, with all that's different from every parent")
+  .switch("no-diff-merges", "", "Nothing of what merges changed")
+
+// How to show them: as the flags say, or else as the settings do.
+pub f manner_of(repo: Repo, given: Parsed): Task<Result<Manner, GitError>> {
+  let config = repo.config
+  let setting = f(name: string, otherwise: string) = match config.get(name) {
+    Option::Some(value) => value,
+    Option::None => otherwise,
+  }
+  let first = f(values: [string]) = match values.find(f(value) = value != "") {
+    Option::Some(value) => value,
+    Option::None => "",
+  }
+  let is_tty = os::stdout().is_tty()
+  let name = if given.on("oneline") {
+    "oneline"
+  } else {
+    match [given.get("format"), given.get("pretty"), setting("format.pretty", NOT_GIVEN)].find(
+      f(name) = name != NOT_GIVEN,
+    ) {
+      Option::Some(name) => name,
+      Option::None => "medium",
+    }
+  }
+  let color = if given.on("no-color") {
+    "never"
+  } else {
+    first([given.get("color"), setting("color.diff", ""), setting("color.ui", ""), "auto"])
+  }
+  let decorate = if given.on("no-decorate") {
+    "no"
+  } else {
+    first([given.get("decorate"), setting("log.decorate", ""), "auto"])
+  }
+  let whole = decorate == "full"
+  let is_shown = match decorate {
+    "auto" => is_tty,
+    "short" | "full" => true,
+    "no" => false,
+    _ => config::is_true(decorate),
+  }
+  let format = format::parse(name, config)?
+  if config.is_on("log.showsignature", false) {
+    fail(GitError::Unsupported { what: "`log.showSignature`" })?
+  }
+  let encoding = first([
+    setting("i18n.logoutputencoding", ""),
+    setting("i18n.commitencoding", ""),
+    "utf-8",
+  ]).to_lowercase()
+  if encoding != "utf-8" && encoding != "utf8" {
+    fail(GitError::Unsupported { what: "showing commits in ${encoding}" })?
+  }
+  let is_given =
+    given.on("oneline") || given.get("format") != NOT_GIVEN || given.get("pretty") != NOT_GIVEN
+  let shows_notes = !given.on("no-notes") && (given.on("notes") || !is_given)
+  Manner {
+    format,
+    look: date::named(first([given.get("date"), setting("log.date", ""), "default"]))?,
+    color: match color {
+      "auto" => is_tty,
+      "always" => true,
+      "never" => false,
+      _ => config::is_true(color) && is_tty,
+    },
+    short: !given.on("no-abbrev-commit")
+      && (
+        given.on("oneline") || given.on("abbrev-commit") || config.is_on("log.abbrevcommit", false)
+      ),
+    now: date::now(),
+    // A format that asks for them has them, whether or not they'd be shown otherwise.
+    names: if is_shown || format::asks_for_names(format) {
+      format::names(repo, whole).await?
+    } else {
+      format::NO_NAMES
+    },
+    people: if given.on("no-mailmap") || !config.is_on("log.mailmap", true) {
+      mailmap::NONE
+    } else {
+      people(repo).await?
+    },
+    paints: format::paints(config)?,
+    notes: if shows_notes || format::asks_for_notes(format) && !given.on("no-notes") {
+      Option::Some(notes::shown(repo).await?)
+    } else {
+      Option::None
+    },
+    shows_notes,
+  }
+}
+
+// From `.mailmap` in the working tree, and then from where the settings say. Without a working tree,
+// it's the one that was committed last, unless they say otherwise.
+f people(repo: Repo): Task<Result<Mailmap, GitError>> {
+  let in_file = f(path: string): Task<Result<bytes, GitError>> = if path == "" {
+    b""
+  } else {
+    match io_if_there(file::read_bytes(path).await)? {
+      Option::Some(data) => data + b"\n",
+      Option::None => b"",
+    }
+  }
+  let own = match repo.work_tree {
+    Option::Some(top) => in_file(top + "/.mailmap").await?,
+    Option::None => b"",
+  }
+  let name = match repo.config.get("mailmap.blob") {
+    Option::Some(name) => name,
+    Option::None => if repo.work_tree is Option::None { "HEAD:.mailmap" } else { "" },
+  }
+  let found = if name == "" { Option::None } else { revision::find(repo, name).await? }
+  let kept = match found {
+    Option::Some(id) => repo.store.read_kind(id, Kind::Blob).await? + b"\n",
+    Option::None => b"",
+  }
+  let other = match repo.config.get("mailmap.file") {
+    Option::Some(path) => path,
+    Option::None => "",
+  }
+  let home = match os::home() { Option::Some(home) => home, Option::None => "" }
+  mailmap::parse(
+    own
+      + kept
+      + in_file(if other.starts_with("~/") { home + other.slice(1) } else { other }).await?,
+  )
+}
+
+// What to show of what a merge changed: next to its first parent, or to all of them at once, in which case `Dense` leaves
+// out what's as one of them has it.
+pub enum Merges { None, First, Dense, Combined }
+
+pub struct Showing {
+  repo: Repo,
+  manner: Manner,
+  wanted: Wanted,
+  merges: Merges,
+  paths: Pathspec,
+  only_changes: boolean, // whether to leave out commits with nothing that's asked for
+}
+
+// `usual` is what to show of merges if the flags don't say.
+pub f showing(
+  repo: Repo,
+  given: Parsed,
+  paths: Pathspec,
+  is_patch: boolean,
+  usual: Merges,
+): Task<Result<Showing, GitError>> {
+  let asked = given.get("diff-merges").to_lowercase()
+  let merges = if given.on("no-diff-merges") {
+    Merges::None
+  } else if given.on("cc") {
+    Merges::Dense
+  } else if given.on("combined") {
+    Merges::Combined
+  } else if given.on("first-parent") && asked == "" {
+    Merges::First
+  } else {
+    match asked {
+      "" => usual,
+      "off" | "none" => Merges::None,
+      "first-parent" | "1" => Merges::First,
+      "combined" | "c" => Merges::Combined,
+      "dense-combined" | "cc" => Merges::Dense,
+      _ => Result::Err(GitError::Unsupported { what: "`--diff-merges=${asked}`" })?,
+    }
+  }
+  let is_asked = is_patch || given.on("cc") || given.on("combined")
+  let wanted = diffs::read(repo, given, is_asked, ("a/", "b/"), repo.prefix)?
+  Showing {
+    repo,
+    manner: manner_of(repo, given).await?,
+    wanted,
+    merges,
+    paths,
+    only_changes: !(wanted.pick is Option::None) || wanted.filter != "",
+  }
+}
+
+// What's been printed, and what's been read of attributes.
+pub struct Shown {
+  out: Out,
+  is_first: boolean = true,
+  attributes: Attributes = attributes::NONE,
+  count: i32 = 0, // how many commits
+}
+
+// Prints a commit, and what it changed.
+pub f write(
+  shown: Shown,
+  showing: Showing,
+  step: Step,
+): Task<Result<Shown, GitError | ProcessError>> {
+  let { repo, manner, wanted } = showing
+  let { id } = step
+  let commit = object::read_commit(step.data, repo.hash)?
+  let is_merge = commit.parents.length() > 1
+  let has_changes =
+    (wanted.any() || showing.only_changes) && !(is_merge && showing.merges is Merges::None)
+  let head = f(is_shown: boolean): Task<Result<bytes, GitError>> {
+    let text = format::write(repo, manner, id, commit).await?
+    let end = if wanted.zero { b"\0" } else { b"\n" }
+    let own = format::placed(manner.format, text, shown.is_first, end=end)
+    let is_empty = match manner.format { Format::Custom { is_empty } => is_empty, _ => false }
+    // (There's always one more line for a merge that's shown next to all its parents.)
+    let is_joined =
+      is_merge && (showing.merges is Merges::Dense || showing.merges is Merges::Combined)
+    let dashes = if wanted.patch && wanted.graph { b"---" } else { b"" }
+    if !is_shown || !wanted.any() || is_empty {
+      own
+    } else if is_joined {
+      own + end
+    } else if manner.format is Format::Oneline {
+      own
+    } else {
+      own + dashes + b"\n"
+    }
+  }
+  if !has_changes {
+    if showing.only_changes {
+      shown
+    } else {
+      Shown {
+        ...shown,
+        out: shown.out.put(head(false).await?)?,
+        is_first: false,
+        count: shown.count + 1,
+      }
+    }
+  } else {
+    let top = match repo.work_tree { Option::Some(top) => top, Option::None => "" }
+    let tree = Option::Some(commit.tree)
+    let parents = if repo.shallow.has(id) { [] } else { commit.parents }
+    let olds = for parent in (if showing.merges is Merges::First {
+      parents.slice(0, 1)
+    } else {
+      parents
+    }) {
+      Option::Some(
+        object::read_links(repo.store.read_kind(parent, Kind::Commit).await?, repo.hash)?.tree,
+      )
+    }
+    let olds = if olds.length() == 0 { [Option::None] } else { olds }
+    let each = for old in olds { diff::trees(repo.store, old, tree, showing.paths).await? }
+    let folders = diff::folders_of(each.flatten())
+    let attributes = if shown.attributes == attributes::NONE {
+      attributes::read(repo, top, index::EMPTY, folders).await?
+    } else {
+      attributes::with_folders(shown.attributes, repo, top, index::EMPTY, folders).await?
+    }
+    let source = Source { repo, top, index: index::EMPTY, attributes }
+    let settled = for pairs in each { diffs::settled(source, pairs, wanted).await? }
+    let next = Shown { ...shown, is_first: false, attributes, count: shown.count + 1 }
+    if each.length() == 1 {
+      if settled[0].length() == 0 && showing.only_changes {
+        Shown { ...shown, attributes }
+      } else {
+        let start = shown.out.put(head(settled[0].length() > 0).await?)?
+        Shown { ...next, out: diffs::write(start, source, settled[0], wanted).await? }
+      }
+    } else {
+      let joined = combined::joined(settled)
+      let start = shown.out.put(head(true).await?)?
+      let is_dense = showing.merges is Merges::Dense
+      Shown {
+        ...next,
+        out: diffs::write_merge(start, source, settled[0], joined, wanted, is_dense).await?,
+      }
+    }
+  }
+}

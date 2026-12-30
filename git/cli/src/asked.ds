@@ -3,15 +3,21 @@ use args::{ Usage }
 use file
 use flags::{ FlagError, Flags, Parsed }
 use git::date
-use git::error::{ GitError, io }
+use git::diff
+use git::error::{ GitError, fail, io }
 use git::glob
 use git::history::{ Choice }
-use git::object::{ Kind }
+use git::object
+use git::object::{ Kind, Person }
 use git::objects::{ Asked }
+use git::oid::{ Oid }
+use git::pathspec
+use git::pathspec::{ Pathspec }
 use git::repository::{ Repo }
 use git::revision
 use git::walk::{ Order, Point, Route }
 use os
+use regex::{ Regex }
 
 pub let HOW = "Use '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'"
 
@@ -36,34 +42,59 @@ pub f with_flags(flags: Flags): Flags = flags
   .switch("no-merges", "", "No merges")
   .number("min-parents", "", 0, "Only those with at least this many parents")
   .number("max-parents", "", -1, "Only those with at most this many")
+  .many("author", "", "Only by people whose name or address this pattern matches")
+  .many("committer", "", "Only committed by such people")
+  .many("grep", "", "Only those with a line in their message that this pattern matches")
+  .switch("all-match", "", "Only those that every --grep matches")
+  .switch("invert-grep", "", "Only those that no --grep matches")
+  .switch("regexp-ignore-case", "i", "Big and small letters are the same in those patterns")
+  .switch(
+    "extended-regexp",
+    "E",
+    "They're patterns in which `+`, `?`, `|` and brackets stand for others",
+  )
+  .switch("fixed-strings", "F", "They're plain text")
+  .switch("perl-regexp", "P", "They're as in Perl")
   .positional(
     "revisions",
     "Where to start: `main`, `^v1.0`, `main..topic`, --all, --branches, --tags, --remotes, --glob=<pattern>. After --not, what to leave out",
   )
 
 // What was asked for: commits, and anything else, which only `rev-list --objects` lists.
-pub struct Request { route: Route, choice: Choice, others: [Asked], is_empty: boolean }
+pub struct Request {
+  route: Route,
+  choice: Choice,
+  others: [Asked],
+  is_empty: boolean,
+  paths: Pathspec, // the only ones that count
+}
+
+// Which of the commits on the way to show.
+pub f choice_of(given: Parsed): Choice = Choice {
+  most: given.number("max-count") as i32,
+  skip: given.number("skip") as i32,
+  fewest_parents: if given.on("merges") { 2 } else { given.number("min-parents") as i32 },
+  most_parents: if given.on("no-merges") { 1 } else { given.number("max-parents") as i32 },
+  reverse: given.on("reverse"),
+}
 
 pub f read(
   repo: Repo,
   given: Parsed,
   otherwise: string,
 ): Task<Result<Request, GitError | FlagError | Usage>> {
-  match given.after_dashes() {
-    Option::Some(paths) => if paths.length() > 0 {
-      Result::Err(GitError::Unsupported { what: "history of only some paths" })?
-    },
-    Option::None => {},
-  }
   let none: [Named] = []
-  let words = given.rest()
+  let sorted = sorted(repo, given).await?
+  let words = sorted.revisions
+  let top = match repo.work_tree { Option::Some(top) => top, Option::None => "" }
+  let paths = pathspec::read(sorted.paths, repo.prefix, top)?
   let named = (for word in words |{ all: none, flip: false }| |s| {
     if word == "\0--not" { { ...s, flip: !s.flip } }
     else {
       let own = if word.starts_with("\0") {
         from_refs(repo, word.slice(1)).await?
       } else {
-        for point in points(repo, word, given.after_dashes() is Option::Some).await? {
+        for point in points(repo, word).await? {
           Named { point, name: word }
         }
       }
@@ -82,7 +113,7 @@ pub f read(
     for point in head(repo).await? { Named { point, name: otherwise } }
   }
   let start = { points: no_points(), others: no_others() }
-  let sorted = for one in all |start| |s| with_object(repo, s, one).await?
+  let named = for one in all |start| |s| with_object(repo, s, one).await?
   let now = date::now()
   let time = f(names: [string], seconds: string) {
     let text = match names.find(f(name) = given.get(name) != "") {
@@ -94,7 +125,7 @@ pub f read(
     else { Option::None }
   }
   let route = Route {
-    points: sorted.points,
+    points: named.points,
     order: if given.on("topo-order") {
       Order::Topological
     } else if given.on("date-order") {
@@ -105,15 +136,158 @@ pub f read(
     first_parent: given.on("first-parent"),
     since: time(["since", "after"], "max-age")?,
     until: time(["until", "before"], "min-age")?,
+    narrow: diff::narrow(repo.store, paths),
   }
-  let choice = Choice {
-    most: given.number("max-count") as i32,
-    skip: given.number("skip") as i32,
-    fewest_parents: if given.on("merges") { 2 } else { given.number("min-parents") as i32 },
-    most_parents: if given.on("no-merges") { 1 } else { given.number("max-parents") as i32 },
-    reverse: given.on("reverse"),
+  Request {
+    route,
+    choice: Choice { ...choice_of(given), matches: matches(repo, given)? },
+    others: named.others,
+    is_empty,
+    paths,
   }
-  Request { route, choice, others: sorted.others, is_empty }
+}
+
+// A command's words: revisions first, and then paths, which `--` may come before. Without that, each has to be one of
+// the two, and not both.
+pub struct Sorted { revisions: [string], paths: [string] }
+
+pub f sorted(repo: Repo, given: Parsed): Task<Result<Sorted, GitError | Usage>> {
+  let words = given.rest()
+  match given.after_dashes() {
+    Option::Some(paths) =>
+      Sorted { revisions: words.slice(0, words.length() - paths.length()), paths },
+    Option::None => {
+      let nothing: [string] = []
+      let done = for word in words |{ revisions: nothing, paths: nothing }| |s| {
+        let is_first = s.paths.length() == 0
+        if is_first && (word.starts_with("\0") || is_revision(repo, word).await?) {
+          { ...s, revisions: s.revisions.push(word) }
+        } else {
+          if !is_pattern(word) && !is_there(repo, word).await? {
+            Result::Err(GitError::Invalid {
+              why: if is_first {
+                "ambiguous argument '${word}': unknown revision or path not in the working tree.\n${HOW}"
+              } else {
+                "${word}: no such path in the working tree.\nUse 'git <command> -- <path>...' to specify paths that do not exist locally."
+              },
+            })?
+          }
+          { ...s, paths: s.paths.push(word) }
+        }
+      }
+      Sorted { revisions: done.revisions, paths: done.paths }
+    },
+  }
+}
+
+// Whether `word` is about files that needn't be there.
+f is_pattern(word: string): boolean = glob::is_pattern(word) || word.starts_with(":(")
+
+// (Outside a working tree, there are no files it could be.)
+f is_there(repo: Repo, word: string): Task<Result<boolean, GitError>> {
+  // (`:/` and `:!` say more of a path, which comes after.)
+  let own = if word.starts_with(":/") {
+    match repo.work_tree { Option::Some(top) => top + "/" + word.slice(2), Option::None => word }
+  } else if word.starts_with(":!") || word.starts_with(":^") {
+    word.slice(2)
+  } else {
+    word
+  }
+  let found = file::info(if own == "" { "." } else { own }, follow_links=false).await is Result::Ok
+  found && repo.is_in_work_tree(io(os::absolute("."))?)
+}
+
+f is_revision(repo: Repo, word: string): Task<Result<boolean, GitError>> {
+  let is_one = match revision::points(repo, word).await {
+    Result::Ok(_) => true,
+    Result::Err(error) => match error {
+      GitError::NotFound => false,
+      // (`:path` can be what's in the index, which we don't know of, but more likely it's `:!path`.)
+      GitError::Unsupported => if word.starts_with(":") { false } else { Result::Err(error)? },
+      _ => Result::Err(error)?,
+    },
+  }
+  if is_one && is_there(repo, word).await? {
+    fail(GitError::Invalid {
+      why: "ambiguous argument '${word}': both revision and filename\n" + HOW,
+    })?
+  }
+  is_one
+}
+
+// What one of `Sorted`'s revisions says.
+pub f points_of(repo: Repo, word: string): Task<Result<[Point], GitError | Usage>> =
+  if word.starts_with("\0") {
+    for one in from_refs(repo, word.slice(1)).await? { one.point }
+  } else {
+    points(repo, word).await?
+  }
+
+// Whether a commit is by the people, and has the words, that are asked for. `None` if none are.
+f matches(
+  repo: Repo,
+  given: Parsed,
+): Result<Option<f(Oid): Task<Result<boolean, GitError>>>, GitError> {
+  let any_case = given.on("regexp-ignore-case")
+  let all = f(name: string): Result<[Regex], GitError> = for text in given.all(name) {
+    let own = if given.on("fixed-strings") {
+      literal(text)
+    } else if given.on("extended-regexp") || given.on("perl-regexp") {
+      text
+    } else {
+      from_basic(text)
+    }
+    match Regex::compile((if any_case { "(?i)" } else { "" }) + own) {
+      Result::Ok(regex) => regex,
+      Result::Err(error) => Result::Err(GitError::Invalid { why: "${text}: ${error.message()}" })?,
+    }
+  }
+  let (authors, committers, words) = (all("author")?, all("committer")?, all("grep")?)
+  if authors.length() + committers.length() + words.length() == 0 {
+    Option::None
+  } else {
+    let is_by = f(patterns: [Regex], person: Person): boolean {
+      let line = (person.name + b" <" + person.email + b">").to_text_lossy()
+      patterns.length() == 0 || patterns.any(f(pattern) = pattern.is_match(line))
+    }
+    Option::Some(f(id: Oid): Task<Result<boolean, GitError>> {
+      let commit = object::read_commit(repo.store.read_kind(id, Kind::Commit).await?, repo.hash)?
+      let lines = commit.message.to_text_lossy().split("\n")
+      let has = f(pattern: Regex) = lines.any(f(line) = pattern.is_match(line))
+      let has_words = if words.length() == 0 {
+        true
+      } else {
+        let found = if given.on("all-match") { words.all(has) } else { words.any(has) }
+        found != given.on("invert-grep")
+      }
+      is_by(authors, commit.author) && is_by(committers, commit.committer) && has_words
+    })
+  }
+}
+
+// A pattern that matches only `text`.
+f literal(text: string): string = (for char in text.chars() {
+  if "\\.+*?()|[]{}^$".contains(char) { "\\" + char } else { char }
+}).join("")
+
+// A pattern as `grep` reads it, where `\\+` stands for others and `+` for itself, as one in which it's the other way round.
+f from_basic(text: string): string {
+  let start = { out: "", escaped: false, inside: false }
+  let done = for char in text.chars() |start| |s| {
+    let is_turned = "+?|(){}".contains(char)
+    if s.inside {
+      { ...s, out: s.out + char, inside: char != "]" }
+    } else if s.escaped {
+      { ...s, out: s.out + (if is_turned { char } else { "\\" + char }), escaped: false }
+    } else if char == "\\" {
+      { ...s, escaped: true }
+    } else if is_turned {
+      { ...s, out: s.out + "\\" + char }
+    } else {
+      { ...s, out: s.out + char, inside: char == "[" }
+    }
+  }
+  done.out + (if done.escaped { "\\\\" } else { "" })
 }
 
 struct Named { point: Point, name: string }
@@ -152,36 +326,14 @@ f with_object(
 }
 
 // What `main` or `a..b` says.
-f points(repo: Repo, word: string, is_surely: boolean): Task<Result<[Point], GitError | Usage>> {
-  let found = revision::points(repo, word).await
-  // (Outside a working tree, there are no files it could be.)
-  let is_file =
-    !is_surely && repo.is_in_work_tree(io(os::absolute("."))?) && file::exists(word).await
-  match found {
-    Result::Ok(points) => if is_file {
-      Result::Err(GitError::Invalid {
-        why: "ambiguous argument '${word}': both revision and filename\n" + HOW,
-      })?
-    } else {
-      points
-    },
-    Result::Err(error) => match error {
-      GitError::NotFound => if is_file {
-        Result::Err(GitError::Unsupported { what: "history of only some paths" })?
-      } else {
-        Result::Err(GitError::Invalid {
-          why: if is_surely {
-            "bad revision '${word}'"
-          } else {
-            "ambiguous argument '${word}': unknown revision or path not in the working tree.\n"
-              + HOW
-          },
-        })?
-      },
-      _ => Result::Err(error)?,
-    },
+f points(repo: Repo, word: string): Task<Result<[Point], GitError>> =
+  match revision::points(repo, word).await {
+    Result::Ok(points) => points,
+    Result::Err(error) => Result::Err(match error {
+      GitError::NotFound => GitError::Invalid { why: "bad revision '${word}'" },
+      _ => error,
+    })?,
   }
-}
 
 // Those `--all`, `--branches`, `--tags=v*` and the like stand for.
 f from_refs(repo: Repo, word: string): Task<Result<[Named], GitError>> {

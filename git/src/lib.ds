@@ -19,6 +19,8 @@
 // - commit.ds      makes a commit, and person.ds says who's making it
 // - status.ds      what's different between a commit, the index and the working tree: worktree.ds compares
 //                  those two, untracked.ds finds what's there besides, and rename.ds what was moved
+// - diff.ds        which files are different, and in diff/ how: lines.ds finds the lines, patch.ds makes hunks of
+//                  them, show.ds writes patches, combined.ds those of a merge, and stat.ds counts
 // - pathspec.ds    the paths that commands are given; ignore.ds and attributes.ds what `.gitignore` and
 //                  `.gitattributes` say, with pattern.ds for theirs
 // - convert.ds     what git changes in a file as it adds it, and as it checks it out
@@ -38,6 +40,12 @@ use commit::{ New }
 use config
 use convert
 use date
+use diff
+use diff::combined
+use diff::lines
+use diff::patch
+use diff::show
+use diff::stat
 use error
 use error::{ GitError, need }
 use format

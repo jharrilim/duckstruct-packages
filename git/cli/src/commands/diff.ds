@@ -1,0 +1,300 @@
+// `dgit diff`: what's different between commits, the index and the working tree.
+use flags::{ FlagError, Flags }
+use git::attributes
+use git::diff
+use git::diff::{ File, Pair, Source }
+use git::diff::combined
+use git::diff::combined::{ Joined }
+use git::diff::show
+use git::error::{ GitError, fail }
+use git::index
+use git::index::{ Index }
+use git::object
+use git::object::{ Kind }
+use git::oid::{ Oid }
+use git::pathspec
+use git::pathspec::{ Pathspec }
+use git::repository::{ Repo }
+use git::revision
+use git::status
+use git::status::{ Change, Status }
+use git::untracked::{ Others }
+use git::walk
+use git::worktree
+use root::src::args::{ Usage }
+use root::src::asked
+use root::src::diffs
+use root::src::out
+use root::src::out::{ Out }
+use root::src::paths
+use root::src::setup::{ Setup }
+use time
+
+pub f flags(): Flags = diffs::with_flags(
+  Flags::new(
+    "dgit diff",
+    "Shows what's different: in the working tree next to the index, or between commits.",
+  ),
+)
+  .switch("cached", "", "In the index next to the last commit, or the one that's named")
+  .switch("staged", "", "The same as --cached")
+  .switch("merge-base", "", "Start from where the two commits last were the same")
+  .optional("color", "", "", "always", "When to use colors: always, never or auto")
+  .switch("no-color", "", "No colors")
+  .switch("no-index", "", "Two files, whether or not they're in a repository")
+  .positional(
+    "revisions",
+    "One commit to compare with, or two, or `a..b`, or `a...b` for what `b` has done since it left `a`; and then files",
+  )
+
+pub f run(
+  setup: Setup,
+  args: [string],
+): Task<Result<i32, GitError | FlagError | ProcessError | Usage>> {
+  let done = shown(setup, args).await?
+  done.out.flush()?
+  done.status
+}
+
+// What it prints, and what it ends with.
+f shown(
+  setup: Setup,
+  args: [string],
+): Task<Result<{ out: Out, status: i32 }, GitError | FlagError | ProcessError | Usage>> {
+  let given = flags().parse(diffs::prepared(args))?
+  if given.on("no-index") { fail(GitError::Unsupported { what: "`--no-index`" })? }
+  let repo = setup.open().await?
+  let sorted = asked::sorted(repo, given).await?
+  let cached = given.on("cached") || given.on("staged")
+  let sides = (for word in sorted.revisions { sides_of(repo, word).await? }).flatten()
+  let kinds = if sides.length() >= 2 {
+    ("a/", "b/")
+  } else if sides.length() == 1 {
+    ("c/", if cached { "i/" } else { "w/" })
+  } else if cached {
+    ("c/", "i/")
+  } else {
+    ("i/", "w/")
+  }
+  let wanted = diffs::read(repo, given, true, kinds, repo.prefix)?
+  let top = match repo.work_tree { Option::Some(top) => top, Option::None => "" }
+  let named = pathspec::read(sorted.paths, repo.prefix, top)?
+  let sides = if given.on("merge-base") && sides.length() > 0 {
+    since_base(repo, sides).await?
+  } else {
+    sides
+  }
+  // (Between commits, git doesn't look at the index, even for attributes.)
+  let index = if sides.length() >= 2 {
+    index::EMPTY
+  } else {
+    index::open(repo.index, repo.hash).await?
+  }
+  let blobs = sides.any(f(side) = side.kind is Kind::Blob)
+  let pairs: [Pair] = if blobs {
+    if sides.length() != 2 || sides.any(f(side) = !(side.kind is Kind::Blob)) || cached {
+      fail(GitError::Unsupported { what: "comparing a file in a commit with something else" })?
+    }
+    let file = f(side: Named) = File { path: side.path, mode: side.mode, id: side.id }
+    let pair = Pair { change: Change::Modified, old: file(sides[0]), new: file(sides[1]) }
+    if sides[0].id == sides[1].id && sides[0].mode == sides[1].mode { [] } else { [pair] }
+  } else if sides.length() > 2 {
+    Result::Err(GitError::Unsupported { what: "comparing more than two commits" })?
+  } else if sides.length() == 2 {
+    if cached { Result::Err(Usage { why: "--cached takes at most one commit" })? }
+    diff::trees(repo.store, Option::Some(sides[0].id), Option::Some(sides[1].id), named).await?
+  } else if cached {
+    let head = if sides.length() == 1 {
+      Option::Some(sides[0].id)
+    } else {
+      status::head_tree(repo).await?
+    }
+    diff::staged(repo, head, index, named).await?
+  } else {
+    let top = paths::top(repo)?
+    let from = time::now()
+    let current = worktree::compare(repo, top, index, index.entries).await?
+    if !setup.only_needed && repo.config.is_on("diff.autorefreshindex", true) {
+      status::save(repo, top, Status {
+        rows: [],
+        others: Others { files: [], ignored: [], closed: [] },
+        index: worktree::refreshed(index, current),
+        from,
+        fresher: worktree::is_stale(index, current),
+      }).await
+    }
+    if sides.length() == 1 {
+      diff::here(repo, top, Option::Some(sides[0].id), index, current, named).await?
+    } else {
+      diff::unstaged(repo, top, index, current, named).await?
+    }
+  }
+  let clashes: [Pair] = if wanted.patch {
+    for pair in pairs where pair.sides.length() == 2 { pair }
+  } else {
+    []
+  }
+  let source = Source {
+    repo,
+    top,
+    index,
+    attributes: diff::attributes_for(repo, top, index, pairs).await?,
+  }
+  // Those come first, next to both sides at once.
+  let start = for pair in clashes |out::NOTHING| |out| {
+    let one = Joined {
+      path: pair.old.path,
+      parents: pair.sides,
+      changes: [Change::Modified, Change::Modified],
+      result: File { ...pair.new, is_here: true },
+    }
+    out.put(combined::text_of(source, one, wanted.manner).await?)?
+  }
+  let rest: [Pair] = for pair in pairs where !clashes.any(f(one) = one.old.path == pair.old.path) {
+    pair
+  }
+  let settled = diffs::settled(source, rest, wanted).await?
+  let out = diffs::write(start, source, settled, wanted).await?
+  let differs = if wanted.exit_code && wanted.is_loose() {
+    let shown = for pair in settled { show::text_of(source, pair, wanted.manner).await? }
+    shown.any(f(text) = text.length() > 0)
+  } else {
+    settled.length() + clashes.length() > 0
+  }
+  { out, status: if wanted.exit_code && differs { 1 } else { 0 } }
+}
+
+// What a word names: a commit's tree, or a file.
+struct Named { kind: Kind, id: Oid, commit: Option<Oid>, mode: i32, path: bytes }
+
+// Two for `a..b`, and for `a...b`, where the first is what they both started from.
+f sides_of(repo: Repo, word: string): Task<Result<[Named], GitError>> {
+  let dots = word.index_of("..")
+  if dots >= 0 {
+    let points = revision::points(repo, word).await?
+    let wanted = for point in points where point.wanted { point.id }
+    let others = for point in points where !point.wanted { point.id }
+    if others.length() == 0 {
+      fail(GitError::Invalid { why: "${word}: no merge base" })?
+    }
+    [named(repo, others[0], b"").await?, named(repo, wanted[wanted.length() - 1], b"").await?]
+  } else {
+    let own = if word.starts_with("^") { word.slice(1) } else { word }
+    let id = match revision::find(repo, own).await? {
+      Option::Some(id) => id,
+      Option::None => Result::Err(GitError::Invalid { why: "bad revision '${word}'" })?,
+    }
+    let colon = own.index_of(":")
+    [named(repo, id, if colon >= 0 { own.slice(colon + 1).to_bytes() } else { b"" }).await?]
+  }
+}
+
+f named(repo: Repo, id: Oid, path: bytes): Task<Result<Named, GitError>> {
+  match revision::peel(repo.store, id, Option::Some(Kind::Tree)).await? {
+    Option::Some(tree) => Named {
+      kind: Kind::Tree,
+      id: tree,
+      commit: revision::peel(repo.store, id, Option::Some(Kind::Commit)).await?,
+      mode: object::FOLDER,
+      path,
+    },
+    Option::None => Named {
+      kind: Kind::Blob,
+      id,
+      commit: Option::None,
+      mode: object::FILE,
+      path: if path.length() > 0 { path } else { id.hex().to_bytes() },
+    },
+  }
+}
+
+// With `--merge-base`: the first is where it and the second, or what's checked out, last were the same.
+f since_base(repo: Repo, sides: [Named]): Task<Result<[Named], GitError>> {
+  let commit = f(side: Named): Result<Oid, GitError> = match side.commit {
+    Option::Some(id) => id,
+    Option::None => Result::Err(GitError::Invalid { why: "--merge-base only works with commits" })?,
+  }
+  let other = if sides.length() > 1 {
+    commit(sides[1])?
+  } else {
+    revision::resolve_commit(repo, "HEAD").await?
+  }
+  let bases = walk::merge_bases(revision::source_of(repo), commit(sides[0])?, [other]).await?
+  if bases.length() == 0 { fail(GitError::Invalid { why: "no merge base found" })? }
+  if bases.length() > 1 { fail(GitError::Invalid { why: "multiple merge bases found" })? }
+  [named(repo, bases[0], b"").await?] + sides.slice(1)
+}
+
+use git::fixture
+use git::fixture::{ Fixture }
+use git::oid::{ Hash }
+use root::src::compared
+
+test "shows what git does" {
+  for hash in [Hash::Sha1, Hash::Sha256] {
+    with let made = fixture::messy(hash).await? {
+      let compare = f(settings: [string], args: [string]) {
+        let its = compared::its(made, settings, ["diff"] + args).await?
+        let ours = shown(compared::setup_for(made, settings), args).await?.out.held
+        assert(ours.to_text_lossy() == its, (settings + args).join(" "))
+      }
+      for args in [
+        [],
+        ["--cached"],
+        ["HEAD"],
+        ["HEAD", "--stat", "--summary"],
+        ["--cached", "-p", "--stat"],
+        ["HEAD", "--color"],
+        ["HEAD", "--raw", "-z"],
+        ["HEAD", "--numstat"],
+        ["--cached", "--name-status", "--no-renames"],
+        ["HEAD", "--name-only", "--diff-filter=d"],
+        ["-R", "-U1"],
+        ["HEAD", "--", "src", "*ed"],
+        ["HEAD", "--stat=50", "--", ":!src"],
+        ["--no-prefix", "--full-index"],
+        ["-Sother", "HEAD"],
+      ] {
+        compare([], args).await?
+      }
+      for settings in [
+        ["diff.mnemonicPrefix=true"],
+        ["diff.noprefix=true"],
+        ["diff.renames=false", "diff.context=1"],
+        ["color.diff=always", "color.diff.new=bold yellow", "core.whitespace=-trailing-space"],
+      ] {
+        compare(settings, ["HEAD"]).await?
+      }
+
+      // In the middle of a merge that has conflicts, and then with that done.
+      made.git(["add", "--all"]).await?
+      made.git(["commit", "-q", "-m", "Ours"]).await?
+      made.git(["checkout", "-q", "-b", "other", "HEAD~"]).await?
+      file::write(made.path + "/changed", "theirs\n").await?
+      file::write(made.path + "/same", "theirs\n").await?
+      made.git(["commit", "-q", "-a", "-m", "Theirs"]).await?
+      os::run("git", ["merge", "-q", "main"], cwd=made.path, env=fixture::ALWAYS).await?
+      for args in [
+        [],
+        ["--color"],
+        ["--stat"],
+        ["--name-status"],
+        ["--cached", "--raw"],
+        ["HEAD"],
+      ] {
+        compare([], args).await?
+      }
+      for args in [
+        ["HEAD", "main"],
+        ["HEAD...main"],
+        ["main..HEAD", "--stat"],
+        ["--merge-base", "main", "HEAD"],
+      ] {
+        compare([], args).await?
+      }
+    }
+  }
+}
+
+use file
+use os

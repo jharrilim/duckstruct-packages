@@ -5,6 +5,7 @@ use commands::cat_file
 use commands::checkout
 use commands::clone
 use commands::commit_tree
+use commands::diff
 use commands::fetch
 use commands::hash_object
 use commands::init
@@ -16,6 +17,7 @@ use commands::mv
 use commands::rev_list
 use commands::rev_parse
 use commands::rm
+use commands::show
 use commands::show_ref
 use commands::status
 use commands::write_tree
@@ -42,6 +44,8 @@ Usage: dgit [-C <folder>] [-c <name>=<value>] [--git-dir=<folder>] [--work-tree=
   rm            Takes files out of the index and the working tree
   mv            Moves files
   status        Shows what's changed, and what isn't in the repository
+  diff          Shows how files differ between commits, the index and the working tree
+  show          Shows a commit and what it changed, or a tag, tree or file
   checkout      Goes to another branch or commit
   ls-files      Lists the files in the index, or in the working tree
   write-tree    Makes a tree of what's in the index
@@ -87,6 +91,8 @@ f run(
     "rev-parse" => rev_parse::run(setup, rest).await?,
     "rev-list" => rev_list::run(setup, rest).await?,
     "log" => log::run(setup, rest).await?,
+    "diff" => diff::run(setup, rest).await?,
+    "show" => show::run(setup, rest).await?,
     "write-tree" => write_tree::run(setup, rest).await?,
     _ => if first.starts_with("--git-dir=") {
       run(rest, Setup { ...setup, repository: first.slice(10) }).await?

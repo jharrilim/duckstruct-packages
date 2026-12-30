@@ -1,0 +1,209 @@
+// `dgit show`: commits with what they changed, tags, trees and files.
+use flags::{ FlagError, Flags }
+use git::date
+use git::error::{ GitError }
+use git::format::{ Format }
+use git::history
+use git::history::{ Choice, History }
+use git::object
+use git::object::{ Kind, Person }
+use git::oid::{ Oid }
+use git::pathspec
+use git::repository::{ Repo }
+use git::revision
+use git::walk
+use git::walk::{ Source, Step }
+use root::src::args
+use root::src::args::{ Usage }
+use root::src::asked
+use root::src::commits
+use root::src::commits::{ Merges, Showing, Shown }
+use root::src::diffs
+use root::src::out
+use root::src::setup::{ Setup }
+
+pub f flags(): Flags = diffs::with_flags(
+  commits::with_flags(
+    asked::with_flags(Flags::new("dgit show", "Shows commits, tags, files and folders.")),
+  ),
+)
+
+pub f run(
+  setup: Setup,
+  args: [string],
+): Task<Result<i32, GitError | FlagError | ProcessError | Usage>> {
+  shown(setup, args).await?.out.flush()?
+  0
+}
+
+pub f shown(
+  setup: Setup,
+  args: [string],
+): Task<Result<Shown, GitError | FlagError | ProcessError | Usage>> {
+  let given = match flags().parse(args::prepared(diffs::prepared(args))) {
+    Result::Ok(given) => given,
+    Result::Err(error) => match error {
+      FlagError::Unknown { flag } =>
+        Result::Err(GitError::Invalid { why: "unrecognized argument: ${flag}" })?,
+      _ => Result::Err(error)?,
+    },
+  }
+  let repo = setup.open().await?
+  let sorted = asked::sorted(repo, given).await?
+  let top = match repo.work_tree { Option::Some(top) => top, Option::None => "" }
+  let paths = pathspec::read(sorted.paths, repo.prefix, top)?
+  let showing = commits::showing(repo, given, paths, true, Merges::Dense).await?
+  let words = if sorted.revisions.length() == 0 { ["HEAD"] } else { sorted.revisions }
+  let start = Shown { out: out::NOTHING }
+  // One that takes a walk to know what's meant is as in `log`.
+  let is_walk = words.any(
+    f(word) =
+      word.starts_with("\0")
+        || word.starts_with("^")
+        || word.contains("..")
+        || word.contains("^!")
+        || word.contains("^@"),
+  )
+  let choice = asked::choice_of(given)
+  if is_walk {
+    let request = asked::read(repo, given, "HEAD").await?
+    let walk =
+      walk::start(Source { ...revision::source_of(repo), keeps: true }, request.route).await?
+    let steps = history::all(History { walk, choice: request.choice }).await?
+    for step in steps |start| |shown| commits::write(shown, showing, step).await?
+  } else {
+    for word in words |start| |shown| {
+      let id = revision::resolve(repo, word).await?
+      one(shown, showing, choice, id, word).await?
+    }
+  }
+}
+
+f one(
+  shown: Shown,
+  showing: Showing,
+  choice: Choice,
+  id: Oid,
+  name: string,
+): Task<Result<Shown, GitError | ProcessError>> {
+  let { repo, manner } = showing
+  let object = repo.store.read(id).await?
+  let gap = if shown.is_first { "" } else { "\n" }
+  let title = f(text: string): bytes = if manner.color {
+    "${gap}${manner.paints.commit}${text}\x1b[m\n".to_bytes()
+  } else {
+    "${gap}${text}\n".to_bytes()
+  }
+  match object.kind {
+    Kind::Commit => {
+      let step = Step { id, links: object::read_links(object.data, repo.hash)?, data: object.data }
+      if history::fits(step, choice).await? {
+        commits::write(shown, showing, step).await?
+      } else {
+        shown
+      }
+    },
+    Kind::Blob => Shown { ...shown, out: shown.out.put(object.data)? },
+    Kind::Tree => {
+      let entries = object::read_tree(object.data, repo.hash)?
+      let names = for entry in entries |b""| |all|
+        all + entry.name + (if entry.is_folder() { b"/\n" } else { b"\n" })
+      Shown {
+        ...shown,
+        out: shown.out.put(title("tree ${name}") + b"\n" + names)?,
+        is_first: false,
+      }
+    },
+    Kind::Tag => {
+      let tag = object::read_tag(object.data, repo.hash)?
+      let tagger = match tag.tagger {
+        Option::Some(person) => tagger(showing, person)?,
+        Option::None => b"",
+      }
+      // (What's after the headers, with the empty line that ends them.)
+      let end = object.data.index_of(b"\n\n")
+      let message = if end < 0 { b"" } else { object.data.slice(end + 1) }
+      let out = shown.out.put(title("tag ${tag.name.to_text_lossy()}") + tagger + message)?
+      one(
+        Shown { ...shown, out, is_first: false },
+        showing,
+        choice,
+        tag.target,
+        tag.target.hex(),
+      ).await?
+    },
+  }
+}
+
+f tagger(showing: Showing, person: Person): Result<bytes, GitError> {
+  let { manner } = showing
+  let own = manner.people.of(person)
+  let by = own.name + b" <" + own.email + b">\n"
+  let when = date::shown(own, manner.look, manner.now)?
+  match manner.format {
+    Format::Oneline => b"",
+    Format::Custom => b"Tagger: " + by,
+    Format::Short => b"Tagger: " + by,
+    Format::Raw => b"Tagger: " + by,
+    Format::Full => b"Tagger: " + by,
+    Format::Fuller => b"Tagger:     " + by + "TaggerDate: ${when}\n".to_bytes(),
+    _ => b"Tagger: " + by + "Date:   ${when}\n".to_bytes(),
+  }
+}
+
+use file
+use git::fixture
+use git::oid::{ Hash }
+use os
+use root::src::commands::log
+use root::src::compared
+
+test "shows what git does, and so does log" {
+  for hash in [Hash::Sha1, Hash::Sha256] {
+    with let made = fixture::messy(hash).await? {
+      made.git(["add", "--all"]).await?
+      made.git(["commit", "-q", "-m", "Ours\n\nMore of it"]).await?
+      made.git(["tag", "-a", "v1", "-m", "One\n\nTwo"]).await?
+      made.git(["checkout", "-q", "-b", "other", "HEAD~"]).await?
+      file::write(made.path + "/changed", "theirs\n").await?
+      file::write(made.path + "/link2", "theirs\n").await?
+      made.git(["add", "--all"]).await?
+      made.git(["commit", "-q", "-m", "Theirs"]).await?
+      os::run("git", ["merge", "-q", "main"], cwd=made.path, env=fixture::ALWAYS).await?
+      file::write(made.path + "/changed", "both\ntheirs\n").await?
+      made.git(["commit", "-q", "-a", "-m", "Merged"]).await?
+      let setup = compared::setup_for(made)
+      for args in [
+        [],
+        ["--stat"],
+        ["-c", "--raw"],
+        ["HEAD~", "--color"],
+        ["HEAD~", "--oneline", "--name-only"],
+        ["HEAD~", "--stat", "-p", "--format=%h %s"],
+        ["v1"],
+        ["v1", "-s", "--pretty=fuller"],
+        ["HEAD:", "HEAD~:same"],
+        ["main..HEAD", "--first-parent", "--shortstat"],
+      ] {
+        let ours = shown(setup, args).await?.out.held.to_text_lossy()
+        assert(ours == compared::its(made, [], ["show"] + args).await?, args.join(" "))
+      }
+      for args in [
+        ["-p"],
+        ["--stat", "--reverse"],
+        ["--cc", "--oneline"],
+        ["--name-status", "--format=format:%s"],
+        ["-1", "--diff-filter=D", "--name-only"],
+        ["-Stheirs", "--oneline"],
+        ["--oneline", "--", "changed"],
+        ["--oneline", "--topo-order", "main..HEAD", "--", "changed", "link"],
+        ["--oneline", "--", "*.ds", ":!src/a.ds"],
+        ["--oneline", "--grep=^More", "--author=Duck"],
+        ["--oneline", "--grep=ours", "-i", "--invert-grep"],
+      ] {
+        let ours = log::shown(setup, args).await?.out.held.to_text_lossy()
+        assert(ours == compared::its(made, [], ["log"] + args).await?, args.join(" "))
+      }
+    }
+  }
+}

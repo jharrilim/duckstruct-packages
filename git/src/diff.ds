@@ -1,0 +1,463 @@
+// What's different between two trees, or one and the index or the working tree: a pair for each file.
+use attributes
+use attributes::{ Attributes }
+use error::{ GitError, io }
+use file
+use index::{ Entry, Index }
+use object
+use object::{ Kind, TreeEntry }
+use oid::{ Oid }
+use pathspec
+use pathspec::{ Pathspec }
+use rename
+use repository::{ Repo }
+use status
+use status::{ Change, Row }
+use store::{ Store }
+use tree
+use walk::{ Narrow }
+use worktree
+use worktree::{ Current }
+
+// A file as one side has it.
+pub struct File {
+  path: bytes,
+  mode: i32, // 0 if there's none
+  id: Oid, // zero if there's none, or if it's in the working tree and isn't as the index has it
+  is_here: boolean = false, // whether it's the one in the working tree
+}
+
+pub struct Pair {
+  change: Change,
+  old: File,
+  new: File,
+  sides: [File] = [], // for a `Clash` in the working tree, what each side of the merge has
+  score: i32 = 0, // for one that's `Moved` or `Copied`, how much is the same: see rename.ds
+}
+
+// The letter git has for each.
+pub f letter(change: Change): string = match change {
+  Change::Added => "A",
+  Change::Deleted => "D",
+  Change::Modified => "M",
+  Change::Retyped => "T",
+  Change::Moved => "R",
+  Change::Copied => "C",
+  Change::Clash => "U",
+}
+
+f none(repo_zero: Oid, path: bytes): File = File { path, mode: 0, id: repo_zero }
+
+// From one to the other: neither is `None`.
+f pair_of(old: File, new: File): Pair = Pair {
+  change: if old.mode == 0 {
+    Change::Added
+  } else if new.mode == 0 {
+    Change::Deleted
+  } else if old.mode & 0xf000 != new.mode & 0xf000 {
+    Change::Retyped
+  } else {
+    Change::Modified
+  },
+  old,
+  new,
+}
+
+// From the tree `old` to `new`, by path. `None` is for one with nothing in it.
+pub f trees(
+  store: Store,
+  old: Option<Oid>,
+  new: Option<Oid>,
+  paths: Pathspec = pathspec::ALL,
+): Task<Result<[Pair], GitError>> = if old == new {
+  []
+} else {
+  within(store, old, new, b"", paths).await?
+}
+
+f within(
+  store: Store,
+  old: Option<Oid>,
+  new: Option<Oid>,
+  path: bytes,
+  paths: Pathspec,
+): Task<Result<[Pair], GitError>> {
+  let ours = entries_of(store, old).await?
+  let theirs = entries_of(store, new).await?
+  let nothing: [Pair] = []
+  let zero = store.hash.zero()
+  let only = f(entry: TreeEntry, is_new: boolean): Task<Result<[Pair], GitError>> {
+    let whole = path + entry.name
+    if entry.is_folder() {
+      if !paths.may_have(whole) {
+        nothing
+      } else if is_new {
+        within(store, Option::None, Option::Some(entry.id), whole + b"/", paths).await?
+      } else {
+        within(store, Option::Some(entry.id), Option::None, whole + b"/", paths).await?
+      }
+    } else if !status::matches(paths, whole, entry.mode) {
+      nothing
+    } else {
+      let own = File { path: whole, mode: tree::canonical(entry.mode), id: entry.id }
+      [if is_new { pair_of(none(zero, whole), own) } else { pair_of(own, none(zero, whole)) }]
+    }
+  }
+  (while s.i < ours.length() || s.j < theirs.length() |{ i: 0i32, j: 0i32, all: nothing }| |s| {
+    let first =
+      if s.i >= ours.length() { 1i32 }
+      else if s.j >= theirs.length() { -1i32 }
+      else { order(ours[s.i], theirs[s.j]) }
+    if first < 0 {
+      { ...s, i: s.i + 1, all: s.all + only(ours[s.i], false).await? }
+    } else if first > 0 {
+      { ...s, j: s.j + 1, all: s.all + only(theirs[s.j], true).await? }
+    } else {
+      let (one, other) = (ours[s.i], theirs[s.j])
+      let whole = path + one.name
+      let next = { ...s, i: s.i + 1, j: s.j + 1 }
+      if one.id == other.id && one.mode == other.mode {
+        next
+      } else if one.is_folder() {
+        if paths.may_have(whole) {
+          let inside =
+            within(store, Option::Some(one.id), Option::Some(other.id), whole + b"/", paths).await?
+          { ...next, all: s.all + inside }
+        } else {
+          next
+        }
+      } else {
+        let from = File { path: whole, mode: tree::canonical(one.mode), id: one.id }
+        let to = File { path: whole, mode: tree::canonical(other.mode), id: other.id }
+        if from == to || !status::matches(paths, whole, one.mode) {
+          next
+        } else {
+          { ...next, all: s.all.push(pair_of(from, to)) }
+        }
+      }
+    }
+  }).all
+}
+
+// For a walk that's only about `paths`.
+pub f narrow(store: Store, paths: Pathspec): Narrow = if paths.is_all() {
+  Narrow::All
+} else if paths.items.all(f(item) = item.is_plain()) {
+  Narrow::Exact {
+    at: f(id: Oid): Task<Result<bytes, GitError>> {
+      let found = for item in paths.items { tree::at(store, id, item.path).await? }
+      // (It's as with no tree at all if there's nothing.)
+      if found.all(f(entry) = entry is Option::None) {
+        b""
+      } else {
+        for entry in found |b""| |all| match entry {
+          Option::Some(entry) => all + "${entry.mode} ".to_bytes() + entry.id.raw,
+          Option::None => all + b"none ",
+        }
+      }
+    },
+  }
+} else {
+  Narrow::Loose {
+    same: f(old: Option<Oid>, new: Oid): Task<Result<boolean, GitError>> =
+      trees(store, old, Option::Some(new), paths).await?.length() == 0,
+  }
+}
+
+f entries_of(store: Store, id: Option<Oid>): Task<Result<[TreeEntry], GitError>> = match id {
+  Option::Some(id) => object::read_tree(store.read_kind(id, Kind::Tree).await?, store.hash)?,
+  Option::None => [],
+}
+
+// Which comes first in a tree, where a folder is as if its name ended in `/`. It's 0 if they're the same.
+f order(one: TreeEntry, other: TreeEntry): i32 {
+  let key = f(entry: TreeEntry) = if entry.is_folder() { entry.name + b"/" } else { entry.name }
+  if one.name == other.name && one.is_folder() == other.is_folder() { 0i32 }
+  else if key(one) < key(other) { -1i32 }
+  else { 1i32 }
+}
+
+// From the tree `head` to the index. `None` is for when there are no commits yet.
+pub f staged(
+  repo: Repo,
+  head: Option<Oid>,
+  index: Index,
+  paths: Pathspec = pathspec::ALL,
+): Task<Result<[Pair], GitError>> {
+  let is_asked = f(entry: Entry) = status::matches(paths, entry.path, entry.mode)
+  let old = match head {
+    Option::Some(id) => tree::entries(repo.store, id).await?,
+    Option::None => [],
+  }
+  let rows = status::staged(
+    repo,
+    for entry in old where is_asked(entry) { entry },
+    for entry in index.entries where is_asked(entry) { entry },
+    status::Look { moves: false },
+  ).await?
+  for row in rows {
+    let of = f(version: status::Version) = File {
+      path: row.path,
+      mode: version.mode,
+      id: version.id,
+    }
+    if row.staged == Option::Some(Change::Clash) {
+      let before = old.find(f(entry) = entry.path == row.path)
+      match before {
+        Option::Some(entry) => Pair {
+          ...clash(repo, row.path),
+          old: File {
+            path: row.path,
+            mode: entry.mode,
+            id: entry.id,
+          },
+        },
+        Option::None => clash(repo, row.path),
+      }
+    } else {
+      pair_of(of(row.head), of(row.index))
+    }
+  }
+}
+
+f clash(repo: Repo, path: bytes): Pair {
+  let nothing = none(repo.hash.zero(), path)
+  Pair { change: Change::Clash, old: nothing, new: nothing }
+}
+
+// Where to read files from. `top` is "" if there's no working tree.
+pub struct Source { repo: Repo, top: string, index: Index, attributes: Attributes }
+
+// The attributes that count for the files of `pairs`.
+pub f attributes_for(
+  repo: Repo,
+  top: string,
+  index: Index,
+  pairs: [Pair],
+): Task<Result<Attributes, GitError>> = attributes::read(repo, top, index, folders_of(pairs)).await?
+
+// The folders its files are in, each once.
+pub f folders_of(pairs: [Pair]): [bytes] {
+  let nothing: Map<bytes, boolean> = [:]
+  (for pair in pairs |nothing| |all| all
+    .set(worktree::folder_of(pair.old.path), true)
+    .set(worktree::folder_of(pair.new.path), true)).keys()
+}
+
+impl Source {
+  // What's in a file, as git keeps it. A submodule has a line that says which commit it's at.
+  f data(self, file: File): Task<Result<bytes, GitError>> = if file.mode == 0 {
+    b""
+  } else if file.mode == object::SUBMODULE {
+    let id = self.id_of(file).await?
+    "Subproject commit ${id}".to_bytes() + self.note(file).await? + b"\n"
+  } else if file.is_here && !self.is_indexed(file) {
+    let info = io(file::info(worktree::place(self.top, file.path), follow_links=false).await)?
+    worktree::content(self.repo, self.top, self.index, self.attributes, file.path, info).await?.data
+  } else {
+    self.repo.store.read_kind(file.id, Kind::Blob).await?
+  }
+
+  // Whether the index has what's in the working tree there.
+  f is_indexed(self, file: File): boolean = match self.index.get(file.path) {
+    Option::Some(entry) => entry.id == file.id,
+    Option::None => false,
+  }
+
+  f id_of(self, file: File): Task<Result<Oid, GitError>> {
+    let zero = self.repo.hash.zero()
+    if file.mode == 0 || file.id != zero {
+      file.id
+    } else if file.mode == object::SUBMODULE {
+      match worktree::submodule_head(self.top, file.path, self.repo.hash).await? {
+        Option::Some(id) => id,
+        Option::None => match self.index.get(file.path) {
+          Option::Some(entry) => entry.id,
+          Option::None => zero,
+        },
+      }
+    } else {
+      object::id_of(self.repo.hash, Kind::Blob, self.data(file).await?)
+    }
+  }
+
+  // "-dirty" for a submodule in the working tree in which files have been changed.
+  f note(self, file: File): Task<Result<bytes, GitError>> = if file.mode != object::SUBMODULE
+    || !file.is_here {
+    b""
+  } else {
+    let entry = Entry { path: file.path, mode: file.mode, id: file.id }
+    let now = Current { mode: file.mode, same: true, seen: Option::None }
+    if status::inside(self.repo, self.top, entry, now).await?.changed { b"-dirty" } else { b"" }
+  }
+}
+
+// Without the files in the working tree that turn out to be just as the other side has them.
+f without_same(
+  repo: Repo,
+  top: string,
+  index: Index,
+  pairs: [Pair],
+): Task<Result<[Pair], GitError>> {
+  let zero = repo.hash.zero()
+  let nothing: [Pair] = []
+  let source = Source {
+    repo,
+    top,
+    index,
+    attributes: attributes_for(repo, top, index, pairs).await?,
+  }
+  for pair in pairs |nothing| |all| {
+    let is_doubtful =
+      pair.old.mode != 0
+        && pair.old.mode == pair.new.mode
+        && pair.new.is_here
+        && pair.new.id == zero
+    if is_doubtful
+      && source.id_of(pair.new).await? == pair.old.id
+      && !source.note(pair.new).await?.starts_with(b"-") {
+      all
+    } else {
+      all.push(pair)
+    }
+  }
+}
+
+// From the index to the working tree, of which `current` is what `worktree::compare` found. Files that aren't in
+// the index don't count. After each that's a `Clash` comes how the working tree is different from ours.
+pub f unstaged(
+  repo: Repo,
+  top: string,
+  index: Index,
+  current: [Current],
+  paths: Pathspec = pathspec::ALL,
+): Task<Result<[Pair], GitError>> {
+  let is_asked = f(entry: Entry) = status::matches(paths, entry.path, entry.mode)
+  let rows =
+    status::changed(repo, top, index, current, is_asked, status::Look { moves: false }).await?
+  let zero = repo.hash.zero()
+  (for row in rows {
+    let here = File { path: row.path, mode: row.mode, id: zero, is_here: row.mode != 0 }
+    if row.changed == Option::Some(Change::Clash) {
+      let stages = index.stages(row.path)
+      let side = f(stage: i32): [File] = for entry in stages where entry.stage == stage {
+        File { path: row.path, mode: entry.mode, id: entry.id }
+      }
+      let start = [Pair { ...clash(repo, row.path), sides: side(2) + side(3), new: here }]
+      match side(2).first() {
+        Option::Some(ours) => start + without_same(repo, top, index, [pair_of(ours, here)]).await?,
+        Option::None => start,
+      }
+    } else {
+      [pair_of(File { path: row.path, mode: row.index.mode, id: row.index.id }, here)]
+    }
+  }).flatten()
+}
+
+// From a tree to the working tree. Again, only files that are in the index or the tree count.
+pub f here(
+  repo: Repo,
+  top: string,
+  head: Option<Oid>,
+  index: Index,
+  current: [Current],
+  paths: Pathspec = pathspec::ALL,
+): Task<Result<[Pair], GitError>> {
+  let zero = repo.hash.zero()
+  let is_asked = f(entry: Entry) = status::matches(paths, entry.path, entry.mode)
+  let old = match head {
+    Option::Some(id) => for entry in tree::entries(repo.store, id).await? where is_asked(entry) {
+      entry
+    },
+    Option::None => [],
+  }
+  let nothing: [Pair] = []
+  let of = f(entry: Entry) = File { path: entry.path, mode: entry.mode, id: entry.id }
+  let gone = f(s: { at: i32, all: [Pair] }, end: Option<bytes>) = while s.at < old.length()
+    && match end { Option::Some(end) => old[s.at].path < end, Option::None => true } |s| |s|
+    { at: s.at + 1, all: s.all.push(pair_of(of(old[s.at]), none(zero, old[s.at].path))) }
+  let done = for i in 0..index.entries.length() where is_asked(index.entries[i])
+    && (i == 0 || index.entries[i - 1].path != index.entries[i].path) |{
+    at: 0i32,
+    all: nothing,
+  }| |s| {
+    let entry = index.entries[i]
+    let s = gone(s, Option::Some(entry.path))
+    let is_there = s.at < old.length() && old[s.at].path == entry.path
+    let mode = if current[i].mode == worktree::ODD { object::FILE } else { current[i].mode }
+    let same = current[i].same && entry.stage == 0 && !entry.intended
+    let now = File { path: entry.path, mode, id: if same { entry.id } else { zero }, is_here: true }
+    if !is_there {
+      if mode == 0 { s } else { { ...s, all: s.all.push(pair_of(none(zero, entry.path), now)) } }
+    } else {
+      let before = of(old[s.at])
+      let next = { ...s, at: s.at + 1 }
+      if mode == 0 {
+        { ...next, all: s.all.push(pair_of(before, none(zero, entry.path))) }
+      } else if before.mode == mode && (same && before.id == entry.id) {
+        next
+      } else {
+        { ...next, all: s.all.push(pair_of(before, now)) }
+      }
+    }
+  }
+  let all = gone(done, Option::None).all
+  // One may be as the tree has it, though the index has something else.
+  without_same(repo, top, index, all).await?
+}
+
+// The same pairs, but with files that were moved as one pair, and not as one that's gone and one that's new.
+pub f with_moves(
+  source: Source,
+  pairs: [Pair],
+  look: rename::Look = rename::Look {},
+): Task<Result<[Pair], GitError>> {
+  let gone = for i in 0..pairs.length() where pairs[i].change is Change::Deleted { i }
+  let new = for i in 0..pairs.length() where pairs[i].change is Change::Added { i }
+  if gone.length() == 0 || new.length() == 0 {
+    pairs
+  } else {
+    let nothing: Map<bytes, File> = [:]
+    // Now that they're needed, the ids of those in the working tree are known too.
+    let pairs = for pair in pairs {
+      let old = if pair.old.is_here {
+        File { ...pair.old, id: source.id_of(pair.old).await? }
+      } else {
+        pair.old
+      }
+      let new = if pair.new.is_here {
+        File { ...pair.new, id: source.id_of(pair.new).await? }
+      } else {
+        pair.new
+      }
+      if pair.change is Change::Deleted || pair.change is Change::Added {
+        Pair { ...pair, old, new }
+      } else {
+        pair
+      }
+    }
+    let side = f(file: File) = rename::Side { path: file.path, mode: file.mode, id: file.id }
+    let from = for i in gone { side(pairs[i].old) }
+    let to = for i in new {
+      rename::Side { ...side(pairs[i].new), id: source.id_of(pairs[i].new).await? }
+    }
+    let here = for i in gone + new |nothing| |all| {
+      let file = if pairs[i].old.mode == 0 { pairs[i].new } else { pairs[i].old }
+      if file.is_here { all.set(file.path, file) } else { all }
+    }
+    let read = f(side: rename::Side): Task<Result<bytes, GitError>> = match here.get(side.path) {
+      Option::Some(file) => source.data(file).await?,
+      Option::None => source.repo.store.read_kind(side.id, Kind::Blob).await?,
+    }
+    let moves = rename::find(from, to, look, read).await?
+    let unused: Map<i32, boolean> = [:]
+    let used = for move in moves |unused| |all| all.set(gone[move.from], true)
+    let all = for move in moves |pairs| |all| all.set(new[move.to], Pair {
+      ...pairs[new[move.to]],
+      change: Change::Moved,
+      old: pairs[gone[move.from]].old,
+      score: move.score,
+    })
+    for i in 0..all.length() where !used.has(i) { all[i] }
+  }
+}

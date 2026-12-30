@@ -1,0 +1,270 @@
+// How many lines changed in each file, as `git diff --stat` and the like show it.
+use patch
+use root::src::diff::{ Pair, Source }
+use root::src::error::{ GitError }
+use root::src::object
+use root::src::status::{ Change }
+use root::src::text
+use show
+use show::{ Manner }
+
+pub enum Kind { Text, Binary, Clash }
+
+pub struct Count {
+  pair: Pair,
+  kind: Kind,
+  added: i32, // lines, or bytes if it's `Binary`
+  gone: i32,
+}
+
+// `None` is for a file with nothing to say of: its lines are the same, as `manner` compares them.
+pub f count(source: Source, pair: Pair, manner: Manner): Task<Result<Option<Count>, GitError>> {
+  let { old, new } = pair
+  if pair.change is Change::Clash {
+    Option::Some(Count { pair, kind: Kind::Clash, added: 0, gone: 0 })
+  } else {
+    let (ours, theirs) = (source.data(old).await?, source.data(new).await?)
+    let same = ours == theirs
+    // (As git, which doesn't look whether a file in the working tree has only another mode.)
+    let known = same && old.id == new.id
+    if show::is_binary(source, old, ours) || show::is_binary(source, new, theirs) {
+      Option::Some(Count {
+        pair,
+        kind: Kind::Binary,
+        added: if known { 0 } else { theirs.length() },
+        gone: if known { 0 } else { ours.length() },
+      })
+    } else {
+      let compared =
+        patch::compare(if same { b"" } else { ours }, if same { b"" } else { theirs }, manner.look)
+      let sum = if manner.look.lines.minor {
+        let start = { added: 0i32, gone: 0i32 }
+        for hunk in patch::hunks_of(compared, manner.look) |start| |sum| {
+          added: sum.added + (hunk.lines.count(f(line) = line.side is patch::Side::New) as i32),
+          gone: sum.gone + (hunk.lines.count(f(line) = line.side is patch::Side::Old) as i32),
+        }
+      } else {
+        for change in compared.changes |{ added: 0i32, gone: 0i32 }| |sum|
+          { added: sum.added + change.added, gone: sum.gone + change.gone }
+      }
+      if pair.change is Change::Modified && sum.added + sum.gone == 0 && old.mode == new.mode {
+        Option::None
+      } else {
+        Option::Some(Count { pair, kind: Kind::Text, added: sum.added, gone: sum.gone })
+      }
+    }
+  }
+}
+
+// How wide it's to be. 0 is for what's usual.
+pub struct Widths { all: i32 = 80, name: i32 = 0, graph: i32 = 0, most: i32 = 0 }
+
+struct Colors { added: string, gone: string, end: string }
+
+f digits_in(number: i32): i32 = "${number}".length()
+
+// A part of `width`, which is at least 1 if there's anything.
+f scaled(count: i32, width: i32, most: i32): i32 = if count == 0 {
+  0
+} else {
+  1 + ((count as i64) * ((width - 1) as i64) / (most as i64)) as i32
+}
+
+// A line for each file, with a graph of how much was added and taken out, and then the sum.
+pub f graph(source: Source, counts: [Count], manner: Manner, widths: Widths): bytes {
+  let size = if widths.most > 0 && widths.most < counts.length() {
+    widths.most
+  } else {
+    counts.length()
+  }
+  let names = for count in counts.slice(0, size) { name_of(source, count.pair, manner) }
+  let largest = f(all: [i32]) = for one in all |0i32| |most| if one > most { one } else { most }
+  let longest = largest(for name in names { text::columns(name.to_text_lossy()) })
+  let most = largest(for count in counts.slice(0, size) where count.kind is Kind::Text {
+    count.added + count.gone
+  })
+  let special = largest(for count in counts.slice(0, size) {
+    match count.kind {
+      Kind::Text => 0i32,
+      Kind::Binary => 14 + digits_in(count.added) + digits_in(count.gone),
+      Kind::Clash => 8i32,
+    }
+  })
+  let has_binary = counts.slice(0, size).any(f(count) = count.kind is Kind::Binary)
+  let number = largest([digits_in(most), if has_binary { 3i32 } else { 0i32 }])
+  let all = largest([widths.all, 22 + number])
+  let wanted = if most + 4 > special { most } else { special - 4 }
+  let wanted = if widths.graph > 0 && widths.graph < wanted { widths.graph } else { wanted }
+  let name = if widths.name > 0 && widths.name < longest { widths.name } else { longest }
+  let room = if name + number + 6 + wanted <= all {
+    { name, graph: wanted }
+  } else {
+    let share = all * 3 / 8 - number - 6
+    let graph = if wanted > share { if share < 6 { 6i32 } else { share } } else { wanted }
+    let graph = if widths.graph > 0 && graph > widths.graph { widths.graph } else { graph }
+    let left = all - number - 6 - graph
+    if name > left { { name: left, graph } } else { { name, graph: all - number - 6 - name } }
+  }
+  let colors = match manner.paints {
+    Option::Some(paints) => Colors { added: paints.new, gone: paints.old, end: show::RESET },
+    Option::None => Colors { added: "", gone: "", end: "" },
+  }
+  let lines = for i in 0..size |b""| |out| {
+    let count = counts[i]
+    let start = " ".to_bytes() + cut(names[i], room.name) + b" | "
+    let number_of = f(value: string) = value.pad_start(number, " ").to_bytes()
+    out
+      + start
+      + (match count.kind {
+        Kind::Clash => number_of("Unmerged"),
+        Kind::Binary => if count.added + count.gone == 0 {
+          number_of("Bin")
+        } else {
+          number_of("Bin")
+            + " ${colors.gone}${count.gone}${colors.end} -> ${colors.added}${count.added}${colors.end} bytes".to_bytes()
+        },
+        Kind::Text => {
+          let sum = count.added + count.gone
+          let drawn = drawn(count.added, count.gone, room.graph, most)
+          let bar = f(sign: string, size: i32, color: string) =
+            if size > 0 { color + sign.repeat(size) + colors.end } else { "" }
+          number_of("${sum}")
+            + (
+              (if sum > 0 { " " } else { "" })
+                + bar("+", drawn.added, colors.added)
+                + bar("-", drawn.gone, colors.gone)
+            ).to_bytes()
+        },
+      })
+      + b"\n"
+  }
+  let more = if size < counts.length() { b" ...\n" } else { b"" }
+  lines + more + sum(counts)
+}
+
+// How many `+` and `-` there are for a file.
+f drawn(added: i32, gone: i32, width: i32, most: i32): { added: i32, gone: i32 } = if width > most {
+  { added, gone }
+} else {
+  let total = scaled(added + gone, width, most)
+  let total = if total < 2 && added > 0 && gone > 0 { 2 } else { total }
+  if added < gone {
+    let own = scaled(added, width, most)
+    { added: own, gone: total - own }
+  } else {
+    let own = scaled(gone, width, most)
+    { added: total - own, gone: own }
+  }
+}
+
+// A name with spaces up to `width`, or only its end if it's longer than that.
+f cut(name: bytes, width: i32): bytes {
+  let text = name.to_text_lossy()
+  let columns = text::columns(text)
+  if columns <= width {
+    name + " ".repeat(width - columns).to_bytes()
+  } else {
+    let room = if width > 3 { width - 3 } else { 0 }
+    let chars = text.chars()
+    let start = while s.columns > room && s.i < chars.length() |{ i: 0i32, columns }| |s|
+      { i: s.i + 1, columns: s.columns - text::columns(chars[s.i]) }
+    let rest = chars.slice(start.i).join("")
+    let slash = rest.index_of("/")
+    let end = if slash >= 0 { rest.slice(slash) } else { rest }
+    let left = room - text::columns(end)
+    ("..." + end + " ".repeat(if left > 0 { left } else { 0 })).to_bytes()
+  }
+}
+
+// ` 2 files changed, 3 insertions(+), 1 deletion(-)`
+pub f sum(counts: [Count]): bytes {
+  let start = { files: 0i32, added: 0i64, gone: 0i64 }
+  let all = for count in counts |start| |all| match count.kind {
+    Kind::Clash => all,
+    Kind::Binary => { ...all, files: all.files + 1 },
+    Kind::Text => {
+      files: all.files + 1,
+      added: all.added + (count.added as i64),
+      gone: all.gone + (count.gone as i64),
+    },
+  }
+  let files = " ${all.files} file${if all.files == 1 { "" } else { "s" }} changed"
+  if all.files == 0 {
+    b" 0 files changed\n"
+  } else {
+    let added = if all.added > 0i64 || all.gone == 0i64 {
+      ", ${all.added} insertion${if all.added == 1i64 { "" } else { "s" }}(+)"
+    } else {
+      ""
+    }
+    let gone = if all.gone > 0i64 || all.added == 0i64 {
+      ", ${all.gone} deletion${if all.gone == 1i64 { "" } else { "s" }}(-)"
+    } else {
+      ""
+    }
+    (files + added + gone + "\n").to_bytes()
+  }
+}
+
+// A file's name: for one that was moved, both, with what they share only once, as in `src/{a => b}/c.ds`.
+pub f name_of(source: Source, pair: Pair, manner: Manner): bytes {
+  let (old, new) = (show::own(pair.old.path, manner), show::own(pair.new.path, manner))
+  if old == new { show::quoted(source, old) } else { both(source, old, new) }
+}
+
+let SLASH = 47u8
+
+f both(source: Source, old: bytes, new: bytes): bytes {
+  let (quoted_old, quoted_new) = (show::quoted(source, old), show::quoted(source, new))
+  let (one, other) = (old.length(), new.length())
+  let shorter = if one < other { one } else { other }
+  let start = (while s.i < shorter && old[s.i] == new[s.i] |{ i: 0i32, start: 0i32 }| |s|
+    { i: s.i + 1, start: if old[s.i] == SLASH { s.i + 1 } else { s.start } }).start
+  // (What's shared at the end may begin with the slash that ends what's shared at the start.)
+  let most = shorter - start + (if start > 0 { 1 } else { 0 })
+  let end =
+    (while s.i < most && old[one - 1 - s.i] == new[other - 1 - s.i] |{ i: 0i32, end: 0i32 }| |s|
+      { i: s.i + 1, end: if old[one - 1 - s.i] == SLASH { s.i + 1 } else { s.end } }).end
+  let middle = f(path: bytes): bytes {
+    let to = path.length() - end
+    if to > start { path.slice(start, to) } else { b"" }
+  }
+  if quoted_old != old || quoted_new != new {
+    quoted_old + b" => " + quoted_new
+  } else if start + end == 0 {
+    old + b" => " + new
+  } else {
+    old.slice(0, start) + b"{" + middle(old) + b" => " + middle(new) + b"}" + old.slice(one - end)
+  }
+}
+
+// What else happened to a file: that it's new or gone, or was moved, or has another mode. It's "" if nothing did.
+pub f summary(source: Source, pair: Pair, manner: Manner): bytes {
+  let mode = f(mode: i32) = object::octal(mode).pad_start(6, "0").to_bytes()
+  // (Git gives whole names here, even if only what's in some folder is shown.)
+  let name = name_of(source, pair, Manner { ...manner, prefix: b"" })
+  let { old, new } = pair
+  let modes = if old.mode != 0 && new.mode != 0 && old.mode != new.mode {
+    b" mode change " + mode(old.mode) + b" => " + mode(new.mode)
+  } else {
+    b""
+  }
+  let percent = "${pair.score / 600}".to_bytes()
+  let moved = f(verb: bytes): bytes =
+    b" "
+      + verb
+      + b" "
+      + name
+      + b" ("
+      + percent
+      + b"%)\n"
+      + (if modes.length() > 0 { modes + b"\n" } else { b"" })
+  match pair.change {
+    Change::Added => b" create mode " + mode(new.mode) + b" " + name + b"\n",
+    Change::Deleted => b" delete mode " + mode(old.mode) + b" " + name + b"\n",
+    Change::Moved => moved(b"rename"),
+    Change::Copied => moved(b"copy"),
+    Change::Clash => b"",
+    _ => if modes.length() > 0 { modes + b" " + name + b"\n" } else { b"" },
+  }
+}

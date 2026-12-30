@@ -28,6 +28,9 @@ pub f run(
   let given = flags().parse(args::prepared(args))?
   let repo = setup.open().await?
   let request = asked::read(repo, given, "").await?
+  if given.on("objects") && !request.paths.is_all() {
+    Result::Err(GitError::Unsupported { what: "`--objects` with paths" })?
+  }
   if request.is_empty && !given.on("objects") {
     Result::Err(Usage { why: "rev-list needs a revision to start from" })?
   }

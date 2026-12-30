@@ -183,6 +183,9 @@ pub f within(prefix: string, other: string, top: string): Result<string, GitErro
 }
 
 impl Item {
+  // Whether it's a file or folder by its name, and nothing more.
+  f is_plain(self): boolean = self.wild is Option::None && !self.except && !self.any_case
+
   f match_of(self, path: bytes, leads: boolean): Match {
     let (own, length) = (self.path, self.path.length())
     if length == 0 {

@@ -14,6 +14,7 @@ pub struct Choice {
   fewest_parents: i32 = 0,
   most_parents: i32 = -1,
   reverse: boolean = false, // the last first, of those that would have been given
+  matches: Option<f(Oid): Task<Result<boolean, GitError>>> = Option::None, // what else they have to be
 }
 
 pub struct History {
@@ -59,7 +60,8 @@ f next(history: History): Task<Result<Part, GitError>> {
   let choice = history.choice
   let none: [Step] = []
   // With nothing left out, no more steps than are wanted: one further on could be missing.
-  let is_plain = choice.fewest_parents <= 0 && choice.most_parents < 0
+  let is_plain =
+    choice.fewest_parents <= 0 && choice.most_parents < 0 && choice.matches is Option::None
   let wanted = choice.skip + choice.most
   let size = if is_plain && choice.most >= 0 && wanted < history.size {
     wanted
@@ -70,7 +72,8 @@ f next(history: History): Task<Result<Part, GitError>> {
     Part { history: History { ...history, is_done: true }, steps: none }
   } else {
     let part = walk::more(history.walk, size).await?
-    let fitting = for step in part.steps where fits(step, choice) { step }
+    let fitting = for step in part.steps |none| |all|
+      if fits(step, choice).await? { all.push(step) } else { all }
     let count = fitting.length()
     let first = if choice.skip < count { choice.skip } else { count }
     let end = if choice.most >= 0 && first + choice.most < count {
@@ -91,9 +94,14 @@ f next(history: History): Task<Result<Part, GitError>> {
   }
 }
 
-f fits(step: Step, choice: Choice): boolean {
+// Whether it has as many parents as it's to have, and is what it has to be.
+pub f fits(step: Step, choice: Choice): Task<Result<boolean, GitError>> {
   let count = step.links.parents.length()
-  count >= choice.fewest_parents && (choice.most_parents < 0 || count <= choice.most_parents)
+  if count < choice.fewest_parents || choice.most_parents >= 0 && count > choice.most_parents {
+    false
+  } else {
+    match choice.matches { Option::Some(matches) => matches(step.id).await?, Option::None => true }
+  }
 }
 
 test "gives the commits git gives" {

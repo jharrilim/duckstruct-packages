@@ -1,0 +1,709 @@
+// Which lines of a text were taken out and put in to make another of it.
+//
+// It finds the fewest it can, as Eugene Myers' algorithm does ("An O(ND) Difference Algorithm and Its
+// Variations"), from both ends at once. As git does, it leaves out lines that surely changed first, gives up on
+// the very fewest when that would take long, and then slides each change to where it reads best.
+use root::src::text
+
+// Lines that were taken out, from `old` on, and those that were put in there, from `new` on.
+pub struct Change {
+  old: i32,
+  gone: i32, // how many
+  new: i32,
+  added: i32,
+  is_minor: boolean = false, // whether it's only empty lines, and those are to be left alone
+}
+
+// What two lines may differ in, and still be the same: nothing, whether they end in `\r\n`, the spaces at the
+// end, how many spaces there are where there are any, or all spaces.
+pub enum Spaces { Kept, LineEnds, Trailing, Amount, None }
+
+pub struct Look {
+  spaces: Spaces = Spaces::Kept,
+  is_least: boolean = false, // the very fewest, however long it takes
+  by_indent: boolean = true, // whether to go by how far lines are indented when sliding a change
+  minor: boolean = false, // whether to mark changes that are `is_minor`
+}
+
+// The lines of `data`, each with its newline, which the last may not have.
+pub f split(data: bytes): [bytes] {
+  let all = data.split(b"\n")
+  let last = all.length() - 1
+  let lines = for i in 0..last { all[i] + b"\n" }
+  if last < 0 || all[last].length() == 0 { lines } else { lines.push(all[last]) }
+}
+
+pub f changes(old: [bytes], new: [bytes], look: Look = Look {}): [Change] {
+  let numbered = numbered(old, new, look.spaces)
+  let { ours, theirs } = searched(numbered, look.is_least)
+  let ours = slid(numbered.old, old, ours, theirs, look.by_indent)
+  let theirs = slid(numbered.new, new, theirs, ours, look.by_indent)
+  let is_empty = f(line: bytes) = if look.spaces is Spaces::Kept {
+    line.length() <= 1
+  } else {
+    text::trimmed(line).length() == 0
+  }
+  for change in gathered(ours, theirs) {
+    let is_minor =
+      look.minor
+        && old.slice(change.old, change.old + change.gone).all(is_empty)
+        && new.slice(change.new, change.new + change.added).all(is_empty)
+    Change { ...change, is_minor }
+  }
+}
+
+// A number for each line, which is the same for those that count as the same line. `in_old` and `in_new` are how
+// often each number is there.
+struct Numbered { old: [i32], new: [i32], in_old: [i32], in_new: [i32] }
+
+f numbered(old: [bytes], new: [bytes], spaces: Spaces): Numbered {
+  let none: Map<bytes, i32> = [:]
+  let nothing: [i32] = []
+  let give = f(lines: [bytes], numbers: Map<bytes, i32>) =
+    for line in lines |{ all: nothing, numbers }| |s| {
+      let key = key_of(line, spaces)
+      let number = s.numbers.get_or(key, -1)
+      if number >= 0 {
+        { ...s, all: s.all.push(number) }
+      } else {
+        let next = s.numbers.length()
+        { all: s.all.push(next), numbers: s.numbers.set(key, next) }
+      }
+    }
+  let first = give(old, none)
+  let second = give(new, first.numbers)
+  let zeros = for _ in 0..second.numbers.length() { 0i32 }
+  let count = f(all: [i32]) = for number in all |zeros| |counts|
+    counts.set(number, counts[number] + 1)
+  Numbered {
+    old: first.all,
+    new: second.all,
+    in_old: count(first.all),
+    in_new: count(second.all),
+  }
+}
+
+// What's left of a line without the spaces that don't count.
+pub f key_of(line: bytes, spaces: Spaces): bytes = match spaces {
+  Spaces::Kept => line,
+  Spaces::LineEnds => if line.ends_with(b"\r\n") {
+    line.slice(0, line.length() - 2)
+  } else if line.ends_with(b"\n") {
+    line.slice(0, line.length() - 1)
+  } else {
+    line
+  },
+  Spaces::Trailing => line.slice(0, end_of(line)),
+  Spaces::Amount => {
+    let start: [u8] = []
+    (for i in 0..end_of(line) |start| |all| if !text::is_space(line[i]) {
+      all.push(line[i])
+    } else if i > 0 && text::is_space(line[i - 1]) {
+      all
+    } else {
+      all.push(text::SPACE)
+    }).to_bytes()
+  },
+  Spaces::None => (for byte in line where !text::is_space(byte) { byte }).to_bytes(),
+}
+
+// Where the spaces at the end of a line begin.
+f end_of(line: bytes): i32 = while i > 0 && text::is_space(line[i - 1]) |line.length()| |i| i - 1
+
+// Which lines changed: those of the first that were taken out, and those of the second that were put in.
+struct Changed { ours: [boolean], theirs: [boolean] }
+
+// About the square root of `n`: a power of 2.
+f root_of(n: i32): i32 = (while s.n > 0 |{ n, found: 1i32 }| |s|
+  { n: s.n >> 2, found: s.found << 1 }).found
+
+let MOST_ALIKE = 1024
+let FAR = 100
+
+f searched(numbered: Numbered, is_least: boolean): Changed {
+  let { old, new } = numbered
+  let shorter = if old.length() < new.length() { old.length() } else { new.length() }
+  let start = while i < shorter && old[i] == new[i] |0i32| |i| i + 1
+  let same_end = while i < shorter - start
+    && old[old.length() - 1 - i] == new[new.length() - 1 - i] |0i32| |i| i + 1
+  let ours = left(old, start, old.length() - same_end, numbered.in_new, is_least)
+  let theirs = left(new, start, new.length() - same_end, numbered.in_old, is_least)
+  let a = for i in ours.kept { old[i] }
+  let b = for i in theirs.kept { new[i] }
+  let found = compared(a, b, is_least)
+  let mark = f(changed: [boolean], kept: [i32], which: [boolean]) =
+    for i in 0..kept.length() where which[i] |changed| |all| all.set(kept[i], true)
+  Changed {
+    ours: mark(ours.changed, ours.kept, found.ours),
+    theirs: mark(theirs.changed, theirs.kept, found.theirs),
+  }
+}
+
+// Which lines of a side to compare. The others have changed, or are the same at the start and the end.
+struct Left { changed: [boolean], kept: [i32] }
+
+// Leaves out lines that the other side doesn't have, and those it has very many of, if they're among such.
+f left(all: [i32], start: i32, end: i32, in_other: [i32], is_least: boolean): Left {
+  let about = root_of(all.length())
+  let many = if about < MOST_ALIKE { about } else { MOST_ALIKE }
+  // 0 for none, 1 for some, and 2 for many.
+  let kinds = for i in start..end {
+    let count = in_other[all[i]]
+    if count == 0 { 0i32 } else if count >= many && !is_least { 2i32 } else { 1i32 }
+  }
+  let nothing: [i32] = []
+  let same = for _ in 0..all.length() { false }
+  for i in 0..kinds.length() |Left { changed: same, kept: nothing }| |s| {
+    if kinds[i] == 1 || kinds[i] == 2 && !is_noise(kinds, i) {
+      Left { ...s, kept: s.kept.push(start + i) }
+    } else {
+      Left { ...s, changed: s.changed.set(start + i, true) }
+    }
+  }
+}
+
+// Whether the line `at`, of which there are many, is between ones that are gone, with few others like itself.
+f is_noise(kinds: [i32], at: i32): boolean {
+  let first = if at > FAR { at - FAR } else { 0 }
+  let last = if at + FAR < kinds.length() { at + FAR } else { kinds.length() - 1 }
+  let nothing = { gone: 0i32, many: 1i32 }
+  let count = f(s: { gone: i32, many: i32 }, kind: i32) =
+    if kind == 0 { { ...s, gone: s.gone + 1 } } else { { ...s, many: s.many + 1 } }
+  let before = (while s.i >= first && kinds[s.i] != 1 |{ i: at - 1, all: nothing }| |s|
+    { i: s.i - 1, all: count(s.all, kinds[s.i]) }).all
+  let after = (while s.i <= last && kinds[s.i] != 1 |{ i: at + 1, all: nothing }| |s|
+    { i: s.i + 1, all: count(s.all, kinds[s.i]) }).all
+  let many = before.many + after.many
+  before.gone > 0 && after.gone > 0 && many * 4 < many + before.gone + after.gone
+}
+
+// A part of both sides to compare: from `a` up to `a_end` of the first, and so on.
+struct Box { a: i32, a_end: i32, b: i32, b_end: i32, is_least: boolean }
+
+// How far the best path on each diagonal has got, from the start (`ahead`) and from the end (`back`), as a place
+// in the first side. A diagonal is a place in the first side less the one in the second, and `middle` is where 0 is.
+struct Paths { ahead: [i32], back: [i32], middle: i32 }
+
+// How long to look for the fewest changes, and what counts as a long run of lines that are the same.
+struct Effort { most: i32, enough: i32, run: i32 }
+
+let NEVER = 0x7fffffff
+
+f compared(a: [i32], b: [i32], is_least: boolean): Changed {
+  let size = a.length() + b.length() + 3
+  let most = root_of(size)
+  let effort = Effort { most: if most < 256 { 256 } else { most }, enough: 256, run: 20 }
+  let zeros = for _ in 0..size { 0i32 }
+  let whole = Box { a: 0, a_end: a.length(), b: 0, b_end: b.length(), is_least }
+  let start = {
+    boxes: [whole],
+    paths: Paths { ahead: zeros, back: zeros, middle: b.length() + 1 },
+    ours: for _ in a { false },
+    theirs: for _ in b { false },
+  }
+  let done = while s.boxes.length() > 0 |start| |s| {
+    let last = s.boxes.length() - 1
+    let box = shrunk(a, b, s.boxes[last])
+    let rest = s.boxes.slice(0, last)
+    if box.a == box.a_end {
+      let theirs = for i in box.b..box.b_end |s.theirs| |all| all.set(i, true)
+      { ...s, boxes: rest, theirs }
+    } else if box.b == box.b_end {
+      let ours = for i in box.a..box.a_end |s.ours| |all| all.set(i, true)
+      { ...s, boxes: rest, ours }
+    } else {
+      let found = halved(a, b, box, s.paths, effort)
+      let { a: x, b: y } = found
+      let first = Box { ...box, a_end: x, b_end: y, is_least: found.first_least }
+      let second = Box { ...box, a: x, b: y, is_least: found.second_least }
+      { ...s, boxes: rest.push(second).push(first), paths: found.paths }
+    }
+  }
+  Changed { ours: done.ours, theirs: done.theirs }
+}
+
+// Without the lines that are the same at both ends.
+f shrunk(a: [i32], b: [i32], box: Box): Box {
+  let from = while box.a + i < box.a_end
+    && box.b + i < box.b_end
+    && a[box.a + i] == b[box.b + i] |0i32| |i| i + 1
+  let to = while box.a + from < box.a_end - i
+    && box.b + from < box.b_end - i
+    && a[box.a_end - 1 - i] == b[box.b_end - 1 - i] |0i32| |i| i + 1
+  Box {
+    ...box,
+    a: box.a + from,
+    b: box.b + from,
+    a_end: box.a_end - to,
+    b_end: box.b_end - to,
+  }
+}
+
+// Where such a path is: `kind` is 0 for nowhere, 1 if it's good up to there, and 2 if it's good from there on.
+struct Place { a: i32, b: i32, kind: i32 }
+
+let NO_PLACE = Place { a: 0, b: 0, kind: 0 }
+
+// Where a good path goes through the middle of a box, and whether to look for the fewest changes in each half.
+struct Halved { a: i32, b: i32, first_least: boolean, second_least: boolean, paths: Paths }
+
+// The diagonals a search has got to, from `low` to `high`. Each step does every other one.
+struct Spread { low: i32, high: i32 }
+
+f halved(a: [i32], b: [i32], box: Box, paths: Paths, effort: Effort): Halved {
+  let middle = paths.middle
+  let (lowest, highest) = (box.a - box.b_end, box.a_end - box.b)
+  let (start, end) = (box.a - box.b, box.a_end - box.b_end)
+  let is_odd = (start - end) & 1 != 0
+  let begun = {
+    ahead: paths.ahead.set(middle + start, box.a),
+    back: paths.back.set(middle + end, box.a_end),
+    there: Spread { low: start, high: start },
+    here: Spread { low: end, high: end },
+    cost: 1i32,
+    at: -1i32, // where the paths meet, once they have
+    at_b: 0i32,
+    kind: 0i32, // as a `Place` has it
+  }
+  let done = while s.at < 0 |begun| |s| {
+    let there = wider(s.there, lowest, highest)
+    let ahead = around(s.ahead, middle, s.there, there, -1)
+    let first = forward(a, b, box, ahead, s.back, middle, there, s.here, is_odd, effort.run)
+    if first.at >= 0 {
+      { ...s, ahead: first.reach, at: first.at, at_b: first.at_b }
+    } else {
+      let here = wider(s.here, lowest, highest)
+      let back = around(s.back, middle, s.here, here, NEVER)
+      let second = backward(a, b, box, back, first.reach, middle, here, there, !is_odd, effort.run)
+      let next = {
+        ahead: first.reach,
+        back: second.reach,
+        there,
+        here,
+        cost: s.cost + 1,
+        at: second.at,
+        at_b: second.at_b,
+        kind: 0i32,
+      }
+      if second.at >= 0 || box.is_least {
+        next
+      } else {
+        let good = if (first.is_long || second.is_long) && s.cost > effort.enough {
+          promising(a, b, box, next.ahead, next.back, middle, there, here, s.cost, effort.run)
+        } else {
+          NO_PLACE
+        }
+        let place = if good.kind == 0 && s.cost >= effort.most {
+          furthest(box, next.ahead, next.back, middle, there, here)
+        } else {
+          good
+        }
+        if place.kind == 0 {
+          next
+        } else {
+          { ...next, at: place.a, at_b: place.b, kind: place.kind }
+        }
+      }
+    }
+  }
+  Halved {
+    a: done.at,
+    b: done.at_b,
+    first_least: done.kind != 2,
+    second_least: done.kind != 1,
+    paths: Paths { ahead: done.ahead, back: done.back, middle },
+  }
+}
+
+// One more on each side, or one less where that's outside the box.
+f wider(spread: Spread, lowest: i32, highest: i32): Spread = Spread {
+  low: if spread.low > lowest { spread.low - 1 } else { spread.low + 1 },
+  high: if spread.high < highest { spread.high + 1 } else { spread.high - 1 },
+}
+
+// `value`, which is no use to a path, just outside what a search has got to.
+f around(reach: [i32], middle: i32, before: Spread, now: Spread, value: i32): [i32] {
+  let low = if now.low < before.low { reach.set(middle + now.low - 1, value) } else { reach }
+  if now.high > before.high { low.set(middle + now.high + 1, value) } else { low }
+}
+
+// After a step: how far each path has got, where it met one from the other end (or -1), and whether there was a
+// long run of lines that are the same.
+struct Step { reach: [i32], at: i32, at_b: i32, is_long: boolean }
+
+f forward(
+  a: [i32],
+  b: [i32],
+  box: Box,
+  ahead: [i32],
+  back: [i32],
+  middle: i32,
+  spread: Spread,
+  other: Spread,
+  meets: boolean,
+  run: i32,
+): Step {
+  let start = { reach: ahead, d: spread.high, at: -1i32, at_b: 0i32, is_long: false }
+  let done = while s.d >= spread.low && s.at < 0 |start| |s| {
+    let d = s.d
+    let (down, up) = (s.reach[middle + d - 1], s.reach[middle + d + 1])
+    let from = if down >= up { down + 1 } else { up }
+    let to = while i < box.a_end && i - d < box.b_end && a[i] == b[i - d] |from| |i| i + 1
+    let is_met = meets && other.low <= d && d <= other.high && back[middle + d] <= to
+    {
+      reach: s.reach.set(middle + d, to),
+      d: d - 2,
+      at: if is_met { to } else { -1i32 },
+      at_b: to - d,
+      is_long: s.is_long || to - from > run,
+    }
+  }
+  Step { reach: done.reach, at: done.at, at_b: done.at_b, is_long: done.is_long }
+}
+
+f backward(
+  a: [i32],
+  b: [i32],
+  box: Box,
+  back: [i32],
+  ahead: [i32],
+  middle: i32,
+  spread: Spread,
+  other: Spread,
+  meets: boolean,
+  run: i32,
+): Step {
+  let start = { reach: back, d: spread.high, at: -1i32, at_b: 0i32, is_long: false }
+  let done = while s.d >= spread.low && s.at < 0 |start| |s| {
+    let d = s.d
+    let (down, up) = (s.reach[middle + d - 1], s.reach[middle + d + 1])
+    let from = if down < up { down } else { up - 1 }
+    let to = while i > box.a && i - d > box.b && a[i - 1] == b[i - d - 1] |from| |i| i - 1
+    let is_met = meets && other.low <= d && d <= other.high && to <= ahead[middle + d]
+    {
+      reach: s.reach.set(middle + d, to),
+      d: d - 2,
+      at: if is_met { to } else { -1i32 },
+      at_b: to - d,
+      is_long: s.is_long || from - to > run,
+    }
+  }
+  Step { reach: done.reach, at: done.at, at_b: done.at_b, is_long: done.is_long }
+}
+
+// A path that has got much further than its cost would let one expect, and has a long run just there.
+f promising(
+  a: [i32],
+  b: [i32],
+  box: Box,
+  ahead: [i32],
+  back: [i32],
+  middle: i32,
+  there: Spread,
+  here: Spread,
+  cost: i32,
+  run: i32,
+): Place {
+  let far = f(d: i32, from: i32) = if d > from { d - from } else { from - d }
+  let (start, end) = (box.a - box.b, box.a_end - box.b_end)
+  let nothing = { d: there.high, best: 0i32, a: 0i32, b: 0i32 }
+  let first = while s.d >= there.low |nothing| |s| {
+    let d = s.d
+    let x = ahead[middle + d]
+    let y = x - d
+    let value = x - box.a + (y - box.b) - far(d, start)
+    if value > 4 * cost
+      && value > s.best
+      && box.a + run <= x
+      && x < box.a_end
+      && box.b + run <= y
+      && y < box.b_end
+      && is_run(a, b, x - run, y - run, run) {
+      { d: d - 2, best: value, a: x, b: y }
+    } else {
+      { ...s, d: d - 2 }
+    }
+  }
+  if first.best > 0 {
+    Place { a: first.a, b: first.b, kind: 1 }
+  } else {
+    let second = while s.d >= here.low |{ ...nothing, d: here.high }| |s| {
+      let d = s.d
+      let x = back[middle + d]
+      let y = x - d
+      let value = box.a_end - x + (box.b_end - y) - far(d, end)
+      if value > 4 * cost
+        && value > s.best
+        && box.a < x
+        && x <= box.a_end - run
+        && box.b < y
+        && y <= box.b_end - run
+        && is_run(a, b, x, y, run) {
+        { d: d - 2, best: value, a: x, b: y }
+      } else {
+        { ...s, d: d - 2 }
+      }
+    }
+    if second.best > 0 { Place { a: second.a, b: second.b, kind: 2 } } else { NO_PLACE }
+  }
+}
+
+f is_run(a: [i32], b: [i32], x: i32, y: i32, count: i32): boolean =
+  (while i < count && a[x + i] == b[y + i] |0i32| |i| i + 1) == count
+
+// The path that has got the furthest, from either end.
+f furthest(box: Box, ahead: [i32], back: [i32], middle: i32, there: Spread, here: Spread): Place {
+  let first = while s.d >= there.low |{ d: there.high, sum: -1i32, a: -1i32 }| |s| {
+    let reach = ahead[middle + s.d]
+    let x = if reach < box.a_end { reach } else { box.a_end }
+    let x = if box.b_end < x - s.d { box.b_end + s.d } else { x }
+    let sum = x + (x - s.d)
+    if s.sum < sum { { d: s.d - 2, sum, a: x } } else { { ...s, d: s.d - 2 } }
+  }
+  let second = while s.d >= here.low |{ d: here.high, sum: NEVER, a: NEVER }| |s| {
+    let reach = back[middle + s.d]
+    let x = if reach > box.a { reach } else { box.a }
+    let x = if x - s.d < box.b { box.b + s.d } else { x }
+    let sum = x + (x - s.d)
+    if sum < s.sum { { d: s.d - 2, sum, a: x } } else { { ...s, d: s.d - 2 } }
+  }
+  if box.a_end + box.b_end - second.sum < first.sum - (box.a + box.b) {
+    Place { a: first.a, b: first.sum - first.a, kind: 1 }
+  } else {
+    Place { a: second.a, b: second.sum - second.a, kind: 2 }
+  }
+}
+
+// The changed lines from `start` up to `end`. Between any two lines that haven't changed there's one of these,
+// which may be empty, so each on one side goes with one on the other.
+struct Group { start: i32, end: i32 }
+
+f is_in(changed: [boolean], i: i32): boolean = i >= 0 && i < changed.length() && changed[i]
+
+f after(changed: [boolean], start: i32): Group =
+  Group { start, end: while is_in(changed, i) |start| |i| i + 1 }
+
+f before(changed: [boolean], end: i32): Group =
+  Group { start: while is_in(changed, i - 1) |end| |i| i - 1, end }
+
+struct Sliding { changed: [boolean], own: Group, other: Group }
+
+// Up by a line, and into the group above if that's then next to it.
+f up(s: Sliding, others: [boolean]): Sliding {
+  let start = s.own.start - 1
+  let end = s.own.end - 1
+  let changed = s.changed.set(start, true).set(end, false)
+  let joined = while is_in(changed, i - 1) |start| |i| i - 1
+  Sliding {
+    changed,
+    own: Group { start: joined, end },
+    other: before(others, s.other.start - 1),
+  }
+}
+
+f down(s: Sliding, others: [boolean]): Sliding {
+  let changed = s.changed.set(s.own.start, false).set(s.own.end, true)
+  let joined = while is_in(changed, i) |s.own.end + 1| |i| i + 1
+  Sliding {
+    changed,
+    own: Group { start: s.own.start + 1, end: joined },
+    other: after(others, s.other.end + 1),
+  }
+}
+
+let FARTHEST = 100
+
+// Some changes could as well be further up or down: with `a b a b`, either `a b` may be the new one. This puts
+// each beside a change on the other side if it can, and else where it's likely to be a whole block of lines.
+f slid(
+  numbers: [i32],
+  lines: [bytes],
+  changed: [boolean],
+  others: [boolean],
+  by_indent: boolean,
+): [boolean] {
+  let count = numbers.length()
+  let goes_up = f(own: Group) = own.start > 0 && numbers[own.start - 1] == numbers[own.end - 1]
+  let goes_down = f(own: Group) = own.end < count && numbers[own.start] == numbers[own.end]
+  let begun = {
+    all: Sliding { changed, own: after(changed, 0), other: after(others, 0) },
+    is_done: false,
+  }
+  (while !s.is_done |begun| |s| {
+    let all = if s.all.own.start == s.all.own.end {
+      s.all
+    } else {
+      // As far up as it goes, and then as far down. That may join it to others, and then it's done again.
+      let far = {
+        all: s.all,
+        size: -1i32,
+        highest: 0i32,
+        beside: -1i32, // the lowest end at which there's a change on the other side
+      }
+      let far = while far.size != far.all.own.end - far.all.own.start |far| |far| {
+        let size = far.all.own.end - far.all.own.start
+        let top = while goes_up(s.own) |far.all| |s| up(s, others)
+        let beside = if top.other.end > top.other.start { top.own.end } else { -1i32 }
+        let bottom = while goes_down(s.all.own) |{ all: top, beside }| |s| {
+          let all = down(s.all, others)
+          { all, beside: if all.other.end > all.other.start { all.own.end } else { s.beside } }
+        }
+        { all: bottom.all, size, highest: top.own.end, beside: bottom.beside }
+      }
+      if far.all.own.end == far.highest {
+        far.all
+      } else if far.beside >= 0 {
+        while s.other.start == s.other.end |far.all| |s| up(s, others)
+      } else if by_indent {
+        let best = best_end(lines, far.highest, far.all.own.end, far.size)
+        while s.own.end > best |far.all| |s| up(s, others)
+      } else {
+        far.all
+      }
+    }
+    if all.own.end >= count {
+      { all, is_done: true }
+    } else {
+      {
+        all: Sliding {
+          ...all,
+          own: after(all.changed, all.own.end + 1),
+          other: after(others, all.other.end + 1),
+        },
+        is_done: false,
+      }
+    }
+  }).all.changed
+}
+
+// How bad it would be to begin or end a change somewhere: how far in that is, and what else is against it.
+struct Score { indent: i32, against: i32 }
+
+// Where a change of `size` lines is best to end, from `highest` to `lowest`.
+f best_end(lines: [bytes], highest: i32, lowest: i32, size: i32): i32 {
+  let first = [highest, lowest - size - 1, lowest - FARTHEST].sort()[2]
+  let nothing = Score { indent: 0, against: 0 }
+  (for end in first..=lowest |{ end: -1i32, score: nothing }| |best| {
+    let score = scored(scored(nothing, lines, end), lines, end - size)
+    let further =
+      (if score.indent > best.score.indent { 1i32 } else { 0i32 })
+        - (if score.indent < best.score.indent { 1i32 } else { 0i32 })
+    if best.end < 0 || 60 * further + (score.against - best.score.against) <= 0 {
+      { end, score }
+    } else {
+      best
+    }
+  }).end
+}
+
+// How far in a line begins: -1 if there's nothing in it.
+f indent_of(line: bytes): i32 {
+  let length = line.length()
+  let found = while s.i < length && text::is_space(line[s.i]) && s.indent < 200 |{
+    i: 0i32,
+    indent: 0i32,
+  }| |s| {
+    let more = if line[s.i] == text::SPACE {
+      1
+    } else if line[s.i] == 9u8 {
+      8 - s.indent % 8
+    } else {
+      0
+    }
+    { i: s.i + 1, indent: s.indent + more }
+  }
+  if found.indent >= 200 { 200 } else if found.i == length { -1 } else { found.indent }
+}
+
+// The first line from `at` on, going by `step`, that has something in it: how many empty ones there are before it,
+// and how far in it is, or -1 if there's none.
+f nearest(lines: [bytes], at: i32, step: i32): { empty: i32, indent: i32 } {
+  let found = while s.i >= 0 && s.i < lines.length() && s.indent < 0 |{
+    i: at,
+    empty: 0i32,
+    indent: -1i32,
+  }| |s| {
+    let indent = indent_of(lines[s.i])
+    if indent >= 0 { { ...s, indent } }
+    else if s.empty == 19 { { ...s, empty: 20, indent: 0 } }
+    else { { ...s, i: s.i + step, empty: s.empty + 1 } }
+  }
+  { empty: found.empty, indent: found.indent }
+}
+
+// `score`, and what's to be said of a change that begins or ends just before the line `at`. Empty lines there
+// are good, and so is a line that isn't as far in as the one before it only if it begins a block.
+f scored(score: Score, lines: [bytes], at: i32): Score {
+  let is_end = at >= lines.length()
+  let own = if is_end { -1 } else { indent_of(lines[at]) }
+  let above = nearest(lines, at - 1, -1)
+  let below = nearest(lines, at + 1, 1)
+  let empty_below = if own < 0 { 1 + below.empty } else { 0 }
+  let empty = above.empty + empty_below
+  let indent = if own >= 0 { own } else { below.indent }
+  let edge =
+    (if above.indent < 0 && above.empty == 0 { 1 } else { 0 }) + (if is_end { 21 } else { 0 })
+  let step = if indent < 0 || above.indent < 0 || indent == above.indent {
+    0
+  } else if indent > above.indent {
+    if empty > 0 { 10 } else { -4 }
+  } else if below.indent > indent {
+    if empty > 0 { 17 } else { 24 }
+  } else {
+    if empty > 0 { 17 } else { 23 }
+  }
+  Score {
+    indent: score.indent + indent,
+    against: score.against + edge - 30 * empty + 6 * empty_below + step,
+  }
+}
+
+// The changes, from the lines that are marked.
+f gathered(ours: [boolean], theirs: [boolean]): [Change] {
+  let none: [Change] = []
+  (while s.old < ours.length() || s.new < theirs.length() |{
+    old: 0i32,
+    new: 0i32,
+    all: none,
+  }| |s| {
+    let gone = after(ours, s.old)
+    let added = after(theirs, s.new)
+    if gone.start == gone.end && added.start == added.end {
+      { ...s, old: s.old + 1, new: s.new + 1 }
+    } else {
+      {
+        old: gone.end,
+        new: added.end,
+        all: s.all.push(Change {
+          old: s.old,
+          gone: gone.end - s.old,
+          new: s.new,
+          added: added.end - s.new,
+        }),
+      }
+    }
+  }).all
+}
+
+test "finds the lines that changed" {
+  let of = f(old: string, new: string) = for change in changes(
+    split(old.to_bytes()),
+    split(new.to_bytes()),
+  ) { "${change.old},${change.gone},${change.new},${change.added}" }
+  assert(of("a\nb\nc\n", "a\nb\nc\n").length() == 0)
+  assert(of("a\nb\nc\n", "a\nc\n") == ["1,1,1,0"])
+  assert(of("", "a\n") == ["0,0,0,1"] && of("a", "a\n") == ["0,1,0,1"])
+  // It could be the first `b` that's new, but it goes as far down as it can.
+  assert(of("a\nb\nc\n", "a\nb\nb\nc\n") == ["2,0,2,1"])
+  // A new function begins with its own first line, not with the one before's last.
+  assert(of("f a {\n  1\n}\n", "f a {\n  1\n}\n\nf b {\n  1\n}\n") == ["3,0,3,4"])
+}
+
+test "says what counts as the same line" {
+  let same = f(old: string, new: string, spaces: Spaces) =
+    changes(split(old.to_bytes()), split(new.to_bytes()), Look { spaces }).length() == 0
+  assert(same("a b\r\n", "a b\n", Spaces::LineEnds) && !same("a b \n", "a b\n", Spaces::LineEnds))
+  assert(same("a b \n", "a b\n", Spaces::Trailing) && !same("a  b\n", "a b\n", Spaces::Trailing))
+  assert(same("a \t b\n", "a b\n", Spaces::Amount) && !same("ab\n", "a b\n", Spaces::Amount))
+  assert(same("ab\n", " a b\n", Spaces::None) && !same("ab\n", "ac\n", Spaces::None))
+}

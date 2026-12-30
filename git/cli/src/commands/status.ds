@@ -352,7 +352,7 @@ f letter(change: Option<Change>): string = match change {
     Change::Deleted => "D",
     Change::Modified => "M",
     Change::Retyped => "T",
-    Change::Moved => "R",
+    Change::Moved | Change::Copied => "R",
     Change::Clash => "U",
   },
 }
