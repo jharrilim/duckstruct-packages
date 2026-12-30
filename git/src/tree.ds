@@ -4,6 +4,7 @@ use index::{ Entry }
 use object
 use object::{ Kind, TreeEntry }
 use oid::{ Hash, Oid }
+use pathspec::{ Pathspec }
 use store::{ Store }
 use text
 
@@ -103,6 +104,19 @@ pub f entries(store: Store, id: Oid, path: bytes = b""): Task<Result<[Entry], Gi
     Entry { path: found.path, mode: canonical(found.entry.mode), id: found.entry.id }
   }
   // (A tree has `a/` after `a.txt`, and an index the other way round.)
+  files.sort_by(f(entry) = entry.path)
+}
+
+// The same for the files that `paths` are for.
+pub f matching(store: Store, id: Oid, paths: Pathspec): Task<Result<[Entry], GitError>> {
+  let all = list(store, id, b"", f(found: Found) = paths.may_have(found.path)).await?
+  // (A submodule is a folder, too.)
+  let is_meant = f(found: Found): boolean =
+    paths.matches(found.path)
+      || found.entry.mode == object::SUBMODULE && paths.matches(found.path + b"/")
+  let files = for found in all where !found.entry.is_folder() && is_meant(found) {
+    Entry { path: found.path, mode: canonical(found.entry.mode), id: found.entry.id }
+  }
   files.sort_by(f(entry) = entry.path)
 }
 

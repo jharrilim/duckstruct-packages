@@ -1,0 +1,268 @@
+use flags::{ FlagError, Flags }
+use git::checkout
+use git::checkout::{ Refused }
+use git::error::{ GitError }
+use git::glob
+use git::head
+use git::index::{ Index }
+use git::object
+use git::object::{ Kind }
+use git::oid::{ Oid }
+use git::pathspec
+use git::repository::{ Repo }
+use git::reset
+use git::reset::{ Changed, How }
+use git::revision
+use git::revision::{ Want }
+use git::worktree
+use os
+use root::src::args
+use root::src::args::{ Usage }
+use root::src::asked
+use root::src::going
+use root::src::out
+use root::src::out::{ Out }
+use root::src::paths
+use root::src::setup::{ Setup }
+
+pub f flags(): Flags =
+  Flags::new("dgit reset", "Has the branch go to another commit, or has the index be as in one.")
+    .switch("soft", "", "Leave the index and the files as they are")
+    .switch("mixed", "", "Have the index be as in the commit, and leave the files (the default)")
+    .switch(
+      "hard",
+      "",
+      "Have the index and the files be as in the commit: what's been changed is lost",
+    )
+    .switch(
+      "merge",
+      "",
+      "The same, but files that have been changed since they were added stay, if they can",
+    )
+    .switch(
+      "keep",
+      "",
+      "The same, but files that have been changed since the last commit stay, if they can",
+    )
+    .switch("intent-to-add", "N", "Files that the commit hasn't are still to be added")
+    .switch("refresh", "", "Look at what the files are like now (the default)")
+    .switch("no-refresh", "", "Don't")
+    .switch("quiet", "q", "Say nothing, unless it can't")
+    .switch("no-quiet", "", "Say it, after all")
+    .positional(
+      "commit",
+      "The commit, and the files to reset in the index: then the branch stays where it is",
+    )
+
+pub f run(
+  setup: Setup,
+  args: [string],
+): Task<Result<i32, GitError | FlagError | ProcessError | Usage>> {
+  let (status, out) = done(setup, args).await?
+  out.flush()?
+  status
+}
+
+f bad<T>(why: string): Result<T, GitError> = Result::Err(GitError::Invalid { why })
+
+let HOWS = ["soft", "mixed", "hard", "merge", "keep"]
+
+pub f done(
+  setup: Setup,
+  args: [string],
+  out: Out = out::NOTHING,
+): Task<Result<(i32, Out), GitError | FlagError | ProcessError | Usage>> {
+  let given = flags().parse(args)?
+  let repo = setup.open().await?
+  // The last one counts.
+  let how = for arg in args.take_while(f(arg) = arg != "--") |""| |how|
+    if arg.starts_with("--") && HOWS.contains(arg.slice(2)) { arg.slice(2) } else { how }
+  let quiet = given.on("quiet") && !args::is_last(args, "no-quiet", "quiet", short="q")
+  let refreshes = !given.on("no-refresh") || args::is_last(args, "refresh", "no-refresh")
+  let intends = given.on("intent-to-add")
+
+  let words = given.rest()
+  let (name, names) = match given.after_dashes() {
+    Option::Some(after) => {
+      let first = words.slice(0, words.length() - after.length())
+      if first.length() == 0 { ("HEAD", after) } else { (first[0], first.slice(1) + after) }
+    },
+    Option::None => if words.length() == 0 {
+      ("HEAD", words)
+    } else {
+      let want = if words.length() == 1 { Want::Commit } else { Want::Tree }
+      if revision::find(repo, words[0], want=want).await? is Option::Some {
+        if asked::is_there(repo, words[0]).await? {
+          bad("ambiguous argument '${words[0]}': both revision and filename\n${asked::HOW}")?
+        }
+        (words[0], words.slice(1))
+      } else {
+        if words[0].starts_with("-") {
+          bad("option '${words[0]}' must come before non-option arguments")?
+        }
+        if !glob::is_pattern(words[0]) && !asked::is_there(repo, words[0]).await? {
+          bad("ambiguous argument '${words[0]}': unknown revision or path not in the working tree.\n${asked::HOW}")?
+        }
+        ("HEAD", words)
+      }
+    },
+  }
+  let from = head::find(repo).await?
+  let is_new = name == "HEAD" && from.commit is Option::None
+  if names.length() > 0 {
+    let tree = if is_new {
+      Option::None
+    } else {
+      let id = match revision::find(repo, name, want=Want::Tree).await? {
+        Option::Some(id) => id,
+        Option::None => bad("Failed to resolve '${name}' as a valid tree.")?,
+      }
+      match revision::peel(repo.store, id, Option::Some(Kind::Tree)).await? {
+        Option::Some(id) => Option::Some(id),
+        Option::None => bad("Could not parse object '${name}'.")?,
+      }
+    }
+    if how == "mixed" {
+      os::eprint("warning: --mixed with paths is deprecated; use 'git reset -- <paths>' instead.")
+    } else if how != "" {
+      bad("Cannot do ${how} reset with paths.")?
+    }
+    let top = paths::top(repo)?
+    let wanted = pathspec::read(names, repo.prefix, top, whole=true)?
+    let changed =
+      worktree::change(repo, top, f(index: Index): Task<Result<(Index, [Changed]), GitError>> {
+        let after = reset::to_tree(repo, index, tree, paths=wanted, intends=intends).await?
+        if refreshes { reset::refreshed(repo, top, after).await? } else { (after, []) }
+      }).await?
+    (0, if quiet { out } else { told(out, changed)? })
+  } else {
+    let to = if is_new {
+      Option::None
+    } else {
+      let id = match revision::find(repo, name, want=Want::Commit).await? {
+        Option::Some(id) => id,
+        Option::None => bad("Failed to resolve '${name}' as a valid revision.")?,
+      }
+      match revision::peel(repo.store, id, Option::Some(Kind::Commit)).await? {
+        Option::Some(id) => Option::Some(id),
+        Option::None => {
+          let kind = match repo.store.about(id).await? {
+            Option::Some(about) => about.kind.name(),
+            Option::None => "nothing",
+          }
+          os::eprint("error: object ${id} is a ${kind}, not a commit")
+          bad("Could not parse object '${name}'.")?
+        },
+      }
+    }
+    let kind = match how {
+      "soft" => How::Soft,
+      "hard" => How::Hard,
+      "merge" => How::Merge,
+      "keep" => How::Keep,
+      _ => How::Mixed,
+    }
+    if repo.work_tree is Option::None && kind is How::Mixed {
+      bad("mixed reset is not allowed in a bare repository")?
+    }
+    if intends && !(kind is How::Mixed) { bad("the option '-N' requires '--mixed'")? }
+    if kind is How::Soft || kind is How::Keep { reset::can_do(repo, kind).await? }
+    head::can_end(repo).await?
+    let outcome = if kind is How::Soft {
+      reset::Outcome {}
+    } else {
+      reset::files(
+        repo,
+        paths::top(repo)?,
+        from,
+        to,
+        kind,
+        intends=intends,
+        refreshes=refreshes,
+      ).await?
+    }
+    if outcome.refused != checkout::NOTHING {
+      going::warn(b"error: " + first_of(outcome.refused))?
+      bad("Could not reset index file to revision '${name}'.")?
+    }
+    let out = if quiet { out } else { told(out, outcome.changed)? }
+    match to {
+      Option::Some(id) => {
+        reset::move(repo, from, id, name).await?
+        head::end(repo).await?
+        (
+          0,
+          if kind is How::Hard && !quiet {
+            out.put(b"HEAD is now at " + going::brief(repo, id).await? + b"\n")?
+          } else {
+            out
+          },
+        )
+      },
+      Option::None => {
+        head::end(repo).await?
+        (0, out)
+      },
+    }
+  }
+}
+
+f told(out: Out, changed: [Changed]): Result<Out, ProcessError> = if changed.length() == 0 {
+  out
+} else {
+  for one in changed |out.line("Unstaged changes after reset:")?| |out|
+    out.put(one.letter.to_bytes() + b"\t" + one.path + b"\n")?
+}
+
+// Git only says what the first thing in the way is.
+f first_of(why: Refused): bytes {
+  let say = f(paths: [bytes], before: string, after: string) =
+    for path in paths { { path, line: before.to_bytes() + path + after.to_bytes() } }
+  let untracked = "Untracked working tree file '"
+  let all =
+    say(why.conflicts, "Entry '", "' would be overwritten by merge. Cannot merge.")
+      + say(why.staged, "Entry '", "' would be overwritten by merge. Cannot merge.")
+      + say(why.changed, "Entry '", "' not uptodate. Cannot merge.")
+      + say(why.folders, "Updating '", "' would lose untracked files in it")
+      + say(why.here, "Refusing to remove '", "' since it is the current working directory.")
+      + say(why.written, untracked, "' would be overwritten by merge.")
+      + say(why.removed, untracked, "' would be removed by merge.")
+  all.sort_by(f(one) = one.path)[0].line
+}
+
+use git::fixture
+use git::fixture::{ Fixture }
+use git::oid::{ Hash }
+use root::src::compared
+
+test "goes back, and takes back, as git does" {
+  for hash in [Hash::Sha1, Hash::Sha256] {
+    with let ours = fixture::branched(hash).await? {
+      with let theirs = fixture::branched(hash).await? {
+        let setup = compared::as_git(ours)
+        let run = f(args: [string]) = done(setup, args.slice(1), out=out::KEPT).await
+        let name = ours.git(["ls-files"]).await?.lines()[0]
+        let steps = [
+          (name, "changed\n", []),
+          ("", "", ["--soft", "main~1"]),
+          ("", "", ["--", name]),
+          ("", "", ["main~3", name]),
+          ("", "", ["--mixed", "main~4"]),
+          ("", "", ["-N", "main~5"]),
+          ("", "", ["--hard", "main"]),
+          ("new", "new\n", ["--hard", "main"]),
+          ("", "", ["--keep", "side"]),
+          (name, "changed\n", ["--keep", "main~20"]),
+          ("", "", ["--merge", "main~2"]),
+          ("", "", ["--merge", "main~20"]),
+          ("", "", ["-q", "--hard", "v1.10"]),
+          ("", "", ["nowhere"]),
+          ("", "", ["--hard", "tree"]),
+          ("", "", ["--hard", name]),
+        ]
+        let steps = for (name, text, args) in steps { (name, text, ["reset"] + args) }
+        compared::same_after(ours, theirs, steps, run).await?
+      }
+    }
+  }
+}

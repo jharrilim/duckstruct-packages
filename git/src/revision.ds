@@ -1,6 +1,7 @@
 // Names for objects, as people write them: `main`, `HEAD~2`, `v1.0^{tree}`, `main:src/lib.ds`, the
 // start of an id, and ranges such as `main..topic`.
 use error::{ GitError, fail }
+use index
 use object
 use object::{ Kind }
 use oid::{ Hash, Oid }
@@ -54,7 +55,7 @@ pub f find(repo: Repo, text: string, want: Want = Want::Any): Task<Result<Option
     Option::Some(id) => Option::Some(id),
     Option::None => {
       let colon = colon_in(text)
-      if text.starts_with(":/") {
+      if text.starts_with(":/") && text.length() > 2 {
         // From every ref. (Git looks from `HEAD` first, then from the last to the first.)
         let ids = for one in repo.refs.list().await?.refs { one.id }
         let head = match repo.refs.resolve("HEAD").await? {
@@ -63,8 +64,7 @@ pub f find(repo: Repo, text: string, want: Want = Want::Any): Task<Result<Option
         }
         search(repo, head + ids.reverse(), text.slice(2)).await?
       } else if colon == 0 {
-        fail(GitError::Unsupported { what: "naming what's in the index (`${text}`)" })?
-        Option::None
+        in_index(repo, text).await?
       } else if colon < 0 {
         Option::None
       } else {
@@ -85,6 +85,23 @@ pub f find(repo: Repo, text: string, want: Want = Want::Any): Task<Result<Option
       }
     },
   }
+
+// `:path` is what the index has, and `:2:path` a side of a conflict.
+f in_index(repo: Repo, text: string): Task<Result<Option<Oid>, GitError>> {
+  let (stage, rest) = match text.slice(0, if text.length() < 3 { 0 } else { 3 }) {
+    ":0:" => (0, text.slice(3)),
+    ":1:" => (1, text.slice(3)),
+    ":2:" => (2, text.slice(3)),
+    ":3:" => (3, text.slice(3)),
+    _ => (0, text.slice(1)),
+  }
+  let path = path_from(repo, rest)?.to_bytes()
+  let index = index::open(repo.index, repo.hash).await?
+  match index.stages(path).find(f(entry) = entry.stage == stage) {
+    Option::Some(entry) => Option::Some(entry.id),
+    Option::None => Option::None,
+  }
+}
 
 // Where the path after a `:` starts: not one in `{}`. It's -1 if there's none.
 f colon_in(text: string): i32 =
@@ -340,6 +357,27 @@ pub f find_ref(repo: Repo, text: string): Task<Result<Option<Ref>, GitError>> {
           Option::None
         },
       }
+    }
+  }
+}
+
+// What `text` names, or for `a...b`, where the two parted, if that's one commit. `HEAD` can be left out.
+pub f find_start(repo: Repo, text: string): Task<Result<Option<Oid>, GitError>> {
+  let dots = text.index_of("...")
+  if dots < 0 {
+    find(repo, text, Want::Commit).await?
+  } else {
+    let side = f(name: string): Task<Result<Option<Oid>, GitError>> =
+      match find(repo, if name == "" { "HEAD" } else { name }, Want::Commit).await? {
+        Option::Some(id) => peel(repo.store, id, Option::Some(Kind::Commit)).await?,
+        Option::None => Option::None,
+      }
+    match (side(text.slice(0, dots)).await?, side(text.slice(dots + 3)).await?) {
+      (Option::Some(one), Option::Some(other)) => {
+        let bases = walk::merge_bases(source_of(repo), one, [other]).await?
+        if bases.length() == 1 { Option::Some(bases[0]) } else { Option::None }
+      },
+      _ => Option::None,
     }
   }
 }

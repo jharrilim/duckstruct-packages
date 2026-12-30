@@ -1,0 +1,189 @@
+// Bringing files back by name, in the working tree, the index or both: from the index, or from a commit's tree.
+use checkout
+use checkout::{ Plan, Refused }
+use error::{ GitError }
+use index
+use index::{ Entry, Index }
+use object
+use oid::{ Oid }
+use pathspec::{ Pathspec }
+use repository::{ Repo }
+use status
+use tree
+use worktree
+use worktree::{ Current }
+
+pub struct Look {
+  paths: Pathspec,
+  from: Option<Oid> = Option::None, // the tree they're from. With none, it's the index
+  staged: boolean = false, // whether the index is to have them
+  files: boolean = true, // whether the working tree is
+  removes: boolean = true, // whether those go that `from` hasn't
+  side: i32 = 0, // for conflicts: 2 for our side's file, and 3 for theirs
+  passes: boolean = false, // whether conflicts are left as they are. If not, and there's no side, nothing is done
+}
+
+// If any of the first four has something, nothing was done.
+pub struct Restored {
+  missing: [string] = [], // what no file is meant by, as it was given
+  conflicts: [bytes] = [],
+  sideless: [bytes] = [], // conflicts that haven't the side
+  refused: Refused = checkout::NOTHING,
+  passed: [bytes] = [], // conflicts that were left alone
+  count: i32 = 0, // how many files were written
+}
+
+pub f restore(repo: Repo, top: string, look: Look): Task<Result<Restored, GitError>> {
+  let theirs = match look.from {
+    Option::Some(id) => tree::matching(repo.store, id, look.paths).await?,
+    Option::None => [],
+  }
+  worktree::change(repo, top, f(index: Index): Task<Result<(Index, Restored), GitError>> {
+    // (What's the same in the index as in the tree stays: that knows what the file is like.)
+    let nothing: Map<bytes, Entry> = [:]
+    let given = for entry in theirs |nothing| |all| match index.get(entry.path) {
+      Option::Some(own) => if own.mode == entry.mode && own.id == entry.id && !own.intended {
+        all.set(entry.path, own)
+      } else {
+        all.set(entry.path, Entry { ...entry, skipped: own.skipped })
+      },
+      Option::None => all.set(entry.path, entry),
+    }
+    let none: Map<bytes, [Entry]> = [:]
+    let added = for entry in theirs |none| |all| match given.get(entry.path) {
+      Option::Some(entry) => if index.get(entry.path) == Option::Some(entry) {
+        all
+      } else {
+        all.set(entry.path, [entry])
+      },
+      Option::None => all,
+    }
+    let now = if added.keys().length() == 0 { index } else { index.with(added) }
+    let has = f(entry: Entry): boolean = look.from is Option::None || given.has(entry.path)
+    let there = for entry in now.entries where !entry.skipped && (look.removes || has(entry)) {
+      entry
+    }
+    let meant = for entry in there where status::matches(look.paths, entry.path, entry.mode) {
+      entry
+    }
+    let missing = look.paths.idle(for entry in there {
+      if entry.mode == object::SUBMODULE { entry.path + b"/" } else { entry.path }
+    })
+    let conflicts = (for entry in meant where entry.stage > 0 { entry.path }).distinct()
+    let sideless = for path in conflicts where look.side > 0
+      && !look.removes
+      && !look.passes
+      && !now.stages(path).any(f(one) = one.stage == look.side) { path }
+    if missing.length() > 0 {
+      (index, Restored { missing: for item in missing { item.given } })
+    } else if conflicts.length() > 0 && look.side == 0 && !look.passes {
+      (index, Restored { conflicts })
+    } else if sideless.length() > 0 {
+      (index, Restored { sideless })
+    } else {
+      let gone = for entry in meant where !has(entry) { entry.path }
+      let without = for path in gone.distinct() |none| |all| all.set(path, [])
+      let kept = if gone.length() == 0 { now } else { now.with(without) }
+      let done = Restored { passed: if look.passes { conflicts } else { [] } }
+      if !look.files {
+        (kept, done)
+      } else {
+        written(repo, top, look, index, now, kept, meant, done).await?
+      }
+    }
+  }).await?
+}
+
+// Brings the files back. `meant` are those of `now` that it's about, and `kept` is the index as it's to be.
+f written(
+  repo: Repo,
+  top: string,
+  look: Look,
+  index: Index,
+  now: Index,
+  kept: Index,
+  meant: [Entry],
+  done: Restored,
+): Task<Result<(Index, Restored), GitError>> {
+  let whole = checkout::without_conflicts(now)
+  // (What's really there counts, even if we've been told to take it for unchanged.)
+  let current = worktree::compare(
+    repo,
+    top,
+    whole,
+    for entry in whole.entries { Entry { ...entry, assumed: false, skipped: false } },
+  ).await?
+  let is_there = f(path: bytes): boolean = kept.stages(path).length() > 0
+  let sides = for entry in meant where entry.stage == look.side
+    && look.side > 0
+    && is_there(entry.path) {
+    Entry { ...entry, stage: 0 }
+  }
+  let lost = for entry in meant where entry.stage > 0
+    && look.side > 0
+    && !sides.any(f(one) = one.path == entry.path) { entry.path }
+  let writes = for entry in meant where entry.stage == 0
+    && is_there(entry.path)
+    && is_other(entry, current[whole.place(entry.path)]) { entry }
+  let gone = for entry in meant where entry.stage == 0 && !is_there(entry.path) { entry.path }
+  let removals = gone + lost.distinct()
+  let touched: Map<bytes, boolean> = [:]
+  let touched = for path in (for entry in writes { entry.path }) + removals |touched| |all|
+    all.set(path, true)
+  let plan = Plan {
+    kept: for entry in whole.entries where !touched.has(entry.path) { entry },
+    writes: (writes + sides).sort_by(f(entry) = entry.path),
+    removals,
+    staged: [],
+    gone: [],
+  }
+  let applied = checkout::apply(repo, top, now, current, plan, true).await?
+  if applied.refused != checkout::NOTHING {
+    (index, Restored { refused: applied.refused })
+  } else {
+    let none: Map<bytes, Entry> = [:]
+    let new = for entry in applied.written |none| |all| all.set(entry.path, entry)
+    let entries = for entry in kept.entries {
+      match if entry.stage == 0 { new.get(entry.path) } else { Option::None } {
+        Option::Some(entry) => entry,
+        Option::None => entry,
+      }
+    }
+    // (Files that aren't from the index, nor for it, are nothing to it.)
+    let after = if look.staged || look.from is Option::None {
+      Index { ...kept, entries }
+    } else {
+      index
+    }
+    (after, Restored { ...done, count: plan.writes.length() })
+  }
+}
+
+// Whether the file has to be written. One that only looks changed is, too, as git does it.
+f is_other(entry: Entry, current: Current): boolean =
+  !current.same || current.seen is Option::Some || entry.seen == index::NEVER
+
+use config::{ Config }
+use fixture
+use fixture::{ Fixture }
+use file
+use oid::{ Hash }
+use pathspec
+use repository
+
+test "brings files back from the index or a commit" {
+  with let made = fixture::history(Hash::Sha1).await? {
+    made.git(["checkout", "-q", "-f", "main"]).await?
+    let repo = repository::find(made.path, Config { all: [] }).await?
+    let name = made.git(["ls-files"]).await?.lines()[0]
+    let path = "${made.path}/${name}"
+    let old = file::read(path).await?
+    let look = Look { paths: pathspec::read([name], "", made.path)? }
+    file::write(path, "changed\n").await?
+    assert(restore(repo, made.path, look).await?.count == 1)
+    assert(file::read(path).await? == old)
+    assert(restore(repo, made.path, look).await?.count == 0)
+    let other = Look { paths: pathspec::read(["nothing"], "", made.path)? }
+    assert(restore(repo, made.path, other).await?.missing == ["nothing"])
+  }
+}

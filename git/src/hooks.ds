@@ -8,10 +8,13 @@ use os::{ Exit, Stdio }
 use repository::{ Repo }
 
 // How it went. A hook that isn't there does nothing, and that's fine.
-pub enum Outcome { None, Fine, Failed }
+pub enum Outcome { None, Fine, Failed { status: i32 } }
 
 impl Outcome {
   f failed(self): boolean = self is Outcome::Failed
+
+  // The status it ended with, as the shell has it.
+  f status(self): i32 = match self { Outcome::Failed { status } => status, _ => 0 }
 }
 
 // Runs the hook `name`, such as `pre-commit`, at the top of the working tree. What it prints goes to stderr. `env` is for it
@@ -63,7 +66,8 @@ pub f run(
       }
       match ended {
         Result::Ok(Exit::Success) => Outcome::Fine,
-        Result::Ok(_) => Outcome::Failed,
+        Result::Ok(Exit::Code { code }) => Outcome::Failed { status: code as i32 },
+        Result::Ok(_) => Outcome::Failed { status: 1 },
         Result::Err(error) =>
           Result::Err(GitError::Invalid { why: "cannot run ${path}: ${error.message()}" })?,
       }

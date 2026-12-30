@@ -3,6 +3,7 @@ use file
 use git::error::{ io_if_there }
 use git::fixture::{ Fixture, GitFailed }
 use out::{ Out }
+use path
 use setup::{ Setup }
 
 // To run a command in the repository `made`, with these settings.
@@ -87,6 +88,26 @@ pub f same(
     let shown = args.join(" ")
     assert(own == tried(theirs, [], args).await, shown)
     assert(unlike(state(ours).await?, state(theirs).await?) == "", shown)
+  }
+  true
+}
+
+// The same as `same` does, but before each command, a file is written first, in both: its name, what's in it, and the
+// command. With no name, there's none.
+pub f same_after(
+  ours: Fixture,
+  theirs: Fixture,
+  steps: [(string, string, [string])],
+  run: f([string]): Task<Result<(i32, Out), Error>>,
+): Task<Result<boolean, GitFailed | ProcessError | FileError>> {
+  for (name, text, args) in steps {
+    if name != "" {
+      for made in [ours, theirs] {
+        file::make_folder(path::parent("${made.path}/${name}")).await?
+        file::write("${made.path}/${name}", text).await?
+      }
+    }
+    same(ours, theirs, [args], run).await?
   }
   true
 }

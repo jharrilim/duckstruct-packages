@@ -17,12 +17,15 @@ use commands::ls_files
 use commands::ls_remote
 use commands::ls_tree
 use commands::mv
+use commands::reset
+use commands::restore
 use commands::rev_list
 use commands::rev_parse
 use commands::rm
 use commands::show
 use commands::show_ref
 use commands::status
+use commands::switch
 use commands::tag
 use commands::write_tree
 use editor
@@ -54,7 +57,10 @@ Usage: dgit [-C <folder>] [-c <name>=<value>] [--git-dir=<folder>] [--work-tree=
   show          Shows a commit and what it changed, or a tag, tree or file
   branch        Lists branches, makes them, renames them and takes them away
   tag           Lists tags, makes them, and takes them away
-  checkout      Goes to another branch or commit
+  switch        Goes to another branch, or a new one
+  checkout      The same, or goes to a commit, or brings back files
+  restore       Brings back files, in the working tree or the index
+  reset         Has the branch go to another commit, or takes back what's been added
   ls-files      Lists the files in the index, or in the working tree
   write-tree    Makes a tree of what's in the index
   config        Shows settings, and changes them
@@ -88,6 +94,9 @@ f run(
     "fetch" => fetch::run(setup, rest).await?,
     "ls-remote" => ls_remote::run(setup, rest).await?,
     "checkout" => checkout::run(setup, rest).await?,
+    "switch" => switch::run(setup, rest).await?,
+    "restore" => restore::run(setup, rest).await?,
+    "reset" => reset::run(setup, rest).await?,
     "commit" => commit::run(setup, rest).await?,
     "commit-tree" => commit_tree::run(setup, rest).await?,
     "hash-object" => hash_object::run(setup, rest).await?,

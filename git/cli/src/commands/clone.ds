@@ -5,7 +5,7 @@ use git::error::{ GitError }
 use os
 use root::src::args::{ Usage }
 use root::src::ask
-use root::src::commands::checkout
+use root::src::going
 use root::src::commands::fetch
 use root::src::heard
 use root::src::setup::{ Setup }
@@ -78,17 +78,22 @@ pub f run(
       Option::Some(id) => if done.branch == ""
         && !quiet
         && config.is_on("advice.detachedhead", true) {
-        os::eprint("Note: switching to '${id}'.\n${checkout::ALONE}")
+        os::eprint("Note: switching to '${id}'.\n${going::ALONE}")
       },
       Option::None => {},
     }
     match clone::fill(done).await {
-      Result::Ok(_) => {},
+      Result::Ok(_) => if done.commit is Option::Some {
+        going::ran(done.repo, Option::None, done.commit, true).await?
+      } else {
+        0
+      },
       Result::Err(error) => {
         os::eprint("warning: Clone succeeded, but checkout failed.")
         Result::Err(error)?
       },
     }
+  } else {
+    0
   }
-  0
 }

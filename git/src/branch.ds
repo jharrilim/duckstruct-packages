@@ -52,7 +52,7 @@ pub struct Start { name: string, commit: Oid, from: string }
 
 pub f start_of(repo: Repo, name: string, follow: Follow): Task<Result<Start, GitError>> {
   let must = follow is Follow::Always
-  let commit = match revision::find(repo, name, want=revision::Want::Commit).await? {
+  let commit = match revision::find_start(repo, name).await? {
     Option::Some(id) => match revision::peel(repo.store, id, Option::Some(Kind::Commit)).await? {
       Option::Some(commit) => commit,
       Option::None => bad("not a valid branch point: '${name}'")?,

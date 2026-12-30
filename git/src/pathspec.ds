@@ -290,6 +290,13 @@ impl Pathspec {
   f matches_either(self, path: bytes): boolean =
     self.matches(path) || path.ends_with(b"/") && self.matches(path.slice(0, path.length() - 1))
 
+  // Those of its items that none of `paths` is one of. If that's all of them, what they say to leave out is for nothing,
+  // too.
+  f idle(self, paths: [bytes]): [Item] {
+    let idle = self.unused(paths)
+    if idle.length() == self.items.count(f(item) = !item.except) { self.items } else { idle }
+  }
+
   // Those of its items that none of `paths` is one of, but for what they say to leave out.
   f unused(self, paths: [bytes]): [Item] =
     for item in self.items where !item.except && !paths.any(f(path) = item.is_for(path)) { item }

@@ -184,7 +184,7 @@ pub f sorted(repo: Repo, given: Parsed): Task<Result<Sorted, GitError | Usage>> 
 f is_pattern(word: string): boolean = glob::is_pattern(word) || word.starts_with(":(")
 
 // (Outside a working tree, there are no files it could be.)
-f is_there(repo: Repo, word: string): Task<Result<boolean, GitError>> {
+pub f is_there(repo: Repo, word: string): Task<Result<boolean, GitError>> {
   // (`:/` and `:!` say more of a path, which comes after.)
   let own = if word.starts_with(":/") {
     match repo.work_tree { Option::Some(top) => top + "/" + word.slice(2), Option::None => word }

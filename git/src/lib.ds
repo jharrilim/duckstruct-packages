@@ -15,7 +15,8 @@
 // - index.ds       what the next commit will hold; names.ds says which paths it may have
 // - add.ds         puts what's in the working tree in the index, remove.ds takes files out of both, and
 //                  move.ds moves them
-// - checkout.ds    goes to another commit; head.ds says where `HEAD` is and moves it
+// - checkout.ds    goes to another commit; head.ds says where `HEAD` is and moves it, reset.ds has the branch it's on
+//                  go to another commit, and restore.ds brings back files by name
 // - commit.ds      makes a commit, and person.ds says who's making it
 // - status.ds      what's different between a commit, the index and the working tree: worktree.ds compares
 //                  those two, untracked.ds finds what's there besides, and rename.ds what was moved
@@ -93,6 +94,8 @@ use remote::protocol
 use rename
 use repository
 use repository::{ Repo }
+use reset
+use restore
 use revision
 use status
 use status::{ Status }

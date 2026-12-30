@@ -1,5 +1,6 @@
 // Checking out: making the index and the working tree those of another commit. What's been changed since the
-// last one stays, if the two commits have the same there. If anything else would be lost, nothing is done.
+// last one stays, if the two commits have the same there. If anything else would be lost, nothing is done, unless
+// that's what was asked for.
 use attributes
 use convert
 use convert::{ Change }
@@ -60,8 +61,11 @@ pub struct Outcome {
 // A folder where the last commit had a submodule, or else a file, that's still there: it has something in it.
 pub struct Left { path: bytes, was_submodule: boolean }
 
+// What may be lost of what's been changed: nothing, only what's in the index, or everything.
+pub enum Loss { None, Staged, All }
+
 // What has to be done: `writes` are the files to be there, in place of what is, and `removals` those to go.
-struct Plan {
+pub struct Plan {
   kept: [Entry],
   writes: [Entry],
   removals: [bytes],
@@ -86,7 +90,8 @@ pub f go(
     Option::Some(id) => Option::Some(tree_of(repo, id).await?),
     Option::None => Option::None,
   }
-  let done = switch(repo, top, old, tree_of(repo, to.commit).await?, forced=forced).await?
+  let loses = if forced { Loss::All } else { Loss::None }
+  let done = switch(repo, top, old, tree_of(repo, to.commit).await?, loses).await?
   if done.refused != NOTHING {
     (done, [])
   } else {
@@ -95,7 +100,7 @@ pub f go(
   }
 }
 
-f tree_of(repo: Repo, commit: Oid): Task<Result<Oid, GitError>> =
+pub f tree_of(repo: Repo, commit: Oid): Task<Result<Oid, GitError>> =
   object::read_links(repo.store.read_kind(commit, Kind::Commit).await?, repo.hash)?.tree
 
 impl Refused {
@@ -111,15 +116,27 @@ impl Refused {
   )
 }
 
-// Goes from the tree `from`, or none, to `to`. With `forced`, it's all to be as in `to`, whatever has been
-// changed, but still no repository inside is lost, nor the folder we're in.
+// Goes from the tree `from`, or none, to `to`.
 pub f switch(
   repo: Repo,
   top: string,
   from: Option<Oid>,
   to: Oid,
-  forced: boolean = false,
-): Task<Result<Outcome, GitError>> {
+  loses: Loss = Loss::None,
+): Task<Result<Outcome, GitError>> =
+  worktree::change(repo, top, f(index: Index) = step(repo, top, index, from, to, loses)).await?
+
+// The same for `index`, and what that is to be then, for one who has it to themselves. With `Loss::Staged` or
+// `Loss::All`, it doesn't matter what `from` was. Even if everything may be lost, no repository inside is, nor the folder
+// we're in.
+pub f step(
+  repo: Repo,
+  top: string,
+  index: Index,
+  from: Option<Oid>,
+  to: Oid,
+  loses: Loss,
+): Task<Result<(Index, Outcome), GitError>> {
   if repo.config.is_on("core.sparsecheckout", false) {
     fail(GitError::Unsupported { what: "checking out only some files (`core.sparseCheckout`)" })?
   }
@@ -129,14 +146,12 @@ pub f switch(
     Option::Some(id) => if id == to { new } else { listed(tree::entries(repo.store, id).await?) },
     Option::None => index::EMPTY,
   }
-  worktree::change(repo, top, f(index: Index): Task<Result<(Index, Outcome), GitError>> {
-    let conflicts = index.conflicts()
-    if conflicts.length() > 0 && !forced {
-      (index, refused(Refused { ...NOTHING, conflicts }))
-    } else {
-      merge(repo, top, index, conflicts, old, new, forced).await?
-    }
-  }).await?
+  let conflicts = index.conflicts()
+  if conflicts.length() > 0 && loses is Loss::None {
+    (index, refused(Refused { ...NOTHING, conflicts }))
+  } else {
+    merge(repo, top, index, conflicts, old, new, loses).await?
+  }
 }
 
 f refused(why: Refused): Outcome = Outcome { refused: why, changes: [], left: [] }
@@ -148,25 +163,52 @@ f merge(
   conflicts: [bytes],
   old: Index,
   new: Index,
-  forced: boolean,
+  loses: Loss,
 ): Task<Result<(Index, Outcome), GitError>> {
-  let whole = Index {
-    ...index,
-    entries: for entry in index.entries where entry.stage == 0 { entry },
-  }
+  let whole = without_conflicts(index)
   // (What's really there counts, even if we've been told to take it for unchanged.)
   let entries = for entry in whole.entries { Entry { ...entry, assumed: false, skipped: false } }
   let current = worktree::compare(repo, top, whole, entries).await?
   let fresh = worktree::refreshed(whole, current)
-  let plan = if forced {
-    plan_anew(fresh, current, conflicts, new)
-  } else {
+  let plan = if loses is Loss::None {
     plan(fresh, old, new)
+  } else {
+    plan_anew(fresh, current, conflicts, new, loses is Loss::All)
   }
   let writes = plan.writes.sort_by(f(entry) = entry.path)
   let plan = Plan { ...plan, writes, staged: plan.staged + clashes(plan, new)? }
-  checked(repo, whole, plan).await?
+  let done = apply(repo, top, index, current, plan, loses is Loss::All).await?
+  if done.refused != NOTHING {
+    (index, refused(done.refused))
+  } else {
+    let after = Index { ...fresh, entries: merged(plan.kept, done.written), resolved: b"" }
+    let changes = if loses is Loss::None {
+      locals(repo, top, whole, current, plan, new).await?
+    } else {
+      []
+    }
+    (after, Outcome { refused: NOTHING, changes, left: done.left })
+  }
+}
 
+pub f without_conflicts(index: Index): Index =
+  Index { ...index, entries: for entry in index.entries where entry.stage == 0 { entry } }
+
+// What came of doing as planned. `written` has the plan's `writes`, with what their files are like now.
+pub struct Applied { refused: Refused, written: [Entry], left: [Left] }
+
+// Does what's planned to the working tree, unless something is lost that mustn't be. `current` is what there is for the
+// entries of `index`, but for its conflicts. The plan's `writes` are to be in order.
+pub f apply(
+  repo: Repo,
+  top: string,
+  index: Index,
+  current: [Current],
+  plan: Plan,
+  forced: boolean,
+): Task<Result<Applied, GitError>> {
+  let whole = without_conflicts(index)
+  checked(repo, whole, plan).await?
   let paths = (for entry in plan.writes { entry.path }) + plan.removals + plan.gone
   let there = There {
     infos: by_path(paths, worktree::infos_of(top, paths).await),
@@ -174,15 +216,12 @@ f merge(
   }
   let why = in_the_way(repo, top, index, current, plan, there, forced).await?
   if why != NOTHING {
-    (index, refused(why))
+    Applied { refused: why, written: [], left: [] }
   } else {
-    let after = Index { ...fresh, entries: merged(plan.kept, plan.writes), resolved: b"" }
+    let after = Index { ...whole, entries: merged(plan.kept, plan.writes) }
     let changes = changes(repo, top, after, whole, plan).await?
     let left = cleared(repo, top, whole, plan, there).await?
-    let seen = written(repo, top, plan.writes, changes).await?
-    let done = Index { ...after, entries: merged(plan.kept, seen) }
-    let changes = if forced { [] } else { locals(repo, top, whole, current, plan, new).await? }
-    (done, Outcome { refused: NOTHING, changes, left })
+    Applied { refused: NOTHING, written: written(repo, top, plan.writes, changes).await?, left }
   }
 }
 
@@ -234,15 +273,22 @@ f plan(index: Index, old: Index, new: Index): Plan {
   Plan { ...added, gone }
 }
 
-// The same, if it's all to be as in `new`.
-f plan_anew(index: Index, current: [Current], conflicts: [bytes], new: Index): Plan {
+// The same, if the index is all to be as `new`. With `forced`, the files are, too. Otherwise, one that's been changed
+// next to the index stays, if that has it as `new` does, and is in the way if not.
+f plan_anew(
+  index: Index,
+  current: [Current],
+  conflicts: [bytes],
+  new: Index,
+  forced: boolean,
+): Plan {
   let removals = for path in conflicts where new.get(path) is Option::None { path }
   let start = Plan { kept: [], writes: [], removals, staged: [], gone: [] }
   let known = for i in 0..index.entries.length() |start| |plan| {
     let entry = index.entries[i]
     match new.get(entry.path) {
       Option::None => Plan { ...plan, removals: plan.removals.push(entry.path) },
-      Option::Some(to) => if is_same(entry, to) && !entry.intended && current[i].same {
+      Option::Some(to) => if is_same(entry, to) && (!forced || !entry.intended && current[i].same) {
         Plan { ...plan, kept: plan.kept.push(entry) }
       } else {
         Plan { ...plan, writes: plan.writes.push(to) }
@@ -350,10 +396,7 @@ f in_the_way(
   there: There,
   forced: boolean,
 ): Task<Result<Refused, GitError>> {
-  let whole = Index {
-    ...index,
-    entries: for entry in index.entries where entry.stage == 0 { entry },
-  }
+  let whole = without_conflicts(index)
   let is_folder = f(path: bytes): boolean = match there.infos.get(path) {
     Option::Some(info) => info.kind is FileKind::Folder,
     Option::None => false,
