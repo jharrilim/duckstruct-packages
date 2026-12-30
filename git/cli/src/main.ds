@@ -1,6 +1,7 @@
 // The program `dgit`: git's commands, over the library in the folder above.
 use args::{ Usage }
 use commands::add
+use commands::blame
 use commands::branch
 use commands::cat_file
 use commands::checkout
@@ -82,6 +83,7 @@ Usage: dgit [-C <folder>] [-c <name>=<value>] [--git-dir=<folder>] [--work-tree=
   diff          Shows how files differ between commits, the index and the working tree
   show          Shows a commit and what it changed, or a tag, tree or file
   branch        Lists branches, makes them, renames them and takes them away
+  blame         Shows which commit last changed each line of a file
   tag           Lists tags, makes them, and takes them away
   switch        Goes to another branch, or a new one
   checkout      The same, or goes to a commit, or brings back files
@@ -142,6 +144,7 @@ f run(
     "ls-files" => ls_files::run(setup, rest).await?,
     "ls-tree" => ls_tree::run(setup, rest).await?,
     "branch" => branch::run(setup, rest).await?,
+    "blame" => blame::run(setup, rest).await?,
     "tag" => tag::run(setup, rest).await?,
     "config" => config::run(setup, rest).await?,
     "stash" => stash::run(setup, rest).await?,

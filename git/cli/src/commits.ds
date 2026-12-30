@@ -180,7 +180,7 @@ pub f manner_of(repo: Repo, given: Parsed): Task<Result<Manner, GitError>> {
 
 // From `.mailmap` in the working tree, and then from where the settings say. Without a working tree,
 // it's the one that was committed last, unless they say otherwise.
-f people(repo: Repo): Task<Result<Mailmap, GitError>> {
+pub f people(repo: Repo): Task<Result<Mailmap, GitError>> {
   let in_file = f(path: string): Task<Result<bytes, GitError>> = if path == "" {
     b""
   } else {

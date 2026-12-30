@@ -99,6 +99,7 @@ is damaged, isn't supported or can't be read.
 | `repo.short(id)` | The start of an id, enough to tell it from the others |
 | `repo.log(from, most, without)` | A commit and those before it, the latest first |
 | `repo.commit(id)` | One commit |
+| `repo.blame(path, from)` | Which commit each line of a file is from, and where it was in the file then |
 | `repo.files(of)` | Every file in a commit, with its path, mode and id |
 | `repo.file(of, path)` | What's in one, or `None` if it isn't there |
 | `repo.refs(prefix)`, `repo.branch()` | Branches and tags, and the branch that's checked out |
@@ -177,6 +178,7 @@ That makes `git/cli/output/llvm/dgit`. It takes git's own flags, and prints what
 | `log` | The same choice of commits, `--author`, `--grep`, `--format`, `--date`, `--decorate`, `--color`, `-g`, notes, mailmaps, and what `diff` has |
 | `reflog` | `show`, `exists`, `delete` and `expire` |
 | `show` | The same, for commits, tags, trees and files |
+| `blame` | A file as it is now or was in a commit, `-L`, `-w`, `-M`, `-C`, `--since`, `--first-parent`, `--minimal`, `--contents`, `-p`, `--line-porcelain`, `--incremental`, `-c`, `-t`, `-l`, `-s`, `-e`, `-f`, `-n`, `-b`, `--root`, `--date`, `--abbrev` |
 | `diff` | Between commits, the index and the working tree: `-p`, `--stat`, `--numstat`, `--shortstat`, `--summary`, `--raw`, `--name-only`, `--name-status`, `-M`, `-R`, `-S`, `-G`, `--diff-filter`, `--relative`, and what counts as the same (`-w`, `-b`, `--ignore-blank-lines` and the like) |
 | `gc` | `--auto`, `--prune`, `--no-prune`, `--[no-]cruft`, `--aggressive`, `--keep-largest-pack`, `--force`, `-q` |
 | `repack` | What it's to pack and what becomes of the rest: see `--help` |
@@ -234,6 +236,7 @@ Each of these is an error that says so. None is ignored.
 - **Large working trees:** sparse checkouts, and an index in more than one file or with folders in it.
 - **Status:** in its long form, during `git am` or a rebase with `--apply`. `core.ignoreCase` only counts for ignored files.
 - **New repositories** from a template.
+- **Blaming** with `--reverse`, `--ignore-rev`, `-S` or in colors.
 - **Tidying up** what other working trees left, or conflicts that rerere remembers. Nor does it write bitmaps, the files
   that say where each object of a pack is (`.rev`), or an index for several packs. (It reads the last of these, and takes
   it away when it has made one pack of them.) Programs that say what else is in use (`gc.recentObjectsHook`) are an error.
@@ -288,6 +291,7 @@ And in these:
   too early. It says so if a log has a line that makes no sense, and doesn't check bitmaps and `.rev` files. If something
   leads to an object of another kind, it's in other words. A `.gitmodules` that's wrong ends it with the same status
   whether or not that's in a pack.
+- `blame --incremental` finds the same with `-M` and `-C`, but not always in the same order.
 - `add . ':!build'` is fine if `build` is ignored. Git 2.43 complains that it is.
 - `add ':(icase)a'` adds both `a` and `A`, and git only the first of them.
 - `checkout` goes on when a file is staged where the last commit had a folder. Git takes it for one that isn't in

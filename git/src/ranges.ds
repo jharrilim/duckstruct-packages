@@ -1,0 +1,224 @@
+// Some lines of a file, as said with `-L`: `3,7`, `/pattern/,+5`, `10,-3` or `:function`.
+use basic
+use error::{ GitError, fail }
+use regex::{ Regex }
+
+enum Bound {
+  None,
+  At { line: i64 },
+  More { lines: i64 },
+  Less { lines: i64 },
+  Match { pattern: string, whole: boolean }, // `whole` is for looking from the first line on
+}
+
+enum Asked { Lines { start: Bound, end: Bound }, Function { pattern: string, whole: boolean } }
+
+// The lines that `asked` stands for among `lines`, each from one up to another, counted from 0: by where they are, and none
+// twice. `is_heading` says whether a line begins a function. `None` is for one that can't be read.
+pub f read(
+  asked: [string],
+  lines: [bytes],
+  name: string,
+  is_heading: f(bytes): boolean,
+): Result<Option<[(i32, i32)]>, GitError> {
+  let none: [(i32, i32)] = []
+  let parsed = for text in asked { parse(text) }
+  if parsed.any(f(one) = one is Option::None) {
+    Option::None
+  } else {
+    let count = lines.length()
+    // A pattern is looked for after the lines before it that were asked for.
+    let found = for one in parsed |{ all: none, from: 0i32 }| |s| match one {
+      Option::Some(one) => {
+        let (start, end) = placed(one, lines, s.from, is_heading)?
+        if start > count || count == 0 && (start > 0 || end > 0) {
+          let plural = if count == 1 { "" } else { "s" }
+          fail(GitError::Invalid { why: "file ${name} has only ${count} line${plural}" })?
+        }
+        let start = if start < 1 { 1 } else { start }
+        let end = if end < 1 || end > count { count } else { end }
+        { all: s.all.push((start - 1, end)), from: end }
+      },
+      Option::None => s,
+    }
+    Option::Some(for (start, end) in found.all.sort_by(f((start, _)) = start) |none| |all| {
+      let last = all.length() - 1
+      if last >= 0 && start <= all[last].1 {
+        all.set(last, (all[last].0, if end > all[last].1 { end } else { all[last].1 }))
+      } else {
+        all.push((start, end))
+      }
+    })
+  }
+}
+
+// The first and last line, counted from 1. It's 0 for one that isn't said.
+f placed(
+  asked: Asked,
+  lines: [bytes],
+  from: i32,
+  is_heading: f(bytes): boolean,
+): Result<(i32, i32), GitError> = match asked {
+  Asked::Function { pattern, whole } => {
+    let regex = compiled(pattern)?
+    let from = if whole { 0i32 } else { from }
+    let is_one = f(i: i32) = is_heading(lines[i]) && regex.is_match(text_of(lines[i]))
+    let start = while i < lines.length() && !is_one(i) |from| |i| i + 1
+    if start >= lines.length() { fail(none_from(pattern, from, "no match"))? }
+    (start + 1, while i < lines.length() && !is_heading(lines[i]) |start + 1| |i| i + 1)
+  },
+  Asked::Lines { start, end } => {
+    let first = placed_at(start, lines, 0, from)?
+    let last = placed_at(end, lines, first, first)?
+    if last > 0 && last < first { (last, first) } else { (first, last) }
+  },
+}
+
+// `first` is where the lines start, if that's known, and `from` is how many to leave out when looking for one.
+f placed_at(bound: Bound, lines: [bytes], first: i32, from: i32): Result<i32, GitError> =
+  match bound {
+    Bound::None => 0i32,
+    Bound::At { line } => counted(line)?,
+    Bound::More { lines } => if first < 1 {
+      counted(lines)?
+    } else if lines == 0 {
+      Result::Err(GitError::Invalid { why: "-L invalid empty range" })?
+    } else {
+      (first as i64 + lines - 1i64) as i32
+    },
+    Bound::Less { lines } => if first < 1 {
+      counted(-lines)?
+    } else if lines == 0 {
+      Result::Err(GitError::Invalid { why: "-L invalid empty range" })?
+    } else if lines >= first as i64 {
+      1i32
+    } else {
+      (first as i64 - lines + 1i64) as i32
+    },
+    Bound::Match { pattern, whole } => {
+      let regex = compiled(pattern)?
+      let from = if whole { 0i32 } else { from }
+      let at = while i < lines.length() && !regex.is_match(text_of(lines[i])) |from| |i| i + 1
+      if at >= lines.length() { fail(none_from(pattern, from, "No match"))? }
+      at + 1
+    },
+  }
+
+f counted(line: i64): Result<i32, GitError> = if line <= 0i64 {
+  Result::Err(GitError::Invalid { why: "-L invalid line number: ${line}" })
+} else {
+  Result::Ok(line as i32)
+}
+
+f none_from(pattern: string, from: i32, what: string): GitError =
+  GitError::Invalid { why: "-L parameter '${pattern}' starting at line ${from + 1}: ${what}" }
+
+f compiled(pattern: string): Result<Regex, GitError> =
+  match Regex::compile(basic::extended(pattern)) {
+    Result::Ok(regex) => Result::Ok(regex),
+    Result::Err(error) =>
+      Result::Err(GitError::Invalid { why: "-L parameter '${pattern}': ${error.message()}" }),
+  }
+
+// A line without its end.
+f text_of(line: bytes): string = (if line.ends_with(b"\n") {
+  line.slice(0, line.length() - 1)
+} else {
+  line
+}).to_text_lossy()
+
+f parse(text: string): Option<Asked> {
+  let whole = text.starts_with("^:")
+  if whole || text.starts_with(":") {
+    let pattern = text.slice(if whole { 2 } else { 1 })
+    if pattern == "" { Option::None } else { Option::Some(Asked::Function { pattern, whole }) }
+  } else {
+    match one_in(text) {
+      Option::Some((start, "")) => Option::Some(Asked::Lines { start, end: Bound::None }),
+      Option::Some((start, rest)) where rest.starts_with(",") => match one_in(rest.slice(1)) {
+        Option::Some((end, "")) => Option::Some(Asked::Lines { start, end }),
+        _ => Option::None,
+      },
+      _ => Option::None,
+    }
+  }
+}
+
+// What `text` starts with, and what's after that.
+f one_in(text: string): Option<(Bound, string)> {
+  let whole = text.starts_with("^/")
+  if whole || text.starts_with("/") {
+    let own = text.slice(if whole { 2 } else { 1 })
+    let end = while i < own.length() && own.slice(i, i + 1) != "/" |0i32| |i|
+      if own.slice(i, i + 1) == "\\" { i + 2 } else { i + 1 }
+    if end >= own.length() {
+      Option::None
+    } else {
+      let pattern = own.slice(0, end).replace("\\/", "/")
+      Option::Some((Bound::Match { pattern, whole }, own.slice(end + 1)))
+    }
+  } else {
+    let sign = if text.starts_with("+") || text.starts_with("-") { text.slice(0, 1) } else { "" }
+    let own = text.slice(sign.length())
+    let digits = own.chars().take_while(f(c) = c >= "0" && c <= "9").join("")
+    if digits == "" {
+      Option::Some((Bound::None, text))
+    } else {
+      let lines = match digits.slice(0, 9).to_number() {
+        Option::Some(number) => number as i64,
+        Option::None => 0i64,
+      }
+      let bound = match sign {
+        "+" => Bound::More { lines },
+        "-" => Bound::Less { lines },
+        _ => Bound::At { line: lines },
+      }
+      Option::Some((bound, own.slice(digits.length())))
+    }
+  }
+}
+
+test "reads what git reads" {
+  let lines = "one\n  two\nthree\n\nfour\n  two\nfive\n".to_bytes().split(b"\n")
+  let lines = for line in lines.slice(0, 7) { line + b"\n" }
+  let is_heading = f(line: bytes): boolean = line[0] > 32u8
+  let shown = f(asked: [string]): string = match read(asked, lines, "a", is_heading) {
+    Result::Ok(Option::Some(all)) => (for (start, end) in all { "${start + 1},${end}" }).join(" "),
+    Result::Ok(Option::None) => "what",
+    Result::Err(error) => error.message(),
+  }
+  let cases = [
+    (["2,3"], "2,3"),
+    (["3,2"], "2,3"),
+    (["5"], "5,7"),
+    ([",2"], "1,2"),
+    ([""], "1,7"),
+    (["3,+2"], "3,4"),
+    (["3,-2"], "2,3"),
+    (["3,-9"], "1,3"),
+    (["3,+0"], "-L invalid empty range"),
+    (["3,99"], "3,7"),
+    (["8"], "file a has only 7 lines"),
+    (["0"], "-L invalid line number: 0"),
+    (["-3"], "-L invalid line number: -3"),
+    (["+3,+1"], "3,3"),
+    (["/two/,+1"], "2,2"),
+    (["/two/,/two/"], "2,6"),
+    (["/two/,+1", "/two/,+1"], "2,2 6,6"),
+    (["/two/,+1", "^/two/,+1"], "2,2"),
+    (["/f\\(ou\\|iv\\)[er]/,+1"], "5,5"),
+    (["/zz/"], "-L parameter 'zz' starting at line 1: No match"),
+    (["3,3", "/one/"], "-L parameter 'one' starting at line 4: No match"),
+    ([":one"], "1,2"),
+    ([":three"], "3,4"),
+    ([":five"], "7,7"),
+    ([":two"], "-L parameter 'two' starting at line 1: no match"),
+    (["1,2", "3,4", "6,6"], "1,4 6,6"),
+    (["x"], "what"),
+    (["1,2,3"], "what"),
+    (["/one"], "what"),
+  ]
+  for (asked, wanted) in cases {
+    assert(shown(asked) == wanted, "${asked.join(" ")}: ${shown(asked)}")
+  }
+}

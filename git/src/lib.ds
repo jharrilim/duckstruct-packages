@@ -43,6 +43,8 @@
 // - remote/link.ds a server that's being talked to, over http.ds or ssh.ds there, with address.ds and credential.ds. pkt.ds
 //                  has how things are written, advert.ds what a server says first, protocol.ds and older.ds what can be
 //                  asked, haves.ds how to tell it what's here, and incoming.ds what it sends
+// - blame.ds       finds which commit each line of a file is from; ranges.ds reads which lines are meant, with basic.ds for
+//                  patterns
 // - gc.ds          tidies up: repack.ds puts objects together in packs, prune.ds takes away what uses.ds says isn't in use,
 //                  expire.ds shortens the logs of refs, commit_graph.ds writes what each commit leads to, and
 //                  server_info.ds what a web server needs. store/graph.ds and store/several.ds read what's written to be
@@ -53,6 +55,8 @@
 use add
 use add::{ Change }
 use attributes
+use blame
+use blame::{ Piece }
 use branch
 use branch::{ Follow }
 use checkout
@@ -354,6 +358,19 @@ impl Repository {
     for step in steps { Entry { id: step.id, commit: self.commit(step.id).await? } }
   }
 
+  // Which commit each line of the file `path` is from, in the order of the file, as it is in the commit `from`. Lines that
+  // are next to each other and were put in together are one piece.
+  f blame(self, path: bytes, from: Oid): Task<Result<[Piece], GitError>> {
+    let id = peeled(self.repo, from, Kind::Commit).await?
+    let text = match self.file(id, path).await? {
+      Option::Some(text) => text,
+      Option::None => Result::Err(GitError::NotFound { what: path.to_text_lossy() })?,
+    }
+    let order = blame::Order { source: revision::source_of(self.repo) }
+    let all = (0i32, lines::split(text).length())
+    blame::joined(blame::run(self.repo, order, id, path, [all]).await?)
+  }
+
   // The commits both lead to that are the best to merge from. There's one, unless their histories
   // have nothing in common or have merged each other.
   f merge_bases(self, one: Oid, other: Oid): Task<Result<[Oid], GitError>> =
@@ -617,6 +634,13 @@ test "a repository gives what git gives" {
       assert(bases.join("\n") == git(["merge-base", "HEAD", "topic/one"]).await?)
       assert(repo.is_ancestor(repo.resolve("HEAD~3").await?, head).await?)
       assert(!repo.is_ancestor(head, topic).await?)
+
+      let file = b"src/deep/er/file.txt"
+      let blamed = (for { count, place } in repo.blame(file, head).await? {
+        for _ in 0..count { place.commit.hex() }
+      }).flatten()
+      let theirs = git(["blame", "-l", "-s", "--root", "HEAD", "--", file.to_text_lossy()]).await?
+      assert(blamed == for line in theirs.lines() { line.split(" ")[0] }, theirs)
 
       // By a commit, a tag or a tree.
       let files = repo.files(tag).await?

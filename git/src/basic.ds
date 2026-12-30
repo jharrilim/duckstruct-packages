@@ -1,0 +1,28 @@
+// Patterns as `grep` reads them without `-E`.
+
+// A pattern of that kind, where `\+` stands for others and `+` for itself, as one in which it's the other way round.
+pub f extended(text: string): string {
+  let start = { out: "", escaped: false, inside: false }
+  let done = for char in text.chars() |start| |s| {
+    let is_turned = "+?|(){}".contains(char)
+    if s.inside {
+      { ...s, out: s.out + char, inside: char != "]" }
+    } else if s.escaped {
+      { ...s, out: s.out + (if is_turned { char } else { "\\" + char }), escaped: false }
+    } else if char == "\\" {
+      { ...s, escaped: true }
+    } else if is_turned {
+      { ...s, out: s.out + "\\" + char }
+    } else {
+      { ...s, out: s.out + char, inside: char == "[" }
+    }
+  }
+  done.out + (if done.escaped { "\\\\" } else { "" })
+}
+
+test "turns what's escaped into what isn't" {
+  assert(extended("a+(b)") == "a\\+\\(b\\)")
+  assert(extended("\\(a\\|b\\)\\+c*") == "(a|b)+c*")
+  assert(extended("[+(]\\.") == "[+(]\\.")
+  assert(extended("a\\") == "a\\\\")
+}

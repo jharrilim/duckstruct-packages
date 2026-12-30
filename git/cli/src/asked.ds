@@ -2,6 +2,7 @@
 use args::{ Usage }
 use file
 use flags::{ FlagError, Flags, Parsed }
+use git::basic
 use git::date
 use git::diff
 use git::error::{ GitError, fail, io }
@@ -243,7 +244,7 @@ f matches(
     } else if given.on("extended-regexp") || given.on("perl-regexp") {
       text
     } else {
-      from_basic(text)
+      basic::extended(text)
     }
     match Regex::compile((if any_case { "(?i)" } else { "" }) + own) {
       Result::Ok(regex) => regex,
@@ -277,26 +278,6 @@ f matches(
 f literal(text: string): string = (for char in text.chars() {
   if "\\.+*?()|[]{}^$".contains(char) { "\\" + char } else { char }
 }).join("")
-
-// A pattern as `grep` reads it, where `\\+` stands for others and `+` for itself, as one in which it's the other way round.
-f from_basic(text: string): string {
-  let start = { out: "", escaped: false, inside: false }
-  let done = for char in text.chars() |start| |s| {
-    let is_turned = "+?|(){}".contains(char)
-    if s.inside {
-      { ...s, out: s.out + char, inside: char != "]" }
-    } else if s.escaped {
-      { ...s, out: s.out + (if is_turned { char } else { "\\" + char }), escaped: false }
-    } else if char == "\\" {
-      { ...s, escaped: true }
-    } else if is_turned {
-      { ...s, out: s.out + "\\" + char }
-    } else {
-      { ...s, out: s.out + char, inside: char == "[" }
-    }
-  }
-  done.out + (if done.escaped { "\\\\" } else { "" })
-}
 
 struct Named { point: Point, name: string }
 

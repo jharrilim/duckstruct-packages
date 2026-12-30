@@ -222,7 +222,7 @@ f attribute(source: Source, path: bytes, name: string): Option<Value> =
   }
 
 // With `diff=name`, the setting `diff.name.xfuncname` may say what lines begin a function.
-f with_heading(source: Source, file: File, look: patch::Look): patch::Look = look
+pub f with_heading(source: Source, file: File, look: patch::Look): patch::Look = look
 
 // Which spaces shouldn't be there: see `core.whitespace`.
 pub struct Rule {
