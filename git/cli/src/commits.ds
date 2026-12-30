@@ -74,7 +74,6 @@ pub f manner_of(repo: Repo, given: Parsed): Task<Result<Manner, GitError>> {
     Option::Some(value) => value,
     Option::None => "",
   }
-  let is_tty = os::stdout().is_tty()
   let name = if given.on("oneline") {
     "oneline"
   } else {
@@ -97,7 +96,7 @@ pub f manner_of(repo: Repo, given: Parsed): Task<Result<Manner, GitError>> {
   }
   let whole = decorate == "full"
   let is_shown = match decorate {
-    "auto" => is_tty,
+    "auto" => os::stdout().is_tty(),
     "short" | "full" => true,
     "no" => false,
     _ => config::is_true(decorate),
@@ -120,12 +119,7 @@ pub f manner_of(repo: Repo, given: Parsed): Task<Result<Manner, GitError>> {
   Manner {
     format,
     look: date::named(first([given.get("date"), setting("log.date", ""), "default"]))?,
-    color: match color {
-      "auto" => is_tty,
-      "always" => true,
-      "never" => false,
-      _ => config::is_true(color) && is_tty,
-    },
+    color: out::has_colors(color),
     short: !given.on("no-abbrev-commit")
       && (
         given.on("oneline") || given.on("abbrev-commit") || config.is_on("log.abbrevcommit", false)

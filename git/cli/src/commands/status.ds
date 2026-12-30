@@ -329,8 +329,7 @@ f colors(repo: Repo, setting: f(string): string): Result<Colors, GitError> {
   } else {
     setting("color.ui")
   }
-  let is_on =
-    own == "always" || !["never", "false", "no", "off", "0"].contains(own) && os::stdout().is_tty()
+  let is_on = out::has_colors(if own == "" { "auto" } else { own })
   let of = f(name: string, usual: string): Result<string, GitError> =
     match repo.config.get("color.status.${name}") {
       Option::Some(color) => format::code_of(color)?,

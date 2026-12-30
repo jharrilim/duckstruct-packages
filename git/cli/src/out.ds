@@ -1,4 +1,5 @@
 // What the program prints, gathered up so it's written in a few large pieces.
+use git::config
 use os
 
 pub struct Out {
@@ -29,3 +30,18 @@ impl Out {
     NOTHING
   }
 }
+
+// Whether what's printed goes to a terminal that does more than show letters.
+pub f is_dumb(): boolean = match os::env("TERM") {
+  Option::Some(term) => term == "" || term == "dumb",
+  Option::None => true,
+}
+
+// Whether to use colours, by what a setting for them or a flag says.
+pub f has_colors(said: string, is_tty: boolean = os::stdout().is_tty()): boolean =
+  match said.to_lowercase() {
+    "always" => true,
+    "never" => false,
+    "auto" => is_tty && !is_dumb(),
+    _ => config::is_true(said) && is_tty && !is_dumb(),
+  }

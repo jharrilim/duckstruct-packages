@@ -1,0 +1,386 @@
+// Changing git's config files: what isn't changed stays as someone wrote it.
+use root::src::config
+use root::src::config::{ Config }
+use root::src::error::{ GitError, fail, io_if_there }
+use root::src::fs
+use root::src::fs::{ Lock }
+use root::src::text
+use file
+
+// What a piece of a file is. Each goes on up to where the next one starts.
+pub enum Kind {
+  Blank,
+  Comment,
+  Section { is_ours: boolean },
+  Entry { name: string, value: Option<string> },
+}
+
+pub struct Piece { kind: Kind, start: i32, end: i32 }
+
+// The pieces of `data`, the file at `path`. The sections called `section` are ours.
+f pieces(data: bytes, path: string, section: string): Result<[Piece], GitError> {
+  let length = data.length()
+  let nothing: [Piece] = []
+  let done = while s.at < length |{ at: 0i32, all: nothing, section: "" }| |s| {
+    let byte = data[s.at]
+    let of = f(kind: Kind, end: i32) = s.all.push(Piece { kind, start: s.at, end })
+    if text::is_space(byte) {
+      let end = while i < length && text::is_space(data[i]) |s.at| |i| i + 1
+      { ...s, at: end, all: of(Kind::Blank, end) }
+    } else if byte == 35u8 || byte == 59u8 {
+      let end = text::line_end(data, s.at)
+      { ...s, at: end, all: of(Kind::Comment, end) }
+    } else {
+      let next = config::piece_at(data, s.at, s.section, path)?
+      let end = if next.at > length { length } else { next.at }
+      if byte == 91u8 {
+        // (In `[a.b]`, unlike in `[a "b"]`, it doesn't matter whether letters are big.)
+        let is_quoted = data.slice(s.at, end).contains(b"\"")
+        let own = if is_quoted { section } else { section.to_lowercase() }
+        {
+          at: end,
+          all: of(Kind::Section { is_ours: next.section == own }, end),
+          section: next.section,
+        }
+      } else {
+        // (The end of its line is a part of it, and so is a comment after it.)
+        let end = text::line_end(data, end) + 1
+        let end = if end > length { length } else { end }
+        let { name, value } = next.setting
+        { ...s, at: end, all: of(Kind::Entry { name, value }, end) }
+      }
+    }
+  }
+  done.all
+}
+
+// What becomes of a setting.
+pub enum Change {
+  Set(string), // its only value: it's an error if it has several
+  Add(string), // one more
+  SetAll(string), // in place of all of them
+  Unset, // it's an error if it has several, too
+  UnsetAll,
+}
+
+// What came of it: `Several` is if there are several, where there may be only one, and `None` if there's none to take out.
+pub enum Outcome { Done { data: bytes }, None, Several }
+
+// `data` with the setting `name` changed. Of several values, only those that `matches` says count.
+pub f changed(
+  data: bytes,
+  path: string,
+  name: string,
+  change: Change,
+  matches: f(string): boolean = f(_) = true,
+): Result<Outcome, GitError> {
+  let whole = config::canonical(name)
+  let dot = whole.last_index_of(".")
+  let all = pieces(data, path, whole.slice(0, dot))?
+  let value = match change {
+    Change::Set(value) => Option::Some(value),
+    Change::Add(value) => Option::Some(value),
+    Change::SetAll(value) => Option::Some(value),
+    _ => Option::None,
+  }
+  let is_it = f(piece: Piece): boolean = match piece.kind {
+    Kind::Entry { name, value } =>
+      !(change is Change::Add)
+        && name == whole
+        && matches(match value { Option::Some(value) => value, Option::None => "" }),
+    _ => false,
+  }
+  let found = for i in 0..all.length() where is_it(all[i]) { i }
+  let many = change is Change::SetAll || change is Change::UnsetAll || change is Change::Add
+  if found.length() == 0 && value is Option::None {
+    Outcome::None
+  } else if found.length() > 1 && !many {
+    Outcome::Several
+  } else if found.length() == 0 {
+    // It goes after the last one in its section, or right after the section begins.
+    let nowhere = { place: -1i32, is_ours: false }
+    let last = for i in 0..all.length() |nowhere| |s| match all[i].kind {
+      Kind::Section { is_ours } => { place: if is_ours { i } else { s.place }, is_ours },
+      Kind::Entry => if s.is_ours { { ...s, place: i } } else { s },
+      _ => s,
+    }
+    let end = if last.place < 0 { data.length() } else { all[last.place].end }
+    let at = if end > 0
+      && end < data.length()
+      && data[end - 1] != text::NEWLINE
+      && data[end] == text::NEWLINE {
+      end + 1
+    } else {
+      end
+    }
+    let own = match value { Option::Some(value) => line_of(name, value), Option::None => b"" }
+    let head = if last.place < 0 { head_of(name.slice(0, name.last_index_of("."))) } else { b"" }
+    Outcome::Done { data: ended(data.slice(0, at)) + head + own + data.slice(at) }
+  } else {
+    let start = { out: b"", from: 0i32, i: 0i32 }
+    let done = while s.i < found.length() |start| |s| {
+      let own = Cut { start: all[found[s.i]].start, end: all[found[s.i]].end, last: s.i }
+      let cut = if value is Option::None { with_section(all, found, s.i, own) } else { own }
+      let begin = while i > 0
+        && text::is_space(data[i - 1])
+        && data[i - 1] != text::NEWLINE |cut.start| |i| i - 1
+      let before = if begin > s.from { ended(data.slice(s.from, begin)) } else { b"" }
+      { out: s.out + before, from: cut.end, i: cut.last + 1 }
+    }
+    let own = match value { Option::Some(value) => line_of(name, value), Option::None => b"" }
+    Outcome::Done { data: done.out + own + data.slice(done.from) }
+  }
+}
+
+f ended(data: bytes): bytes =
+  if data.length() > 0 && !data.ends_with(b"\n") { data + b"\n" } else { data }
+
+// What to take out: up to the one that's `last` of those found.
+pub struct Cut { start: i32, end: i32, last: i32 }
+
+// If it's all there is in its section, that goes too, unless there are comments near.
+f with_section(all: [Piece], found: [i32], which: i32, own: Cut): Cut {
+  let at = found[which]
+  let first = { i: at, section: false, stays: false, done: false }
+  let first = while s.i > 0 && !s.done && !s.stays |first| |s| match all[s.i - 1].kind {
+    Kind::Comment => { ...s, stays: true },
+    Kind::Entry => if s.section { { ...s, done: true } } else { { ...s, stays: true } },
+    Kind::Section { is_ours } =>
+      if is_ours { { ...s, i: s.i - 1, section: true } } else { { ...s, done: true } },
+    Kind::Blank => { ...s, i: s.i - 1 },
+  }
+  let next = { i: at + 1, last: which, stays: first.stays, done: false }
+  let next = while s.i < all.length() && !s.done && !s.stays |next| |s| match all[s.i].kind {
+    Kind::Comment => { ...s, stays: true },
+    Kind::Section { is_ours } => if is_ours { { ...s, i: s.i + 1 } } else { { ...s, done: true } },
+    Kind::Entry => if s.last + 1 < found.length() && found[s.last + 1] == s.i {
+      { ...s, i: s.i + 1, last: s.last + 1 }
+    } else {
+      { ...s, stays: true }
+    },
+    Kind::Blank => { ...s, i: s.i + 1 },
+  }
+  if next.stays {
+    own
+  } else {
+    Cut {
+      start: all[first.i].start,
+      end: if next.i < all.length() { all[next.i].start } else { all[all.length() - 1].end },
+      last: next.last,
+    }
+  }
+}
+
+// `[section "sub"]`, for the name `section.sub`.
+f head_of(name: string): bytes {
+  let dot = name.index_of(".")
+  if dot < 0 {
+    "[${name}]\n".to_bytes()
+  } else {
+    config::section_text(name.slice(0, dot), name.slice(dot + 1), []).to_bytes()
+  }
+}
+
+f line_of(name: string, value: string): bytes =
+  "\t${name.slice(name.last_index_of(".") + 1)} = ${config::value_text(value)}\n".to_bytes()
+
+// `data` with the sections called `old` called `new`, or without them if that's `None`. With `copies`, there's one more like
+// each instead. It's `None` if there are none.
+pub f renamed(
+  data: bytes,
+  old: string,
+  new: Option<string>,
+  copies: boolean = false,
+): Option<bytes> {
+  let lines = data.split(b"\n")
+  let start = { out: b"", copy: b"", gone: false, found: false }
+  let done = for i in 0..lines.length() where i < lines.length() - 1
+    || lines[i].length() > 0 |start| |s| {
+    let line = if i < lines.length() - 1 { lines[i] + b"\n" } else { lines[i] }
+    let begin = while k < line.length() && text::is_space(line[k]) |0i32| |k| k + 1
+    if begin < line.length() && line[begin] == 91u8 {
+      let end = is_head(line.slice(begin), old.to_bytes())
+      let s = { ...s, out: s.out + s.copy, copy: b"" }
+      match new {
+        _ where end < 0 => { ...s, out: s.out + line, gone: false },
+        Option::None => { ...s, gone: true, found: true },
+        Option::Some(new) => if copies {
+          { ...s, out: s.out + line, copy: head_of(new), gone: false, found: true }
+        } else {
+          let rest = line.slice(begin + end)
+          let rest = if rest.length() > 0 { b"\t" + rest } else { b"" }
+          { ...s, out: s.out + head_of(new) + rest, gone: false, found: true }
+        },
+      }
+    } else if s.gone {
+      s
+    } else {
+      { ...s, out: s.out + line, copy: if s.copy.length() > 0 { s.copy + line } else { b"" } }
+    }
+  }
+  if done.found { Option::Some(done.out + done.copy) } else { Option::None }
+}
+
+// Where what comes after `[name]` starts in `line`, or -1 if it isn't that.
+f is_head(line: bytes, name: bytes): i32 {
+  let close = text::find(line, 93u8, 0)
+  let dot = text::find(name, 46u8, 0)
+  let quote = text::find(line, 34u8, 0)
+  let (own, end) = if quote >= 0 && (close < 0 || quote < close) {
+    let sub = while i.at < line.length() && line[i.at] != 34u8 |{ at: quote + 1, text: b"" }| |i| {
+      let at = if line[i.at] == 92u8 { i.at + 1 } else { i.at }
+      { at: at + 1, text: i.text + line.slice(at, at + 1) }
+    }
+    let section = text::trimmed(line.slice(1, quote))
+    (section + b"." + sub.text, text::find(line, 93u8, sub.at))
+  } else {
+    (line.slice(1, if close < 0 { 0 } else { close }), close)
+  }
+  if end < 0 || own != name {
+    -1
+  } else {
+    while i < line.length() && text::is_space(line[i]) |end + 1| |i| i + 1
+  }
+}
+
+// Does `work` on what's in the config file at `path`, which may not be there yet, and writes what comes of it, if anything
+// does.
+pub f in_file(
+  path: string,
+  work: f(bytes): Result<Option<bytes>, GitError>,
+): Task<Result<boolean, GitError>> {
+  // (It may be a link to where someone really keeps it.)
+  let place = if path.starts_with("/") { fs::real(path).await } else { path }
+  fs::locked(place, f(lock: Lock): Task<Result<boolean, GitError>> {
+    let data = match io_if_there(file::read_bytes(place).await)? {
+      Option::Some(data) => data,
+      Option::None => b"",
+    }
+    match work(data)? {
+      Option::Some(new) => {
+        let mode = match file::info(place).await {
+          Result::Ok(info) => info.mode,
+          Result::Err(_) => "",
+        }
+        if mode != "" { let _ = file::set_mode(place + ".lock", mode).await }
+        if new != data { lock.replace(new).await? }
+        true
+      },
+      Option::None => false,
+    }
+  }).await?
+}
+
+// Sets `name` to `value` in the file at `path`, in place of all it had, or takes it out if that's `None`.
+pub f set(path: string, name: string, value: Option<string>): Task<Result<boolean, GitError>> =
+  in_file(path, f(data: bytes): Result<Option<bytes>, GitError> {
+    let change = match value {
+      Option::Some(value) => Change::SetAll(value),
+      Option::None => Change::UnsetAll,
+    }
+    match changed(data, path, name, change)? {
+      Outcome::Done { data } => Option::Some(data),
+      _ => Option::None,
+    }
+  }).await?
+
+use root::src::fixture
+use root::src::oid::{ Hash }
+
+f with_change(data: string, name: string, change: Change): string =
+  match changed(data.to_bytes(), "it", name, change) {
+    Result::Ok(Outcome::Done { data }) => data.to_text_lossy(),
+    Result::Ok(Outcome::Several) => "several",
+    Result::Ok(Outcome::None) => "none",
+    Result::Err(error) => error.message(),
+  }
+
+let SOME = "# mine
+[user]
+	name = A Duck # me
+	email = a@example.com
+[branch \"main\"] ; the first
+	remote = origin
+	merge = refs/heads/main
+
+[user]
+	note = one
+	note = two
+"
+
+test "changes a setting, and leaves the rest as it was written" {
+  assert(
+    with_change(SOME, "user.Name", Change::Set("B \"Duck\";"))
+      == SOME.replace("	name = A Duck # me", "	Name = \"B \\\"Duck\\\";\""),
+  )
+  assert(
+    with_change(SOME, "branch.main.rebase", Change::Set(""))
+      == SOME.replace("refs/heads/main\n", "refs/heads/main\n	rebase = \n"),
+  )
+  assert(with_change(SOME, "User.note", Change::Set("x")) == "several")
+  assert(with_change(SOME, "user.note", Change::Add("x")) == SOME + "	note = x\n")
+  assert(
+    with_change(SOME, "user.note", Change::SetAll("x"))
+      == SOME.replace("	note = one\n	note = two", "	note = x"),
+  )
+  assert(with_change("[a]", "a.B.c", Change::Set("1")) == "[a]\n[a \"B\"]\n	c = 1\n")
+  assert(with_change("[a]\n[b", "a.b", Change::Set("1")) == "bad config line 2 in file it")
+}
+
+// (The empty line before such a section goes, too.)
+test "takes a setting out, and its section if there's nothing else in it" {
+  assert(with_change(SOME, "user.none", Change::Unset) == "none")
+  assert(with_change(SOME, "user.note", Change::Unset) == "several")
+  assert(
+    with_change(SOME, "user.note", Change::UnsetAll)
+      == SOME.slice(0, SOME.length() - "\n[user]\n	note = one\n	note = two\n".length()),
+  )
+  assert(with_change("[a]\n	b = 1\n[c]\n	d = 1\n", "a.b", Change::Unset) == "[c]\n	d = 1\n")
+  assert(with_change("[a]\n	# why\n	b = 1\n", "a.b", Change::Unset) == "[a]\n	# why\n")
+}
+
+test "calls sections something else, copies them or takes them out" {
+  let to = f(name: string, new: Option<string>, copies: boolean): string =
+    match renamed(SOME.to_bytes(), name, new, copies=copies) {
+      Option::Some(data) => data.to_text_lossy(),
+      Option::None => "none",
+    }
+  let (start, rest) = (SOME.index_of("[branch"), SOME.last_index_of("[user]"))
+  let own = "	remote = origin\n	merge = refs/heads/main\n\n"
+  assert(to("branch.main", Option::None, false) == SOME.slice(0, start) + SOME.slice(rest))
+  assert(to("branch.Main", Option::None, false) == "none")
+  assert(
+    to("branch.main", Option::Some("branch.new"), true)
+      == SOME.slice(0, rest) + "[branch \"new\"]\n" + own + SOME.slice(rest),
+  )
+  assert(
+    to("branch.main", Option::Some("branch.new"), false)
+      == SOME.replace("[branch \"main\"] ;", "[branch \"new\"]\n	;"),
+  )
+}
+
+test "writes the file as git does" {
+  with let made = fixture::empty(Hash::Sha1).await? {
+    let ours = made.path + "/ours"
+    file::write(ours, file::read(made.path + "/.git/config").await?).await?
+    for (name, value) in [
+      ("user.name", Option::Some("A \"Duck\" \\ # 1")),
+      ("a.B.c", Option::Some(" x\ty\n")),
+      ("a.B.d", Option::Some("")),
+      ("core.bare", Option::None),
+      ("a.B.c", Option::Some("é")),
+      ("user.name", Option::None),
+    ] {
+      assert(set(ours, name, value).await?)
+      let args = match value {
+        Option::Some(value) => [name, value],
+        Option::None => ["--unset", name],
+      }
+      made.git(["config"] + args).await?
+      let (own, theirs) = (file::read(ours).await?, file::read(made.path + "/.git/config").await?)
+      assert(own == theirs)
+    }
+    assert(!set(ours, "no.such", Option::None).await?)
+    assert(!file::exists(ours + ".lock").await)
+  }
+}

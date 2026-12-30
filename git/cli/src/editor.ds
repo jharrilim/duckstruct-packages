@@ -3,6 +3,7 @@ use git::config::{ Config }
 use git::error::{ GitError, io }
 use file
 use os
+use root::src::out
 use os::{ Exit, Stdio }
 use thread::{ shared, Shared }
 
@@ -13,10 +14,7 @@ pub f is_open(): boolean = open.get()
 
 // The editor, as a command for the shell, or `None` if there's no telling.
 pub f chosen(config: Config): Option<string> {
-  let is_dumb = match os::env("TERM") {
-    Option::Some(term) => term == "" || term == "dumb",
-    Option::None => true,
-  }
+  let is_dumb = out::is_dumb()
   let all = [
     os::env("GIT_EDITOR"),
     config.get("core.editor"),

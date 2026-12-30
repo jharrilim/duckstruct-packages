@@ -229,18 +229,12 @@ pub f is_colored(config: Config, given: Parsed): boolean {
   }
   let setting = f(name: string) =
     match config.get(name) { Option::Some(value) => value, Option::None => "" }
-  let is_tty = os::stdout().is_tty()
   let color = if given.on("no-color") {
     "never"
   } else {
     first([given.get("color"), setting("color.diff"), setting("color.ui"), "auto"])
   }
-  match color.to_lowercase() {
-    "auto" => is_tty,
-    "always" => true,
-    "never" => false,
-    _ => config::is_true(color) && is_tty,
-  }
+  out::has_colors(color)
 }
 
 // How many columns the terminal has, if what's printed goes to one.

@@ -17,3 +17,10 @@ pub f its(
   let flags = (for one in settings { ["-c", one] }).flatten()
   made.git(flags + ["--no-optional-locks"] + args).await?
 }
+
+// Whether git did it, and what it printed then.
+pub f tried(made: Fixture, settings: [string], args: [string]): Task<(boolean, string)> =
+  match its(made, settings, args).await {
+    Result::Ok(text) => (true, text),
+    Result::Err(_) => (false, ""),
+  }

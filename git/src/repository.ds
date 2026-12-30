@@ -148,7 +148,7 @@ pub f at(folder: string, work_tree: Option<string>, own: Config): Task<Result<Re
   let first = config::in_file(folder + "/config").await?
   let hash = checked(first)?
   let its = if first.is_on("extensions.worktreeconfig", false) {
-    first.with(config::in_file(folder + "/config.worktree").await?)
+    first.with(config::in_file(folder + "/config.worktree", scope="worktree").await?)
   } else {
     first
   }

@@ -7,8 +7,15 @@ use glob
 use os
 use text
 
-// `file` is the one it's in, if it's in one.
-pub struct Setting { name: string, value: Option<string>, file: string = "" }
+// `file` is the one it's in, if it's in one, and `scope` whose that is, as git calls it: `system`, `global`, `local`,
+// `worktree` or `command`.
+pub struct Setting {
+  name: string,
+  value: Option<string>,
+  file: string = "",
+  scope: string = "command",
+  line: i32 = 0, // the one it ends on
+}
 
 pub struct Config { all: [Setting] }
 
@@ -19,38 +26,56 @@ let MOST_INCLUDES = 10
 
 // The settings of whoever runs the program, and of the machine.
 pub f of_user(): Task<Result<Config, GitError>> {
+  let none: [Setting] = []
+  let all = for path in of_machine() |none| |all| all + read(path, 0, "system").await?
+  Config { all: for path in own() |all| |all| all + read(path, 0, "global").await? }
+}
+
+// The files with the settings of whoever runs the program. The last counts most.
+pub f own(): [string] {
   let home = match os::home() { Option::Some(value) => value, Option::None => "" }
   let xdg = match os::env("XDG_CONFIG_HOME") {
     Option::Some(value) => value,
     Option::None => home + "/.config",
   }
-  let system = match os::env("GIT_CONFIG_NOSYSTEM") {
-    Option::Some(value) => if is_true(value) { [] } else { ["/etc/gitconfig"] },
-    Option::None => [
+  match os::env("GIT_CONFIG_GLOBAL") {
+    Option::Some(value) => [value],
+    Option::None => ["${xdg}/git/config", home + "/.gitconfig"],
+  }
+}
+
+pub f of_machine(): [string] {
+  let skips = match os::env("GIT_CONFIG_NOSYSTEM") {
+    Option::Some(value) => is_true(value),
+    Option::None => false,
+  }
+  if skips {
+    []
+  } else {
+    [
       match os::env("GIT_CONFIG_SYSTEM") {
         Option::Some(value) => value,
         Option::None => "/etc/gitconfig",
       },
-    ],
+    ]
   }
-  let own = match os::env("GIT_CONFIG_GLOBAL") {
-    Option::Some(value) => [value],
-    Option::None => ["${xdg}/git/config", home + "/.gitconfig"],
-  }
-  let none: [Setting] = []
-  let all = for path in system + own |none| |all| all + read(path, 0).await?
-  Config { all }
 }
 
 // Those in the file at `path`, and in any it includes. There are none if it isn't there.
-pub f in_file(path: string): Task<Result<Config, GitError>> = Config { all: read(path, 0).await? }
+pub f in_file(path: string, scope: string = "local"): Task<Result<Config, GitError>> =
+  Config { all: read(path, 0, scope).await? }
 
-f read(path: string, depth: i32): Task<Result<[Setting], GitError>> {
+// Those that `data` has, which is what's in the file at `path`. What it includes isn't among them.
+pub f in_data(data: bytes, path: string, scope: string): Result<Config, GitError> = Config {
+  all: for one in parse(data, path)? { Setting { ...one, file: path, scope } },
+}
+
+f read(path: string, depth: i32, scope: string): Task<Result<[Setting], GitError>> {
   let none: [Setting] = []
   match io_if_there(file::read_bytes(path).await)? {
     Option::None => none,
     Option::Some(data) => for one in parse(data, path)? |none| |all| {
-      let setting = Setting { ...one, file: path }
+      let setting = Setting { ...one, file: path, scope }
       let included = match setting.value {
         Option::Some(value) => if setting.name == "include.path" { value } else { "" },
         Option::None => "",
@@ -60,7 +85,7 @@ f read(path: string, depth: i32): Task<Result<[Setting], GitError>> {
       } else if depth >= MOST_INCLUDES {
         Result::Err(GitError::Invalid { why: "${path} includes files that include each other" })?
       } else {
-        all.push(setting) + read(beside(path, included), depth + 1).await?
+        all.push(setting) + read(beside(path, included), depth + 1, scope).await?
       }
     },
   }
@@ -111,7 +136,7 @@ f settle(
       }
       all.push(setting)
         + settle(
-          read(beside(setting.file, other), depth + 1).await?,
+          read(beside(setting.file, other), depth + 1, setting.scope).await?,
           around,
           urls,
           depth + 1,
@@ -214,13 +239,14 @@ pub f section_text(name: string, sub: string, settings: [(string, string)]): str
   "[${name} \"${quoted}\"]\n${lines.join("")}"
 }
 
-f value_text(value: string): string {
+pub f value_text(value: string): string {
   let text = value
     .replace("\\", "\\\\")
     .replace("\"", "\\\"")
     .replace("\n", "\\n")
     .replace("\t", "\\t")
-  let is_plain = value == value.trim() && !value.contains("#") && !value.contains(";")
+  let is_plain =
+    !value.starts_with(" ") && !value.ends_with(" ") && !value.contains("#") && !value.contains(";")
   if is_plain { text } else { "\"${text}\"" }
 }
 
@@ -230,7 +256,7 @@ pub f is_true(value: string): boolean = match value.to_lowercase() {
 }
 
 // Only a subsection's case matters.
-f canonical(name: string): string {
+pub f canonical(name: string): string {
   let first = name.index_of(".")
   let last = name.last_index_of(".")
   if first < 0 || first == last {
@@ -254,12 +280,37 @@ f parse(data: bytes, path: string): Result<[Setting], GitError> {
     else if byte == 91u8 { section_at(data, s, path)? }
     else { setting_at(data, s, path)? }
   }
-  read.all
+  // (Up to here, `line` said how far into it they end.)
+  let start = { at: 0i32, line: 1i32, all: nothing() }
+  let counted = for one in read.all |start| |s| {
+    let line = s.line + data.slice(s.at, one.line).split(b"\n").length() - 1
+    { at: one.line, line, all: s.all.push(Setting { ...one, line }) }
+  }
+  counted.all
+}
+
+f nothing(): [Setting] = []
+
+// The section or the setting that starts at `at`, in the section `section`, and where what's after it does.
+pub struct One { at: i32, section: string, setting: Setting }
+
+pub f piece_at(data: bytes, at: i32, section: string, path: string): Result<One, GitError> {
+  let from = Reading { at, section, all: [] }
+  let next = if data[at] == 91u8 {
+    section_at(data, from, path)?
+  } else {
+    setting_at(data, from, path)?
+  }
+  let setting = match next.all.first() {
+    Option::Some(setting) => setting,
+    Option::None => Setting { name: "", value: Option::None },
+  }
+  One { at: next.at, section: next.section, setting }
 }
 
 f wrong<T>(data: bytes, at: i32, path: string): Result<T, GitError> {
   let line = data.slice(0, at).split(b"\n").length()
-  Result::Err(GitError::Invalid { why: "line ${line} of ${path} isn't a setting" })
+  Result::Err(GitError::Invalid { why: "bad config line ${line} in file ${path}" })
 }
 
 f is_name(byte: u8): boolean = text::is_digit(byte) || is_letter(byte) || byte == 45u8
@@ -296,11 +347,12 @@ f setting_at(data: bytes, s: Reading, path: string): Result<Reading, GitError> {
   let next = while i < length && (data[i] == 32u8 || data[i] == 9u8 || data[i] == 13u8) |end| |i|
     i + 1
   if next >= length || data[next] == text::NEWLINE || data[next] == 35u8 || data[next] == 59u8 {
-    Reading { ...s, at: next, all: s.all.push(Setting { name, value: Option::None }) }
+    Reading { ...s, at: next, all: s.all.push(Setting { name, value: Option::None, line: next }) }
   } else {
     if data[next] != 61u8 { wrong(data, s.at, path)? }
     let value = value_at(data, next + 1, path)?
-    let setting = Setting { name, value: Option::Some(value.text.to_text_lossy()) }
+    let line = value.at
+    let setting = Setting { name, value: Option::Some(value.text.to_text_lossy()), line }
     Reading { ...s, at: value.at, all: s.all.push(setting) }
   }
 }
@@ -405,7 +457,7 @@ test "says which line is wrong" {
     assert(parse(text.to_bytes(), "config") is Result::Err)
   }
   assert(match parse(b"[a]\n\n= 1", "it") {
-    Result::Err(error) => error.message() == "line 3 of it isn't a setting",
+    Result::Err(error) => error.message() == "bad config line 3 in file it",
     Result::Ok(_) => false,
   })
 }

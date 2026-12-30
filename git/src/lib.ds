@@ -38,6 +38,7 @@ use clone::{ Wish }
 use commit
 use commit::{ New }
 use config
+use config::edit
 use convert
 use date
 use diff

@@ -6,6 +6,7 @@ use commands::checkout
 use commands::clone
 use commands::commit
 use commands::commit_tree
+use commands::config
 use commands::diff
 use commands::fetch
 use commands::hash_object
@@ -52,6 +53,7 @@ Usage: dgit [-C <folder>] [-c <name>=<value>] [--git-dir=<folder>] [--work-tree=
   checkout      Goes to another branch or commit
   ls-files      Lists the files in the index, or in the working tree
   write-tree    Makes a tree of what's in the index
+  config        Shows settings, and changes them
   commit-tree   Makes a commit of a tree
   show-ref      Lists refs, and what they lead to
   rev-parse     Gives the ids that revisions name, and says where things are
@@ -88,6 +90,7 @@ f run(
     "cat-file" => cat_file::run(setup, rest).await?,
     "ls-files" => ls_files::run(setup, rest).await?,
     "ls-tree" => ls_tree::run(setup, rest).await?,
+    "config" => config::run(setup, rest).await?,
     "status" => status::run(setup, rest).await?,
     "rm" => rm::run(setup, rest).await?,
     "mv" => mv::run(setup, rest).await?,
