@@ -359,7 +359,6 @@ Choosing what to send, making packs with deltas, and SSH by running `ssh`.
   and `FETCH_HEAD` were the same in the last 570 pushes, and in all but 2 of the last 518 pulls. Those two ended with
   another status, which is mended.
 - The packs we make are at most 3% larger than git's, for this repository, Duckstruct's and one of 90,000 commits.
-- `pull` moves a branch on. If there are commits on both sides, it says what git says, and stops.
 
 Servers on this machine, and the repository of 90,000 commits unless it says otherwise:
 
@@ -380,6 +379,29 @@ Merging with renames, conflicts in the index and in files, and what's built on i
 - **Commands:** `merge`, `pull`, `cherry-pick`, `revert`, `rebase` (not `-i`), `stash`
 - **Done when:** merging again every merge commit in a few real repositories gives git's tree, or
   git's conflicts, in all but a listed few cases.
+- **Done.** It does for all 8,541 merges in the histories of GitLab's `cli`, Graphviz and libtiff, 140 of them with
+  conflicts: the tree, the conflicts and what's said of them are the same. So they are for 9,000 pairs of commits of these
+  that are further apart, 446 with conflicts.
+- The commands were compared by doing the same with both programs, at random: with conflicts, some of them solved, changed
+  and untracked files in the way, renames, links, binary files, hooks and settings. What was printed, the status, the
+  files, the index, the logs, and what's kept while something is under way, were the same in the last 3,035 of `rebase`,
+  3,536 of `cherry-pick` and `revert`, and 1,538 of `pull`. They were in all but 4 of 3,581 of `merge`, 5 of 5,129 of
+  `stash`, and 4 of 3,683 of `checkout -m`, `switch -m` and `restore -m`. [The README](README.md#what-it-doesnt-do-yet) says
+  what those are. Of the other kinds of cases that it lists, those that come up often weren't counted.
+- `restore -m`, `checkout -m` and `--conflict` were left from milestone 3. `merge-tree` and `merge-file` came with it.
+
+A repository of 90,000 commits, with 18,000 files checked out:
+
+| Time, in seconds | git 2.43 | `dgit` |
+|---|---|---|
+| `merge` | 0.06 | 0.38 |
+| `rebase` of 10 commits | 0.17 | 2.31 |
+| `cherry-pick` of one | 0.02 | 0.28 |
+| `stash`, and `stash pop` | 0.14 | 0.83 |
+
+Each commit takes 0.23 s: it looks at every file that's checked out, and reads every folder of the commit before it and
+the one after, where git only looks at what has changed. Milestone 7 is to mend that. Merging alone, as `merge-tree` does,
+takes 2.5 to 4 times as long as git's.
 
 ### 7. Large repositories
 
@@ -388,7 +410,7 @@ Merging with renames, conflicts in the index and in files, and what's built on i
   already.)
 - **Done when:** on a repository with over 100,000 commits, each everyday command takes at most 3 times
   as long as git's. The table above has where that stands. To begin with: starting up, asking for more than one folder's
-  files at a time, and reading the index once.
+  files at a time, reading the index once, and only looking at the files and folders that a merge changes.
 
 ## Testing
 

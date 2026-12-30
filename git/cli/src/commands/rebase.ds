@@ -242,7 +242,7 @@ f begin(
     bad("options '${one}' and '${other}' cannot be used together")
   if keeps_base && given.get("onto") != "" { clash("--keep-base", "--onto")? }
   if keeps_base && is_root { clash("--keep-base", "--root")? }
-  if is_root && given.on("fork-point") { clash("--root", "--fork-point")? }
+  if is_root && last("fork-point", "no-fork-point", "\0") { clash("--root", "--fork-point")? }
   if words.length() > (if is_root { 1 } else { 2 }) {
     Result::Err(Usage { why: "rebase takes a branch to go on top of, and one to go there" })?
   }
@@ -375,7 +375,7 @@ f begin(
             } else if words.length() > 0 {
               words[0]
             } else {
-              aim.name
+              match follows { Option::Some(name) => name, Option::None => "" }
             }
             let env = setup.env()?
             if hooks::run(repo, "pre-rebase", args=[first] + named, env=env).await?.failed() {
@@ -502,7 +502,7 @@ f aimed(
       if bases.length() != 1 { bad("'${name}': need exactly one merge base with branch")? }
       let own = match branch.strip_prefix("refs/heads/") {
         Option::Some(own) => own,
-        Option::None => "HEAD",
+        Option::None => if words.length() > 1 { words[1] } else { "HEAD" },
       }
       Aim { name: "${name}...${own}", onto: bases[0], upstream, empty: nothing }
     },
@@ -571,6 +571,7 @@ f gone_to(
   let went = forward::files(repo, top, on.commit, order.from).await?
   if went.refused != checkout::NOTHING {
     say(going::in_the_way(went.refused, "checkout", "switch branches").to_text_lossy())
+    say("error: could not switch to ${name}")
     false
   } else {
     let target = if to.branch == "" { Target::Id(order.from) } else { Target::Name(to.branch) }

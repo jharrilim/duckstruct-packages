@@ -87,7 +87,7 @@ pub f is_empty(repo: Repo, one: Picked): Task<Result<boolean, GitError>> =
 
 f before(repo: Repo, one: Picked): Task<Result<Oid, GitError>> = match one.from {
   Option::Some(id) => checkout::tree_of(repo, id).await?,
-  Option::None => repo.hash.zero(),
+  Option::None => object::id_of(repo.hash, Kind::Tree, b""),
 }
 
 // What comes of it on the tree `now`. How to merge is in `look`, all but the names.

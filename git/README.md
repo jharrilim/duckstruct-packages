@@ -159,7 +159,7 @@ That makes `git/cli/output/llvm/dgit`. It takes git's own flags, and prints what
 | `rev-parse` | Those that name revisions, and those that say where things are |
 | `rev-list` | Which commits and in what order, of some paths too, `--objects`, `--count`, `--parents`, `--timestamp` |
 | `merge` | One branch, or several without conflicts. `--ff`, `--no-ff`, `--ff-only`, `--no-commit`, `--squash`, `-m`, `-F`, `--into-name`, `-e`, `--log`, `--signoff`, `-s ort`, `ours` and `octopus`, `-X` with all but `subtree` and `patience`, `--autostash`, `--allow-unrelated-histories`, `--cleanup`, `--no-verify`, `-n`, `-q`, `-v`, `--continue`, `--abort`, `--quit` |
-| `rebase` | `--onto`, `--keep-base`, `--root`, `-f`, `-s`, `-X`, `--signoff`, `--autostash`, `--[no-]fork-point`, `--[no-]reapply-cherry-picks`, `--[no-]keep-empty`, `--committer-date-is-author-date`, `--ignore-date`, `--stat`, `--no-verify`, `-q`, `-v`, `--continue`, `--skip`, `--abort`, `--quit`, `--show-current-patch` |
+| `rebase` | `--onto`, `--keep-base`, `--root`, `-f`, `-s`, `-X`, `--signoff`, `--autostash`, `--[no-]fork-point`, `--[no-]reapply-cherry-picks`, `--[no-]keep-empty`, `--empty`, `--committer-date-is-author-date`, `--ignore-date`, `--stat`, `--no-verify`, `-q`, `-v`, `--continue`, `--skip`, `--abort`, `--quit`, `--show-current-patch` |
 | `cherry-pick`, `revert` | `-n`, `-e`, `-x`, `-m`, `-s`, `--ff`, `-X`, `--strategy`, `--cleanup`, `--reference`, `--allow-empty`, `--allow-empty-message`, `--keep-redundant-commits`, `--continue`, `--skip`, `--abort`, `--quit` |
 | `stash` | All of its commands. `push` has all but `-p` and `--pathspec-from-file` |
 | `merge-tree` | `--write-tree`, `--[no-]messages`, `-z`, `--name-only`, `--allow-unrelated-histories`, `--merge-base` |
@@ -249,17 +249,23 @@ and says why:
 
 And in these:
 
+- Merging keeps both files, as a conflict, when one side moved a file and the other a folder, and both end up in one place.
+  Git 2.43 can lose one of them there.
 - Merging heeds `-Xno-renames` and `merge.renames=false`, which git 2.43 doesn't. `-s recursive` is the same as `ort`, as it
   is in newer versions of git.
 - `merge` with several branches calls the sides `ours` and `theirs` in conflicts, where git has the names of temporary
   files. If changed files are in the way, it says so in other words.
 - A merge that changed files stop leaves no entry in the log of `HEAD`, and `MERGE_MSG` as it was.
 - `rebase` lists what a commit changed in folders, too, in `rebase-merge/patch` and after `-v`. If the hook `pre-rebase`
-  says no, what `--autostash` put aside is brought back. An unknown `-X` is an error before it starts.
-- `stash` keeps binary files with `--staged`, and works with SHA-256 ids, which git 2.43's doesn't.
+  says no, what `--autostash` put aside is brought back. An unknown `-X` is an error before it starts. If a branch
+  that it goes to is up to date, there's one entry for that in the log of `HEAD`, not two.
+- `stash` keeps binary files with `--staged`, and works with SHA-256 ids, which git 2.43's doesn't. `stash -u` with a path
+  that nothing has goes on with the others, and so does git's, but that ends with an error. With `--index`, what's in the
+  index already isn't a conflict.
 - `checkout -m <file>` merges a conflict again only until it's added. Git remembers it for longer.
 - `checkout -m <branch>` merges as `merge` does. Git 2.43 uses its older way here, which treats links and files of the same
-  name in another way.
+  name in another way, can find other renames, and doesn't always keep what both were made from in the index. There, the
+  setting `merge.conflictStyle` counts more than `--conflict`, too.
 - `fetch --prune` with two names, such as `origin side main:mine`, can remove `mine` in git, and then fail to update it.
   `dgit` only updates it.
 - `fetch --deepen` and `--unshallow` can take a branch that only moved on for one that was changed, in git, and refuse to
