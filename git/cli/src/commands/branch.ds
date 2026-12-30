@@ -282,7 +282,7 @@ f renamed(
     bad(if old == on {
       "no commit on branch '${branch::short(old)}' yet"
     } else {
-      "no branch named '${branch::short(old)}'"
+      "no branch named '${named[0]}'"
     })?
   }
   let new = branch::ref_of(repo, name).await?

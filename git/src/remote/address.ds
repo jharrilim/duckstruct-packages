@@ -6,14 +6,21 @@ use url::{ Url }
 
 // `address`, once the settings `url.<this>.insteadOf = <that>` have changed how it starts. The longest that
 // fits counts.
-pub f rewritten(config: Config, address: string): string {
+pub f rewritten(config: Config, address: string): string = changed(config, address, ".insteadof")
+
+// The same for pushing to it, where `url.<this>.pushInsteadOf = <that>` counts more.
+pub f for_push(config: Config, address: string): string {
+  let own = changed(config, address, ".pushinsteadof")
+  if own == address { rewritten(config, address) } else { own }
+}
+
+f changed(config: Config, address: string, key: string): string {
   let none = { length: -1, base: "" }
-  let best = for {
-    name,
-    value,
-  } in config.section("url") where name.ends_with(".insteadof") |none| |best| match value {
+  let best = for { name, value } in config.section("url") where name.ends_with(
+    key,
+  ) |none| |best| match value {
     Option::Some(start) => if address.starts_with(start) && start.length() > best.length {
-      { length: start.length(), base: name.slice(0, name.length() - 10) }
+      { length: start.length(), base: name.slice(0, name.length() - key.length()) }
     } else {
       best
     },

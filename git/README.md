@@ -3,15 +3,15 @@
 Git repositories for [Duckstruct](https://josephharrisonlim.com/duckstruct/): a library, and a
 program built on it, `dgit`. They're written in Duckstruct, and never run the `git` command.
 
-So far they read any repository, with SHA-1 or SHA-256 ids, keep files in it, check them out, and clone and fetch
-over HTTPS. That's all that `ds` needs of git to get its packages. Everyday commits, pushing and merging come next: see
-[the plan](PLAN.md).
+So far they do a day's work on a repository with SHA-1 or SHA-256 ids: cloning and fetching over HTTPS, branches, commits,
+diffs and history, and going back. Pushing and merging come next: see [the plan](PLAN.md).
 
 It's for native programs, so it needs a `ds` built with LLVM. It has to be from Duckstruct's `dev` branch, as
 what [duckstruct#317](https://github.com/jharrilim/duckstruct/pull/317),
 [duckstruct#319](https://github.com/jharrilim/duckstruct/pull/319),
-[duckstruct#321](https://github.com/jharrilim/duckstruct/pull/321) and
-[duckstruct#322](https://github.com/jharrilim/duckstruct/pull/322) changed isn't on `main` yet.
+[duckstruct#321](https://github.com/jharrilim/duckstruct/pull/321),
+[duckstruct#322](https://github.com/jharrilim/duckstruct/pull/322) and
+[duckstruct#323](https://github.com/jharrilim/duckstruct/pull/323) changed isn't on `main` yet.
 
 ## Add it
 
@@ -35,13 +35,16 @@ match repo.file(head, b"README.md").await? {
 }
 ```
 
-To keep what's in the working tree, and go back to it:
+To keep what's in the working tree on a branch of its own, and go back:
 
 ```duckstruct nocheck
 for row in repo.status().await?.rows { print(row.path.to_text_lossy()) }
+repo.make_branch("ducks").await?
+repo.checkout("ducks").await?
 repo.add(["src", ":!*.log"]).await?
-let id = repo.commit_tree(repo.write_tree().await?, [head], "Feed the ducks\n").await?
-repo.checkout(id.hex()).await?
+repo.make_commit("Feed the ducks\n").await?
+print(repo.diff("main", "ducks").await?.to_text_lossy())
+repo.checkout("main").await?
 ```
 
 To get a repository, and later what's new in it:
@@ -86,13 +89,20 @@ is damaged, isn't supported or can't be read.
 | `repo.status()` | What's been changed, in the index and in the working tree, and what isn't in the index |
 | `repo.add(paths, forced)` | Puts what's in the working tree in the index, and gives what that changed |
 | `repo.write_tree()` | Makes a tree of what's in the index |
+| `repo.make_commit(message)` | Makes a commit of what's in the index, on the branch that's checked out. Hooks aren't run |
 | `repo.commit_tree(tree, parents, message)` | Makes a commit of a tree. No branch changes |
+| `repo.diff(from, to)` | How two commits differ, as a patch |
+| `repo.make_branch(name, from)` | Makes a branch, and stays where it is |
+| `repo.tag(name, of, message)` | Makes a tag: an object of its own if there's a message |
 | `repo.checkout(name, forced)` | Goes to a branch or commit, unless that would lose something |
+| `repo.restore(paths, from)` | Brings back files from the index, or from a commit. What was changed in them is lost |
+| `repo.reset(name, hard)` | Has the branch go to another commit, and the index with it. With `hard`, the files too: what was changed is lost |
 
 `hash` is SHA-1, `branch` is `main` and `bare` is `false` unless said otherwise. `clone` takes the branch that the other
 one is on, and all of its history without a `depth`. `fetch` is from `origin`, and gets what the settings say, unless
 it's told what: `["main", "+side:theirs"]`. `log` gives all of them
-without `most`. `add` takes everything without `paths`. If `checkout` would lose what's been changed, it does
+without `most`. `add` takes everything without `paths`. `make_branch`, `tag` and `reset` are about `HEAD` unless told
+otherwise. If `checkout` would lose what's been changed, it does
 nothing and gives a `GitError::WouldLose` with the paths. With `forced`, it loses it.
 
 For more, such as other orders of history or `git log`'s formats, use the modules listed at the top of
@@ -125,8 +135,17 @@ That makes `git/cli/output/llvm/dgit`. It takes git's own flags, and prints what
 | `ls-files` | What to list and how, but not `--format`, `--eol`, `-k` or `--recurse-submodules` |
 | `write-tree` | `--missing-ok`, `--prefix` |
 | `commit-tree` | `-p`, `-m`, `-F` |
-| `checkout` | `<commit>`, `<branch>` or `-`, with `-q`, `-f`, `--detach`, `--ignore-other-worktrees` |
-| `log` | The same choice of commits, `--author`, `--grep`, `--format`, `--date`, `--decorate`, `--color`, notes, mailmaps, and what `diff` has |
+| `commit` | All but signing, `-p`, `--trailer`, `--pathspec-from-file` and `--fixup=amend:` and `reword:`. It runs the hooks, and opens the editor |
+| `branch` | All but `--column` and `--recurse-submodules` |
+| `tag` | All but signing, checking signatures and `--column` |
+| `switch` | A branch, a remote's branch or `-`, `-c`, `-C`, `-d`, `-f`, `--orphan`, `-t`, `--no-track`, `--no-guess`, `-q`, `--ignore-other-worktrees` |
+| `checkout` | The same, with `-b` and `-B`, or files by name, with `--ours`, `--theirs` and `--no-overlay` |
+| `restore` | `-s`, `-S`, `-W`, `--ours`, `--theirs`, `--ignore-unmerged`, `--overlay`, `-q` |
+| `reset` | `--soft`, `--mixed`, `--hard`, `--merge`, `--keep`, `-N`, `-q`, or files by name |
+| `config` | All that git 2.43 has |
+| `remote` | All of its commands |
+| `log` | The same choice of commits, `--author`, `--grep`, `--format`, `--date`, `--decorate`, `--color`, `-g`, notes, mailmaps, and what `diff` has |
+| `reflog` | `show`, `exists` and `delete` |
 | `show` | The same, for commits, tags, trees and files |
 | `diff` | Between commits, the index and the working tree: `-p`, `--stat`, `--numstat`, `--shortstat`, `--summary`, `--raw`, `--name-only`, `--name-status`, `-M`, `-R`, `-S`, `-G`, `--diff-filter`, `--relative`, and what counts as the same (`-w`, `-b`, `--ignore-blank-lines` and the like) |
 
@@ -149,6 +168,14 @@ PATH=~/dgit:$PATH ds update
 
 Each of these is an error that says so. None is ignored.
 
+- **Signing** commits and tags, and checking signatures.
+- **Choosing parts of files** (`-p` and `--interactive`), files listed in a file (`--pathspec-from-file`), and
+  `commit --trailer`.
+- **What needs merging:** `checkout -m`, `--conflict`, and going on after `merge --autostash`.
+- **Hooks** `reference-transaction` and `post-index-change`, `reflog expire`, `--grep-reflog`, `notes.rewriteRef` and rerere.
+- **Listing branches and tags** with `--column`, some of what `--format` can have, such as `%(describe)`, and
+  `versionsort.suffix`.
+- **What a push would do**, in `remote show`, when `remote.<name>.push` says what to push.
 - **Fetching** over SSH, from a folder, or from a server that doesn't know version 2 of git's protocol. (All the large
   ones do.) Nor `--filter`, `--mirror`, `--reference` or `--recurse-submodules`.
 - **Certificates** that `http.sslCAInfo` and the like name, and `http.sslVerify=false`. If a connection fails, the
@@ -159,8 +186,7 @@ Each of these is an error that says so. None is ignored.
   your own (`diff.external`), and the headings that git knows for some languages (`diff=python`).
 - **Formats:** `%G?`, `%w()`, `%<()` and `%(trailers)`, those for email, and output that isn't UTF-8.
 - **Notes** from more than one ref (`--notes=<ref>` and `notes.displayRef`).
-- **Names:** `main@{yesterday}`, `main@{push}`, and `:README`, which is in the index.
-- **Checking out** files by name, `-b`, `-m`, and making a branch from a remote's. Hooks aren't run.
+- **Names:** `main@{push}`.
 - **Files** with a filter, as Git LFS has, or in an encoding other than UTF-8 (`working-tree-encoding`).
 - **Submodules:** they're shown, added and left alone, but not fetched, checked out, moved or removed.
 - **Large working trees:** sparse checkouts, and an index in more than one file or with folders in it.
@@ -175,6 +201,8 @@ and says why:
 - `checkout`, when there's a link in place of a folder that the other commit has files in.
 - `checkout -f`, when there's a repository where a file has to be.
 - `checkout`, when a file has to be where a folder is that we're somewhere inside.
+- `config`, when what it's to change is a device: with `GIT_CONFIG_GLOBAL=/dev/null`, `git config --global` puts a file in
+  its place, if it may.
 
 And in these:
 
@@ -196,6 +224,15 @@ And in these:
 - A merge's diff with no context (`-U0`) says that a file that's gone has 18446744073709551615 lines, in git. `dgit`
   says 0. With `-w`, the two may also pair lines that a merge lost with others.
 - `diff --exit-code` is 1 when all there is are conflicts.
+- `commit <path>` is fine if the path was a file and is a folder now.
+- What the `pre-commit` hook adds counts, when `commit` looks whether there's anything to commit.
+- `checkout <path>` says how many files it wrote. If they were changed within the last second, git's number depends on the
+  clock.
+- `config --rename-section` on a file that isn't there doesn't leave an empty one.
+- `remote remove` also forgets what branches followed there if they followed several.
+- `remote set-branches` works for a remote that has no branches set, and `remote add` refuses a branch whose name can't be
+  one.
+- There are no warnings that a name is both a branch's and a tag's.
 - With more than one reason not to do something, it may give others than git does.
 - With commits whose clocks are wrong, which ones git lists can depend on how the ends are written: `main~2`,
   or its id. `dgit` lists the same for both.

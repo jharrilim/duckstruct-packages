@@ -117,7 +117,8 @@ pub enum Outcome {
 pub struct Updated { theirs: string, ours: string, from: Oid, to: Oid, outcome: Outcome }
 
 // What came of a fetch. `repo` is the repository as it is now, as its history may stop somewhere else.
-pub struct Fetched { address: string, refs: [Updated], repo: Repo }
+// `dangling` are the refs, such as `refs/remotes/origin/HEAD`, that led to one that's gone.
+pub struct Fetched { address: string, refs: [Updated], dangling: [string], repo: Repo }
 
 // What a line of FETCH_HEAD is for: to be merged by `git pull`, or not. `Aside` is one that has no line, as it's only
 // updated because the settings say where it goes.
@@ -164,7 +165,12 @@ pub f fetch(
     Option::Some(prunes) => prunes,
     Option::None => order.remote.prunes,
   }
-  let gone = if prunes { pruned(repo, order, listing).await? } else { [] }
+  let nothing: [Updated] = []
+  let gone = if prunes {
+    pruned(repo, order, listing).await?
+  } else {
+    Pruned { gone: nothing, dangling: [] }
+  }
   // As in git, how much history to have counts for the refs that have changed, or for all of them if none has.
   let changed = for one in all where !is_there(repo, one).await? { one.theirs.id }
   let ids = if changed.length() > 0 { changed } else { for one in all { one.theirs.id } }
@@ -198,7 +204,12 @@ pub f fetch(
   }
   release(first).await
   release(second).await
-  Fetched { address: shown, refs: gone + done, repo: second.repo }
+  Fetched {
+    address: shown,
+    refs: gone.gone + done,
+    dangling: gone.dangling,
+    repo: second.repo,
+  }
 }
 
 // Whether our ref leads to what theirs does already.
@@ -557,8 +568,66 @@ f distinct(all: [Mapped]): Result<[Mapped], GitError> {
   done.all
 }
 
+// The refs that went, or would go, and those that lead to one of them.
+pub struct Pruned { gone: [Updated], dangling: [string] }
+
+// Asks what the server has, and takes away our refs for what it doesn't have any more.
+pub f prune(
+  repo: Repo,
+  remote: Remote,
+  only_tries: boolean,
+  ask: f(string, boolean): Task<Option<string>>,
+): Task<Result<Pruned, GitError>> {
+  let link = http::open(repo.config, remote.name, remote.address, ask).await?
+  pruned(repo, Order { remote, only_tries }, listing(link, []).await?).await?
+}
+
+// How a branch of the server's is here: `Skipped` is one that the settings leave out.
+pub enum Standing { New, Tracked, Skipped, Gone }
+
+// What a server has. `heads` is the branch that its `HEAD` is on, or several if it may be on any of them. The branches are
+// called as they are there, but one that's gone from there has the whole name of our ref for it.
+pub struct Looked { listing: Listing, heads: [string], branches: [(string, Standing)] }
+
+pub f look(
+  repo: Repo,
+  remote: Remote,
+  ask: f(string, boolean): Task<Option<string>>,
+): Task<Result<Looked, GitError>> {
+  let link = http::open(repo.config, remote.name, remote.address, ask).await?
+  let listing = listing(link, []).await?
+  let order = Order { remote, only_tries: true }
+  let short = f(name: string) = name.replace_first("refs/heads/", "")
+  let none: [(string, Standing)] = []
+  let is_there = f(spec: Refspec) =
+    spec.from.contains("*") || named(listing, spec.from) is Option::Some
+  let own = for spec in remote.specs where is_there(spec) |none| |all| {
+    let more = for one in by_spec(repo, order, listing, spec)? where one.ours != "" {
+      let is_ours = repo.refs.read(one.ours).await? is Option::Some
+      (short(one.theirs.name), if is_ours { Standing::Tracked } else { Standing::New })
+    }
+    let left = for one in listing.refs where spec.map(one.name) is Option::Some
+      && is_excluded(order, one.name) {
+      (short(one.name), Standing::Skipped)
+    }
+    all + more + left
+  }
+  let gone = for one in pruned(repo, order, listing).await?.gone { (one.ours, Standing::Gone) }
+  let all = (own + gone).sort_by(f((name, _)) = name)
+  let is_head = f(one: Theirs) = one.name.starts_with("refs/heads/")
+  let heads = match listing.refs.find(f(one) = one.name == "HEAD") {
+    Option::Some(head) => if head.leads_to != "" {
+      [short(head.leads_to)]
+    } else {
+      for one in listing.refs where is_head(one) && one.id == head.id { short(one.name) }
+    },
+    Option::None => [],
+  }
+  Looked { listing, heads, branches: all }
+}
+
 // Takes away our refs that are for refs the server doesn't have any more.
-f pruned(repo: Repo, order: Order, listing: Listing): Task<Result<[Updated], GitError>> {
+f pruned(repo: Repo, order: Order, listing: Listing): Task<Result<Pruned, GitError>> {
   let asked = if order.specs.length() > 0 { order.specs } else { order.remote.specs }
   let specs = for spec in asked where spec.to != "" { spec }
   // The names there of what `name` is for here.
@@ -568,7 +637,8 @@ f pruned(repo: Repo, order: Order, listing: Listing): Task<Result<[Updated], Git
       Option::None => [],
     }
   }).flatten()
-  let gone = for one in repo.refs.list().await?.refs where one.leads_to == "" {
+  let ours = repo.refs.list().await?.refs
+  let gone = for one in ours where one.leads_to == "" {
     let all = sources(one.name)
     if all.length() == 0
       || all.any(f(name) = named(listing, name) is Option::Some || is_excluded(order, name)) {
@@ -581,7 +651,7 @@ f pruned(repo: Repo, order: Order, listing: Listing): Task<Result<[Updated], Git
   if !order.only_tries && gone.length() > 0 {
     repo.refs.remove(for one in gone { one.name }).await?
   }
-  for one in gone {
+  let updates = for one in gone {
     Updated {
       theirs: "",
       ours: one.name,
@@ -590,6 +660,11 @@ f pruned(repo: Repo, order: Order, listing: Listing): Task<Result<[Updated], Git
       outcome: Outcome::Gone,
     }
   }
+  let dangling = for one in ours where one.leads_to != ""
+    && gone.any(f(other) = other.name == one.leads_to) {
+    one.name
+  }
+  Pruned { gone: updates, dangling }
 }
 
 // Has our ref lead to what was fetched, if it can.

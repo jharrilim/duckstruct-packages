@@ -1,0 +1,235 @@
+// The repositories that the settings name: adding, changing and taking them away.
+use root::src::config
+use root::src::config::{ Config }
+use root::src::config::edit
+use root::src::config::edit::{ Change, Outcome }
+use root::src::error::{ GitError }
+use root::src::person
+use root::src::person::{ Role }
+use root::src::refs
+use root::src::refs::{ Note, Ref, Target }
+use root::src::refspec::{ Refspec }
+use root::src::remote
+use root::src::remote::{ Tags }
+use root::src::remote::address
+use root::src::repository::{ Repo }
+
+f bad<T>(why: string): Result<T, GitError> = Result::Err(GitError::Invalid { why })
+
+pub f is_there(config: Config, name: string): boolean = remote::names(config).contains(name)
+
+pub f is_name(name: string): boolean = name != "" && refs::is_valid("refs/remotes/${name}/x")
+
+// Where one is, for fetching and for pushing: the settings may say several of each, or none.
+pub struct Addresses { fetch: [string], push: [string] }
+
+pub f addresses(config: Config, name: string): Addresses {
+  let urls = config.values("remote.${name}.url")
+  let own = for one in config.values("remote.${name}.pushurl") { address::rewritten(config, one) }
+  Addresses {
+    fetch: for one in urls { address::rewritten(config, one) },
+    push: if own.length() > 0 { own } else { for one in urls { address::for_push(config, one) } },
+  }
+}
+
+// One to add. `branches` are those to fetch: if there are none, it's all of them. As a mirror, its refs have the same names
+// here as there: `takes` is for fetching from it, and `gives` for pushing to it.
+pub struct New {
+  name: string,
+  address: string,
+  branches: [string] = [],
+  tags: Tags = Tags::Follow,
+  takes: boolean = false,
+  gives: boolean = false,
+}
+
+pub f add(repo: Repo, one: New): Task<Result<boolean, GitError>> {
+  if is_there(repo.config, one.name) { bad("remote ${one.name} already exists.")? }
+  if !is_name(one.name) { bad("'${one.name}' is not a valid remote name")? }
+  let branches = if one.branches.length() > 0 { one.branches } else { ["*"] }
+  let specs = if one.gives && !one.takes {
+    []
+  } else {
+    for branch in branches { spec_for(one.name, branch, one.takes)? }
+  }
+  let lines =
+    [("url", one.address)]
+      + (for spec in specs { ("fetch", spec) })
+      + (if one.gives { [("mirror", "true")] } else { [] })
+      + (match one.tags {
+        Tags::Follow => [],
+        Tags::All => [("tagOpt", "--tags")],
+        Tags::None => [("tagOpt", "--no-tags")],
+      })
+  let changes = for (key, value) in lines { ("remote.${one.name}.${key}", Change::Add(value)) }
+  edit::several(own_file(repo), changes).await?
+}
+
+f own_file(repo: Repo): string = repo.folder + "/config"
+
+f spec_for(name: string, branch: string, mirrors: boolean): Result<string, GitError> {
+  let (from, to) = if mirrors {
+    ("refs/${branch}", "refs/${branch}")
+  } else {
+    ("refs/heads/${branch}", "refs/remotes/${name}/${branch}")
+  }
+  let is_name = f(ref: string) = refs::is_valid(ref.replace_first("*", "x"))
+  if !is_name(from) || !is_name(to) { bad("invalid refspec '+${from}:${to}'")? }
+  "+${from}:${to}"
+}
+
+f note(repo: Repo, why: string): Result<Note, GitError> =
+  Note { by: person::find(repo.config, Role::Committer, strict=false)?, why, begins: true }
+
+// Calls the one that's called `old` `new` instead, with its refs. It gives what it fetches that's left as it is, since it
+// doesn't go where it usually would.
+pub f rename(repo: Repo, old: string, new: string): Task<Result<[string], GitError>> {
+  if !is_there(repo.config, old) { bad("No such remote: '${old}'")? }
+  if is_there(repo.config, new) { bad("remote ${new} already exists.")? }
+  if !is_name(new) { bad("'${new}' is not a valid remote name")? }
+  let path = own_file(repo)
+  edit::in_file(
+    path,
+    f(data: bytes) =
+      Result::Ok(edit::renamed(data, "remote.${old}", Option::Some("remote.${new}"))),
+  ).await?
+  let own = config::in_file(path).await?
+  let (from, to) = ("refs/remotes/${old}/", "refs/remotes/${new}/")
+  let specs = own.values("remote.${new}.fetch")
+  let is_usual = f(spec: string) = spec.contains(":" + from)
+  if specs.length() > 0 {
+    let all = for spec in specs { spec.replace_first(":" + from, ":" + to) }
+    edit::set_all(path, "remote.${new}.fetch", all).await?
+  }
+  for name in named_in(own, old) { edit::set(path, name, Option::Some(new)).await? }
+  if specs.any(is_usual) { move_refs(repo, from, to).await? }
+  for spec in specs where !is_usual(spec) { spec }
+}
+
+// The settings that say which remote it is, where that's `name`.
+f named_in(config: Config, name: string): [string] {
+  let nothing: [string] = []
+  let own = for one in config.section("branch") where (
+    one.name.ends_with(".remote") || one.name.ends_with(".pushremote")
+  )
+    && one.value == Option::Some(name) |nothing| |all| {
+    let dot = one.name.last_index_of(".")
+    let key = if one.name.ends_with(".remote") { "remote" } else { "pushRemote" }
+    all.push("branch.${one.name.slice(0, dot)}.${key}")
+  }
+  let usual = config.get("remote.pushdefault") == Option::Some(name)
+  own.distinct() + (if usual { ["remote.pushDefault"] } else { [] })
+}
+
+// The refs that start with `from` start with `to` instead.
+f move_refs(repo: Repo, from: string, to: string): Task<Result<boolean, GitError>> {
+  let all = repo.refs.list(from).await?.refs
+  let moved = f(name: string) =
+    if name.starts_with(from) { to + name.slice(from.length()) } else { name }
+  let why = f(name: string) = note(repo, "remote: renamed ${name} to ${moved(name)}")?
+  let links = for one in all where one.leads_to != "" { one }
+  repo.refs.remove(for one in links { one.name }).await?
+  for one in all where one.leads_to == "" {
+    repo.refs.rename(one.name, moved(one.name), why(one.name)?).await?
+  }
+  for one in links {
+    let target = Target::Name(moved(one.leads_to))
+    repo.refs.set(moved(one.name), target, one.id, why(one.name)?).await?
+  }
+  true
+}
+
+// Takes one away, with the refs that it's fetched to. It gives the branches it's fetched to, which stay, as something may
+// have been done on them.
+pub f remove(repo: Repo, name: string): Task<Result<[string], GitError>> {
+  if !is_there(repo.config, name) { bad("No such remote: '${name}'")? }
+  let specs_of = f(name: string) = remote::find(repo.config, name).specs
+  let own = specs_of(name)
+  let others = (for other in remote::names(repo.config) where other != name {
+    specs_of(other)
+  }).flatten()
+  let is_for = f(specs: [Refspec], ref: string) =
+    specs.any(f(spec) = spec.back(ref) is Option::Some)
+  let found = for one in repo.refs.list().await?.refs where is_for(own, one.name)
+    && !is_for(others, one.name) {
+    one.name
+  }
+  let path = own_file(repo)
+  let there = config::in_file(path).await?
+  let changes = (for one in named_in(there, name) {
+    let gone = [(one, Change::UnsetAll)]
+    match one.strip_suffix(".remote") {
+      Option::Some(branch) => gone + [(branch + ".merge", Change::UnsetAll)],
+      Option::None => gone,
+    }
+  }).flatten()
+  edit::several(path, changes).await?
+  repo.refs.remove(for one in found where one.starts_with("refs/remotes/") { one }).await?
+  edit::in_file(
+    path,
+    f(data: bytes) = Result::Ok(edit::renamed(data, "remote.${name}", Option::None)),
+  ).await?
+  for one in found where one.starts_with("refs/heads/") { one.slice(11) }
+}
+
+// Has only `branches` be fetched from then on, or those as well with `adds`.
+pub f set_branches(
+  repo: Repo,
+  name: string,
+  branches: [string],
+  adds: boolean = false,
+): Task<Result<boolean, GitError>> {
+  if !is_there(repo.config, name) { bad("No such remote '${name}'")? }
+  let mirrors = repo.config.is_on("remote.${name}.mirror", false)
+  let key = "remote.${name}.fetch"
+  let specs = for branch in branches { spec_for(name, branch, mirrors)? }
+  let first = if adds { [] } else { [(key, Change::UnsetAll)] }
+  edit::several(own_file(repo), first + (for spec in specs { (key, Change::Add(spec)) })).await?
+}
+
+// Has `refs/remotes/<name>/HEAD` lead to the ref for `branch`, for `<name>` alone to be short for that. It's `false` if
+// there's no such ref, unless it `may_wait` for one, or if it'd lead to itself.
+pub f set_head(
+  repo: Repo,
+  name: string,
+  branch: string,
+  why: string = "remote set-head",
+  may_wait: boolean = false,
+): Task<Result<boolean, GitError>> {
+  let (head, to) = ("refs/remotes/${name}/HEAD", "refs/remotes/${name}/${branch}")
+  match if to == head { Option::None } else { repo.refs.resolve(to).await? } {
+    Option::Some(one) => {
+      let note = note(repo, why)?
+      let begins = refs::is_logged(repo.config, head)
+      repo.refs.set(head, Target::Name(to), one.id, Note { ...note, begins }).await?
+      true
+    },
+    Option::None => if may_wait && to != head && refs::is_valid(to) {
+      let note = Note { ...note(repo, why)?, begins: false }
+      repo.refs.set(head, Target::Name(to), repo.hash.zero(), note).await?
+      true
+    } else {
+      false
+    },
+  }
+}
+
+pub f unset_head(repo: Repo, name: string): Task<Result<boolean, GitError>> =
+  repo.refs.remove(["refs/remotes/${name}/HEAD"]).await?
+
+// Changes where it is: those addresses that `matches` says, or all of them. With `pushes`, it's where to push to.
+pub f readdress(
+  repo: Repo,
+  name: string,
+  change: Change,
+  pushes: boolean = false,
+  matches: f(string): boolean = f(_) = true,
+): Task<Result<Outcome, GitError>> {
+  if !is_there(repo.config, name) { bad("No such remote '${name}'")? }
+  edit::one(
+    own_file(repo),
+    "remote.${name}.${if pushes { "pushurl" } else { "url" }}",
+    change,
+    matches,
+  ).await?
+}

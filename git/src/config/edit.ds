@@ -6,6 +6,7 @@ use root::src::fs
 use root::src::fs::{ Lock }
 use root::src::text
 use file
+use file::{ FileKind }
 
 // What a piece of a file is. Each goes on up to where the next one starts.
 pub enum Kind {
@@ -252,6 +253,13 @@ pub f in_file(
   // (It may be a link to where someone really keeps it.)
   let place = if path.starts_with("/") { fs::real(path).await } else { path }
   fs::locked(place, f(lock: Lock): Task<Result<boolean, GitError>> {
+    // (Moving the new one over a device, such as `/dev/null`, would break other programs.)
+    match file::info(place).await {
+      Result::Ok(info) => if !(info.kind is FileKind::File) {
+        fail(GitError::Invalid { why: "`${place}` isn't a file, so it can't be changed" })?
+      },
+      Result::Err(_) => {},
+    }
     let data = match io_if_there(file::read_bytes(place).await)? {
       Option::Some(data) => data,
       Option::None => b"",
@@ -269,6 +277,43 @@ pub f in_file(
       Option::None => false,
     }
   }).await?
+}
+
+// Does several changes to the file at `path`, one after another. It's `false` if there was nothing to do.
+pub f several(path: string, changes: [(string, Change)]): Task<Result<boolean, GitError>> =
+  in_file(path, f(data: bytes): Result<Option<bytes>, GitError> {
+    let done = for (name, change) in changes |{ data, any: false }| |s|
+      match changed(s.data, path, name, change)? {
+        Outcome::Done { data } => { data, any: true },
+        _ => s,
+      }
+    if done.any { Option::Some(done.data) } else { Option::None }
+  }).await?
+
+// Does one, and says what came of it.
+pub f one(
+  path: string,
+  name: string,
+  change: Change,
+  matches: f(string): boolean = f(_) = true,
+): Task<Result<Outcome, GitError>> {
+  // (It's tried first, as only what's written comes out of `in_file`.)
+  let data = match io_if_there(file::read_bytes(path).await)? {
+    Option::Some(data) => data,
+    Option::None => b"",
+  }
+  let outcome = changed(data, path, name, change, matches)?
+  if outcome is Outcome::Done {
+    in_file(
+      path,
+      f(data: bytes): Result<Option<bytes>, GitError> =
+        match changed(data, path, name, change, matches)? {
+          Outcome::Done { data } => Option::Some(data),
+          _ => Option::None,
+        },
+    ).await?
+  }
+  outcome
 }
 
 // Sets `name` to each of `values` in the file at `path`, in place of all it had.

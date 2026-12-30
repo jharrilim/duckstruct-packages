@@ -3,7 +3,7 @@
 A git that's written in Duckstruct: a library, `git`, and a program built on it. It reads and
 writes the same repositories as git does, byte for byte, and never runs the `git` command.
 
-This says what to build, in what order, and how we'll know it works. The first three
+This says what to build, in what order, and how we'll know it works. The first four
 [milestones](#milestones) are done: see [the README](README.md) for what there is so far.
 
 ## What it's for
@@ -134,7 +134,10 @@ git/
   + store/write_pack.ds    making a pack
     config.ds
     repository.ds          finding, checking and making repositories
+    config/edit.ds         changing a config file, and leaving the rest as it was
     refs.ds                branches, tags, HEAD, packed-refs and reflogs
+    refs/picked.ds         some of them, by what they lead to
+    refs/layout.ds         formats such as `%(refname:short)`, and what to sort by
     refspec.ds             `+refs/heads/*:refs/remotes/origin/*`
     revision.ds            `HEAD~2`, `main..topic`, `@{1}`, `:/text`
     walk.ds                history: order, limits, merge bases
@@ -157,13 +160,23 @@ git/
     status.ds              a commit, the index and the working tree
     add.ds, remove.ds, move.ds
     checkout.ds            going to another commit
+    restore.ds, reset.ds   bringing back files, and going back
     head.ds                where HEAD is, and moving it
     commit.ds, person.ds   making a commit, and who makes it
+    message.ds             a commit's message, without comments, and signed off
+    branch.ds, tag.ds
+    hooks.ds               running them
     fixture.ds             repositories for the tests
-  + diff.ds                trees against trees, and lines against lines
+    diff.ds                which files differ: trees, the index and the working tree
+    diff/lines.ds          Myers' algorithm
+    diff/patch.ds          hunks
+    diff/show.ds           patches as git writes them
+    diff/combined.ds       those of merges
+    diff/stat.ds           counting lines
   + merge.ds
     clone.ds
     remote.ds              fetching (+ and pushing)
+    remote/known.ds        those that the settings name
     remote/address.ds      addresses, and the settings for them
     remote/http.ds         asking a server
     remote/credential.ds   names and passwords, with netrc.ds
@@ -183,6 +196,12 @@ git/
     src/ask.ds             asking whoever's at the terminal
     src/heard.ds           what a server says while it works
     src/tracking.ds        how a branch stands next to the one it follows
+    src/diffs.ds           the flags and the output of all that shows diffs
+    src/commits.ds         showing commits, and src/moves.ds what refs have been
+    src/listed.ds          which branches or tags to list
+    src/going.ds           what `switch` and `checkout` share, and src/bringing.ds that and `restore`
+    src/editor.ds          having someone write a message
+    src/compared.ds        for the tests: doing the same with git
     src/commands/*.ds      one for each command, with no git logic in them
 ```
 

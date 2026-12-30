@@ -75,7 +75,12 @@ impl Refs {
     ).await {
       Result::Ok(Option::Some(one)) => Listed { ...all, refs: all.refs.push(one) },
       Result::Ok(Option::None) => all,
-      Result::Err(GitError::Damaged) => Listed { ...all, broken: all.broken.push(name) },
+      // (One that leads round in a circle leads to nothing.)
+      Result::Err(GitError::Damaged) => if self.read(name).await is Result::Err {
+        Listed { ...all, broken: all.broken.push(name) }
+      } else {
+        all
+      },
       Result::Err(error) => Result::Err(error)?,
     }
     // One in a file counts, not what it was when it was packed.
@@ -666,6 +671,7 @@ test "follows HEAD, and other refs that lead to refs" {
     assert(refs.resolve("HEAD").await? == Option::None)
     file::write(made.path + "/.git/refs/heads/round", "ref: refs/heads/round\n").await?
     assert(refs.resolve("refs/heads/round").await is Result::Err)
+    assert(refs.list().await?.broken == [])
     for content in ["", "abc\n", main + "0\n", "ref: ../../secret\n", "ref: \n"] {
       file::write(made.path + "/.git/refs/heads/round", content).await?
       assert(refs.resolve("refs/heads/round").await is Result::Err)

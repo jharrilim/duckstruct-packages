@@ -215,6 +215,7 @@ f say(done: Fetched, verbose: boolean): Task<Result<boolean, GitError>> {
       let why = if line.why == "" { "" } else { "  (${line.why})" }
       os::eprint(" ${line.code} ${line.what.pad_end(whats)} ${line.from.pad_end(names)} -> ${line.to}${why}")
     }
+    for name in done.dangling { os::eprint("   (${name} has become dangling)") }
   }
   true
 }
