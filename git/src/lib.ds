@@ -23,6 +23,7 @@
 // - config.ds      settings
 use add
 use attributes
+use commit
 use config
 use convert
 use date
@@ -45,6 +46,7 @@ use objects
 use oid
 use oid::{ Hash, Oid }
 use pathspec
+use person
 use pattern
 use queue
 use refs

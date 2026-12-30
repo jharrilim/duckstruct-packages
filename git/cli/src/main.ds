@@ -2,6 +2,7 @@
 use args::{ Usage }
 use commands::add
 use commands::cat_file
+use commands::commit_tree
 use commands::hash_object
 use commands::init
 use commands::log
@@ -34,6 +35,7 @@ Usage: dgit [-C <folder>] [-c <name>=<value>] [--git-dir=<folder>] [--work-tree=
   status        Shows what's changed, and what isn't in the repository
   ls-files      Lists the files in the index, or in the working tree
   write-tree    Makes a tree of what's in the index
+  commit-tree   Makes a commit of a tree
   show-ref      Lists refs, and what they lead to
   rev-parse     Gives the ids that revisions name, and says where things are
   rev-list      Lists the ids of commits
@@ -59,6 +61,7 @@ f run(
     "--no-optional-locks" => run(rest, Setup { ...setup, only_needed: true }).await?,
     "add" => add::run(setup, rest).await?,
     "init" => init::run(setup, rest).await?,
+    "commit-tree" => commit_tree::run(setup, rest).await?,
     "hash-object" => hash_object::run(setup, rest).await?,
     "cat-file" => cat_file::run(setup, rest).await?,
     "ls-files" => ls_files::run(setup, rest).await?,

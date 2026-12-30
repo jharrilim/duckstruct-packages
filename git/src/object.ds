@@ -117,6 +117,10 @@ pub f read_person(line: bytes): Person {
   }
 }
 
+// As it's written.
+pub f write_person(person: Person): bytes =
+  person.name + b" <" + person.email + "> ${person.time} ".to_bytes() + person.zone
+
 f last(data: bytes, byte: u8): i32 = while i >= 0 && data[i] != byte |data.length() - 1| |i| i - 1
 
 // `-0330` is 210 minutes west.

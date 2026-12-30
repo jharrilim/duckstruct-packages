@@ -5,10 +5,13 @@
 // A name has to be UTF-8 here. Git lets it be any bytes, but one that isn't is an error.
 use error::{ GitError, damaged, io, io_if_there }
 use file
-use file::{ FileKind }
+use file::{ FileKind, OpenMode }
+use fs
+use fs::{ Lock }
 use object
 use object::{ Person }
 use oid::{ Hash, Oid }
+use path
 use text
 use thread::{ shared, Shared }
 
@@ -95,6 +98,50 @@ impl Refs {
         (for line in text::lines(data) { logged(line, self.hash, path)? }).reverse(),
       Option::None => [],
     }
+  }
+}
+
+// What's noted in a ref's log when it's changed.
+pub struct Note {
+  by: Person,
+  why: string,
+  begins: boolean, // whether to start a log, if there's none: see `core.logAllRefUpdates`
+}
+
+impl Refs {
+  // Makes `name`, such as `HEAD`, hold `target`, and nothing between: if it held the name of a branch, that
+  // stays as it was. `to` is the object it leads to then.
+  f set(self, name: string, target: Target, to: Oid, note: Note): Task<Result<boolean, GitError>> {
+    if !is_valid(name) {
+      Result::Err(GitError::Invalid { why: "`${name}` can't be a ref" })?
+    }
+    let line = match target {
+      Target::Id(id) => "${id}\n",
+      Target::Name(other) => "ref: ${other}\n",
+    }
+    fs::locked("${self.folder}/${name}", f(lock: Lock): Task<Result<boolean, GitError>> {
+      let from = match self.resolve(name).await? {
+        Option::Some(old) => old.id,
+        Option::None => self.hash.zero(),
+      }
+      keep(self, name, from, to, note).await?
+      lock.replace(line.to_bytes()).await?
+    }).await?
+  }
+}
+
+// Adds a line to the log of `name`.
+f keep(refs: Refs, name: string, from: Oid, to: Oid, note: Note): Task<Result<boolean, GitError>> {
+  let path = "${refs.folder}/logs/${name}"
+  if !note.begins && !file::exists(path).await {
+    false
+  } else {
+    // (It's one line, whatever's in it.)
+    let why = note.why.words().join(" ")
+    let line = "${from} ${to} ".to_bytes() + object::write_person(note.by) + "\t${why}\n".to_bytes()
+    io(file::make_folder(path::parent(path)).await)?
+    with let log = io(file::open(path, OpenMode::Append).await)? { io(log.write(line).await)? }
+    true
   }
 }
 
@@ -402,4 +449,47 @@ test "knows which names git allows" {
       && !is_valid("")
       && !is_valid("@"),
   )
+}
+
+test "moves HEAD, and keeps a log of it" {
+  for hash in [Hash::Sha1, Hash::Sha256] {
+    with let made = fixture::empty(hash).await? {
+      let first = made.commit("One", "a.txt", "1\n").await?
+      let second = made.commit("Two", "a.txt", "2\n").await?
+      made.git(["branch", "side", first]).await?
+      let refs = open(made.path + "/.git", hash)
+      let by = Person {
+        name: b"A Goose",
+        email: b"goose@example.com",
+        time: 1700100000i64,
+        offset: -480,
+        zone: b"-0800",
+      }
+      let note = f(why: string) = Note { by, why, begins: true }
+      let ids = for one in refs.log("HEAD").await? { one.to }
+      let (one, two) = (ids[1], ids[0])
+      refs.set("HEAD", Target::Id(one), one, note("checkout: moving from main to ${first}")).await?
+      assert(made.git(["rev-parse", "HEAD", "main"]).await? == "${first}\n${second}\n")
+      assert(made.git(["status", "--porcelain=v2", "--branch"]).await?.contains("(detached)"))
+      refs.set(
+        "HEAD",
+        Target::Name("refs/heads/side"),
+        one,
+        note("checkout: moving\nto side"),
+      ).await?
+      assert(made.git(["symbolic-ref", "HEAD"]).await? == "refs/heads/side\n")
+      let log = made.git(["reflog", "--format=%H %gn <%ge> %gd %gs", "--date=raw", "-2"]).await?
+      let who = "${first} A Goose <goose@example.com> HEAD@{1700100000 -0800} checkout: moving"
+      assert(log == "${who} to side\n${who} from main to ${first}\n")
+      assert(refs.log("HEAD").await?[1].from == two)
+
+      // There's no log unless it's asked for, or there's one already.
+      file::remove(made.path + "/.git/logs/HEAD").await?
+      refs.set("HEAD", Target::Id(two), two, Note { ...note("x"), begins: false }).await?
+      assert(!file::exists(made.path + "/.git/logs/HEAD").await)
+      assert(made.git(["rev-parse", "HEAD"]).await?.trim() == second)
+      assert(refs.set("../HEAD", Target::Id(two), two, note("x")).await is Result::Err)
+      made.git(["fsck", "--strict"]).await?
+    }
+  }
 }
