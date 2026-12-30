@@ -1,5 +1,5 @@
 // What's going on while a pack is on its way: what the server says for people to read, and how much has come.
-use git::remote::protocol::{ News }
+use git::remote::incoming::{ News }
 use os
 use thread::{ shared }
 

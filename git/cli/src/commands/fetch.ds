@@ -29,6 +29,7 @@ pub f flags(): Flags =
     .switch("update-head-ok", "u", "Even the branch that's checked out")
     .switch("dry-run", "", "Only say what would be done to refs")
     .switch("no-write-fetch-head", "", "Leave FETCH_HEAD as it is")
+    .option("upload-pack", "", "", "What to run there, over SSH, in place of `git-upload-pack`")
     .switch("quiet", "q", "Say nothing, unless it can't")
     .switch("verbose", "v", "Say which refs were up to date, too")
     .switch("progress", "", "Show what the server says, even without a terminal")
@@ -94,6 +95,7 @@ pub f run(
         notes: !given.on("no-write-fetch-head"),
         adds: given.on("append") || i > 0,
         changes_head: given.on("update-head-ok"),
+        program: given.get("upload-pack"),
         why,
       },
       ask::at_terminal,
@@ -272,10 +274,14 @@ use git::oid::{ Hash }
 use git::remote::served
 use git::remote::served::{ Manner, Served }
 
+f text_of(value: Option<string>): string =
+  match value { Option::Some(text) => text, Option::None => "" }
+
 test "fetches what git does, and notes it as git does" {
-  for hash in [Hash::Sha1, Hash::Sha256] {
+  let ways = (for manner in served::WAYS { (Hash::Sha1, manner) }).push((Hash::Sha256, Manner {}))
+  for (hash, manner) in ways {
     with let from = fixture::history(hash).await? {
-      with let server = served::serve(from.path, Manner {}).await? {
+      with let server = served::serve(from.path, manner).await? {
         with let ours = fixture::empty(hash).await? {
           with let theirs = fixture::empty(hash).await? {
             let address = server.address + "/.git"
@@ -301,6 +307,9 @@ test "fetches what git does, and notes it as git does" {
               made.git(["remote", "add", "origin", address]).await?
               made.git(["config", "user.name", "A Duck"]).await?
               made.git(["config", "user.email", "duck@example.com"]).await?
+              for { name, value } in server.settings.all {
+                made.git(["config", name, text_of(value)]).await?
+              }
             }
             let setup = Setup { repository: ours.path + "/.git", work_tree: ours.path }
             let fetches = f(args: string) {
@@ -316,7 +325,16 @@ test "fetches what git does, and notes it as git does" {
             fetches("--depth 1 origin main").await?
             fetches("--deepen 2 origin main").await?
             fetches("origin").await?
-            fetches("--unshallow origin").await?
+            // (In version 0, git leaves out a tag of what it has only now, until the next time.)
+            if manner.version == "" {
+              for args in [["-q", "--unshallow", "origin"], ["-q", "origin"]] {
+                theirs.git(["fetch"] + args).await?
+                assert(run(setup, args).await? == 0)
+              }
+              fetches("origin").await?
+            } else {
+              fetches("--unshallow origin").await?
+            }
             fetches("--unshallow origin").await?
             from.git(["checkout", "-q", "-f", "main"]).await?
             from.commit("More", "more.txt", "more\n").await?

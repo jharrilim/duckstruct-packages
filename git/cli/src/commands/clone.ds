@@ -19,6 +19,7 @@ pub f flags(): Flags = Flags::new("dgit clone", "Makes a repository of what anot
   .switch("no-tags", "", "No tags, now or when fetching from it later")
   .switch("no-checkout", "n", "Don't check anything out")
   .option("origin", "o", "", "What to call it in the settings, instead of `origin`")
+  .option("upload-pack", "u", "", "What to run there, over SSH, in place of `git-upload-pack`")
   .switch("quiet", "q", "Say nothing, unless it can't")
   .switch("progress", "", "Show what the server says, even without a terminal")
   .positional("repository", "Its address")
@@ -63,6 +64,7 @@ pub f run(
           Option::None => "origin",
         }
       },
+      program: given.get("upload-pack"),
     },
     ask::at_terminal,
     heard::usual(quiet, given.on("progress")),

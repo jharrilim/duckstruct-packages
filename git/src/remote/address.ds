@@ -1,6 +1,7 @@
 // Where another repository is, as people write it, and the settings that are for some addresses only.
+use os
 use root::src::config::{ Config }
-use root::src::error::{ GitError }
+use root::src::error::{ GitError, fail }
 use url
 use url::{ Url }
 
@@ -43,36 +44,115 @@ pub f shown(address: string): string {
   }
 }
 
-// `address`, which has to be of a kind that we can fetch from.
-pub f parsed(address: string): Result<Url, GitError> {
+// How a repository is reached.
+pub enum Way { Http, Ssh }
+
+pub f way_to(address: string): Result<Way, GitError> {
+  let mark = address.index_of("://")
   let colon = address.index_of(":")
   let slash = address.index_of("/")
-  match url::parse(address) {
-    Result::Ok(value) => if value.scheme == "http" || value.scheme == "https" {
-      if value.host == "" {
-        Result::Err(GitError::Invalid { why: "`${shown(address)}` has no host" })?
+  if mark >= 0 {
+    let scheme = address.slice(0, mark).to_lowercase()
+    match scheme {
+      "http" => Way::Http,
+      "https" => Way::Http,
+      "ssh" => Way::Ssh,
+      "git+ssh" => Way::Ssh,
+      "ssh+git" => Way::Ssh,
+      _ => Result::Err(GitError::Unsupported { what: "a remote at ${scheme}://" })?,
+    }
+  } else if address.slice(colon).starts_with("::") {
+    Result::Err(GitError::Unsupported {
+      what: "a remote that `git-remote-${address.slice(0, colon)}` reaches",
+    })?
+  } else if colon > 0 && (slash < 0 || slash > colon) {
+    // `git@example.com:path`, or `example.com:path`
+    Way::Ssh
+  } else {
+    Result::Err(GitError::Unsupported { what: "a remote that's a folder (${address})" })?
+  }
+}
+
+// `address`, which is one for HTTP.
+pub f parsed(address: string): Result<Url, GitError> = match url::parse(address) {
+  Result::Ok(value) => {
+    if value.host == "" { fail(GitError::Invalid { why: "`${shown(address)}` has no host" })? }
+    value
+  },
+  Result::Err(error) => Result::Err(GitError::Invalid {
+    why: "`${shown(address)}` isn't an address: ${error.reason}",
+  })?,
+}
+
+// What `ssh` is told: who to be there, and where. `port` is "" if the address has none.
+pub struct Place { host: string, port: string, path: string }
+
+// `address`, which is one for SSH: `ssh://git@example.com:22/ducks.git`, or `git@example.com:ducks.git`.
+pub f place_in(address: string): Result<Place, GitError> {
+  let mark = address.index_of("://")
+  let whole = if mark >= 0 { url::decode(address.slice(mark + 3)) } else { address }
+  // (An address of IPv6 has colons too, and is in brackets.)
+  let open = whole.index_of("[")
+  let close = whole.index_of("]")
+  let has_brackets =
+    close > 0
+      && (
+        open == 0
+          || open > 0 && whole.slice(open - 1, open) == "@" && !whole.slice(0, open).contains("/")
+      )
+  let from = if has_brackets { close + 1 } else { 0 }
+  let end = whole.slice(from).index_of(if mark >= 0 { "/" } else { ":" })
+  let end = if end < 0 { whole.length() } else { from + end }
+  let path = whole.slice(if mark >= 0 { end } else { end + 1 })
+  // Without what's before a `~`, which is somebody's home.
+  let path = if path.starts_with("/~") { path.slice(1) } else { path }
+  let (before, inside, after) = if has_brackets {
+    (whole.slice(0, open), whole.slice(open + 1, close), whole.slice(close + 1, end))
+  } else {
+    ("", whole.slice(0, end), "")
+  }
+  let colon = inside.last_index_of(":")
+  let is_one = colon >= 0 && inside.index_of(":") == colon
+  let (host, port) = if after.starts_with(":") {
+    (inside, after.slice(1))
+  } else if is_one {
+    (inside.slice(0, colon), inside.slice(colon + 1))
+  } else {
+    (inside, "")
+  }
+  let port_is_fine = port.chars().all(f(digit) = "0123456789".contains(digit))
+  if host == "" || !port_is_fine {
+    fail(GitError::Invalid { why: "`${shown(address)}` isn't an address" })?
+  }
+  // (These would be taken for flags.)
+  if (before + host).starts_with("-") {
+    fail(GitError::Invalid { why: "strange hostname '${before + host}' blocked" })?
+  }
+  if path.starts_with("-") {
+    fail(GitError::Invalid { why: "strange pathname '${path}' blocked" })?
+  }
+  if path == "" { fail(GitError::Invalid { why: "`${shown(address)}` has no path" })? }
+  Place { host: before + host, port, path }
+}
+
+// It's an error if the settings, or the environment, say not to use `scheme`.
+pub f allowed(config: Config, scheme: string): Result<boolean, GitError> {
+  let may = match os::env("GIT_ALLOW_PROTOCOL") {
+    Option::Some(names) => names.split(":").contains(scheme),
+    Option::None => {
+      let own = config.get("protocol.${scheme}.allow")
+      match if own is Option::Some { own } else { config.get("protocol.allow") } {
+        Option::Some(when) => match when.to_lowercase() {
+          "never" => false,
+          "user" => os::env("GIT_PROTOCOL_FROM_USER") != Option::Some("0"),
+          _ => true,
+        },
+        Option::None => true,
       }
-      value
-    } else {
-      let what = if address.contains("://") {
-        "fetching over ${value.scheme}://"
-      } else {
-        "fetching over SSH (${shown(address)})"
-      }
-      Result::Err(GitError::Unsupported { what })?
-    },
-    Result::Err(error) => {
-      // `git@example.com:path`, or `example.com:path`
-      let what = if colon > 0 && (slash < 0 || slash > colon) && !address.contains("://") {
-        GitError::Unsupported { what: "fetching over SSH (${shown(address)})" }
-      } else if address.contains("://") {
-        GitError::Invalid { why: "`${shown(address)}` isn't an address: ${error.reason}" }
-      } else {
-        GitError::Unsupported { what: "fetching from a folder (${address})" }
-      }
-      Result::Err(what)?
     },
   }
+  if !may { fail(GitError::Invalid { why: "transport '${scheme}' not allowed" })? }
+  true
 }
 
 // How well the address in a setting's name fits one: by its host, then its path, then its user.
@@ -207,23 +287,54 @@ test "settings can be for some addresses" {
   assert(settings(config, "http", parsed("https://example.com/")?, "proxy") == ["one", "two"])
 }
 
-test "only what we can fetch from is an address" {
+test "tells how to reach a repository" {
   for address in ["https://example.com/a.git", "HTTP://dot:quack@example.com:8080/a"] {
-    assert(parsed(address) is Result::Ok)
+    assert(way_to(address)? == Way::Http && parsed(address) is Result::Ok)
+  }
+  for address in ["git@example.com:a.git", "example.com:a.git", "ssh://example.com/a", "a:b/c"] {
+    assert(way_to(address)? == Way::Ssh)
   }
   for address in [
-    "git@example.com:a.git",
-    "example.com:a.git",
-    "ssh://example.com/a",
     "git://example.com/a",
+    "file:///a",
     "../a",
     "/a:b",
-    "https://",
-    "https://exa mple.com/",
+    "a/b:c",
+    "a",
     "ext::sh -c quack",
   ] {
-    assert(parsed(address) is Result::Err)
+    assert(way_to(address) is Result::Err)
   }
+  for address in ["https://", "https://exa mple.com/"] { assert(parsed(address) is Result::Err) }
   assert(shown("https://dot:quack@example.com/a@b") == "https://example.com/a@b")
   assert(shown("git@example.com:a.git") == "git@example.com:a.git")
+}
+
+test "reads addresses for SSH" {
+  for (address, host, port, path) in [
+    ("ssh://example.com/a.git", "example.com", "", "/a.git"),
+    ("ssh://dot@example.com:2222/a%20b", "dot@example.com", "2222", "/a b"),
+    ("ssh://example.com:/~dot/a", "example.com", "", "~dot/a"),
+    ("ssh://[::1]:2222/a", "::1", "2222", "/a"),
+    ("ssh://dot@[::1]/a:b", "dot@::1", "", "/a:b"),
+    ("dot@example.com:a/b.git", "dot@example.com", "", "a/b.git"),
+    ("example.com:/a/b:c", "example.com", "", "/a/b:c"),
+    ("example.com:/~/a", "example.com", "", "~/a"),
+    ("[::1]:a", "::1", "", "a"),
+    ("dot@[::1]:a", "dot@::1", "", "a"),
+    ("[dot@example.com:2222]:a", "dot@example.com", "2222", "a"),
+  ] {
+    assert(place_in(address)? == Place { host, port, path })
+  }
+  for address in [
+    "ssh://-oProxyCommand=quack/a",
+    "-oProxyCommand=quack:a",
+    "example.com:-a",
+    "ssh://example.com",
+    "example.com:",
+    "ssh://example.com:quack/a",
+    "ssh:///a",
+  ] {
+    assert(place_in(address) is Result::Err)
+  }
 }

@@ -3,7 +3,7 @@ use git::error::{ GitError }
 use git::glob
 use git::remote
 use git::remote::address
-use git::remote::http
+use git::remote::link
 use git::remote::protocol
 use os
 use root::src::args::{ Usage }
@@ -20,6 +20,7 @@ pub f flags(): Flags =
     .switch("symref", "", "Say which ref HEAD leads to, too")
     .switch("quiet", "q", "Don't say where from")
     .switch("exit-code", "", "Exit with 2 if there are none")
+    .option("upload-pack", "", "", "What to run there, over SSH, in place of `git-upload-pack`")
     .switch("get-url", "", "Only say its address, as the settings have it")
     .positional("repository", "Its address, or what the settings call it. `origin`, if not given")
     .positional("names", "Only refs that end so: `main`, `v1.*`")
@@ -51,11 +52,16 @@ pub f run(
     out::NOTHING.line(address::rewritten(config, from.address))?.flush()?
     0
   } else {
-    let link = http::open(config, from.name, from.address, ask::at_terminal).await?
+    let program = given.get("upload-pack")
+    let link = link::open(config, from.name, from.address, ask::at_terminal, program=program).await?
     let (heads, tags) = (given.on("heads") || given.on("branches"), given.on("tags"))
     let kinds =
       (if heads { ["refs/heads/"] } else { [] }) + (if tags { ["refs/tags/"] } else { [] })
-    let listing = protocol::list(link, kinds).await?
+    let listing = with let link = link {
+      let all = protocol::list(link, kinds).await?
+      link.end().await
+      all
+    }
     if named.length() == 0 && !given.on("quiet") { os::eprint("From ${link.address}") }
     let globs = for text in named.slice(1) { glob::compile("*/${text}".to_bytes()) }
     let is_wanted = f(name: string) =

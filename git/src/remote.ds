@@ -17,10 +17,11 @@ use refs::{ Note, Ref, Target }
 use refspec::{ Refspec }
 use remote::address
 use remote::haves
-use remote::http
-use remote::http::{ Link }
+use remote::advert::{ Listing, Theirs }
+use remote::incoming::{ Need, News }
+use remote::link
+use remote::link::{ Link }
 use remote::protocol
-use remote::protocol::{ Listing, Need, News, Theirs }
 use repository::{ Repo }
 use revision
 use store::index_pack
@@ -100,6 +101,7 @@ pub struct Order {
   notes: boolean = true, // whether to write FETCH_HEAD
   adds: boolean = false, // to it, rather than starting it again
   changes_head: boolean = false, // whether the branch that's checked out can be changed
+  program: string = "", // what sends it there, if the settings and git's own aren't to count
   why: string = "fetch", // what the logs of the refs are to say
 }
 
@@ -135,9 +137,25 @@ pub f fetch(
   tell: Option<f(News)>,
 ): Task<Result<Fetched, GitError>> {
   // (It's emptied first, so that what was fetched before isn't taken for this, if it goes wrong.)
+  if order.notes && !order.only_tries && !order.adds { noted(repo, "", false).await? }
+  let { name, address } = order.remote
+  let open = f(): Task<Result<Link, GitError>> =
+    link::open(repo.config, name, address, ask, program=order.program).await?
+  with let link = open().await? {
+    let done = fetched(repo, order, link, open, tell).await?
+    link.end().await
+    done
+  }
+}
+
+f fetched(
+  repo: Repo,
+  order: Order,
+  link: Link,
+  again: f(): Task<Result<Link, GitError>>, // connects to it once more
+  tell: Option<f(News)>,
+): Task<Result<Fetched, GitError>> {
   let notes = order.notes && !order.only_tries
-  if notes && !order.adds { noted(repo, "", false).await? }
-  let link = http::open(repo.config, order.remote.name, order.remote.address, ask).await?
   if link.hash != repo.hash {
     fail(GitError::Invalid {
       why: "'${link.address}' uses ${link.hash.name()}, and this repository ${repo.hash.name()}",
@@ -189,7 +207,14 @@ pub f fetch(
   }
   let more = for one in late { one.theirs.id }
   let second = if more.length() > 0 && !whole::is_whole(first.repo, more).await? {
-    get(first.repo, link, listing, more, [], false, tell).await?
+    // (Before version 2, a server ends once it's sent something.)
+    if link.listing is Option::Some && link.remembers() && first.taken is Option::Some {
+      with let link = again().await? {
+        get(first.repo, link, listing, more, [], false, tell).await?
+      }
+    } else {
+      get(first.repo, link, listing, more, [], false, tell).await?
+    }
   } else {
     Sent { repo: first.repo, taken: Option::None }
   }
@@ -578,9 +603,20 @@ pub f prune(
   only_tries: boolean,
   ask: f(string, boolean): Task<Option<string>>,
 ): Task<Result<Pruned, GitError>> {
-  let link = http::open(repo.config, remote.name, remote.address, ask).await?
-  pruned(repo, Order { remote, only_tries }, listing(link, []).await?).await?
+  pruned(repo, Order { remote, only_tries }, all_of(repo, remote, ask).await?).await?
 }
+
+// All of its refs.
+f all_of(
+  repo: Repo,
+  remote: Remote,
+  ask: f(string, boolean): Task<Option<string>>,
+): Task<Result<Listing, GitError>> =
+  with let link = link::open(repo.config, remote.name, remote.address, ask).await? {
+    let all = listing(link, []).await?
+    link.end().await
+    all
+  }
 
 // How a branch of the server's is here: `Skipped` is one that the settings leave out.
 pub enum Standing { New, Tracked, Skipped, Gone }
@@ -594,8 +630,7 @@ pub f look(
   remote: Remote,
   ask: f(string, boolean): Task<Option<string>>,
 ): Task<Result<Looked, GitError>> {
-  let link = http::open(repo.config, remote.name, remote.address, ask).await?
-  let listing = listing(link, []).await?
+  let listing = all_of(repo, remote, ask).await?
   let order = Order { remote, only_tries: true }
   let short = f(name: string) = name.replace_first("refs/heads/", "")
   let none: [(string, Standing)] = []

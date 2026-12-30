@@ -507,22 +507,9 @@ f put(out: Out, place: Place, one: Setting, text: string, show: Show): Result<Ou
   out.put((scope + from + text + end).to_bytes())?
 }
 
-let UNITS = ["k": 1024i64, "m": 1048576i64, "g": 1073741824i64]
-
-// A number, as in `10m`.
-f number(given: string): Result<i64, string> {
-  let trimmed = given.trim()
-  let last = if trimmed == "" { "" } else { trimmed.slice(trimmed.length() - 1).to_lowercase() }
-  let (digits, unit) = match UNITS.get(last) {
-    Option::Some(unit) => (trimmed.slice(0, trimmed.length() - 1), unit),
-    Option::None => (trimmed, 1i64),
-  }
-  let sign = if digits.starts_with("-") { -1i64 } else { 1i64 }
-  let start = if digits.starts_with("-") || digits.starts_with("+") { 1 } else { 0 }
-  match text::decimal(digits.slice(start).to_bytes()) {
-    Option::Some(number) => Result::Ok(sign * number * unit),
-    Option::None => Result::Err("invalid unit"),
-  }
+f number(given: string): Result<i64, string> = match config::number_in(given) {
+  Option::Some(number) => Result::Ok(number),
+  Option::None => Result::Err("invalid unit"),
 }
 
 // `true` and `false`, or `None` if it's neither.

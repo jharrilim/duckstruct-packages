@@ -250,6 +250,24 @@ pub f value_text(value: string): string {
   if is_plain { text } else { "\"${text}\"" }
 }
 
+let UNITS = ["k": 1024i64, "m": 1048576i64, "g": 1073741824i64]
+
+// The number that `value` is, as in `10m`.
+pub f number_in(value: string): Option<i64> {
+  let trimmed = value.trim()
+  let last = if trimmed == "" { "" } else { trimmed.slice(trimmed.length() - 1).to_lowercase() }
+  let (digits, unit) = match UNITS.get(last) {
+    Option::Some(unit) => (trimmed.slice(0, trimmed.length() - 1), unit),
+    Option::None => (trimmed, 1i64),
+  }
+  let sign = if digits.starts_with("-") { -1i64 } else { 1i64 }
+  let start = if digits.starts_with("-") || digits.starts_with("+") { 1 } else { 0 }
+  match text::decimal(digits.slice(start).to_bytes()) {
+    Option::Some(number) => Option::Some(sign * number * unit),
+    Option::None => Option::None,
+  }
+}
+
 pub f is_true(value: string): boolean = match value.to_lowercase() {
   "true" | "yes" | "on" => true,
   _ => match value.to_number() { Option::Some(number) => number != 0, Option::None => false },

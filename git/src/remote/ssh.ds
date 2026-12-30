@@ -1,0 +1,197 @@
+// Asking a server over SSH. `ssh` runs git there, with what we ask on its stdin, and what it answers on its stdout.
+// One connection does for everything that's asked.
+use os
+use os::{ Child, Stdio }
+use path
+use root::src::config::{ Config }
+use root::src::error::{ GitError, fail }
+use root::src::remote::address
+use root::src::remote::address::{ Place }
+use root::src::remote::pkt
+use root::src::remote::pkt::{ Answer, From }
+use time
+
+// How long a server may take to end, once it's done all we asked, in milliseconds.
+let LONGEST_END = 5000
+
+// The connection to a repository on a server.
+pub struct Line { address: string, child: Child }
+
+// What the program that's run for `ssh` takes.
+enum Kind {
+  Openssh,
+  Plink, // PuTTY's, whose ports are given with `-P`
+  Tortoise, // the same, which has windows to ask things in
+  Simple, // where to and what to run, and nothing else
+}
+
+// The variables that say which repository git works on here, which isn't the one there.
+let OURS = [
+  "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+  "GIT_CONFIG",
+  "GIT_CONFIG_PARAMETERS",
+  "GIT_CONFIG_COUNT",
+  "GIT_OBJECT_DIRECTORY",
+  "GIT_DIR",
+  "GIT_WORK_TREE",
+  "GIT_IMPLICIT_WORK_TREE",
+  "GIT_GRAFT_FILE",
+  "GIT_INDEX_FILE",
+  "GIT_NO_REPLACE_OBJECTS",
+  "GIT_REPLACE_REF_BASE",
+  "GIT_PREFIX",
+  "GIT_SHALLOW_FILE",
+  "GIT_COMMON_DIR",
+]
+
+// The repository at `address`, and what it said first. `program` is what to run there, and `version` which version of
+// git's protocol to ask for, or "".
+pub f open(
+  config: Config,
+  address: string,
+  program: string,
+  version: string,
+): Task<Result<(Line, Answer), GitError>> {
+  address::allowed(config, "ssh")?
+  let place = address::place_in(address)?
+  let value = f(name: string) = match os::env(name) {
+    Option::Some(text) => text,
+    Option::None => "",
+  }
+  let setting = f(name: string) = match config.get(name) {
+    Option::Some(text) => text,
+    Option::None => "",
+  }
+  // A command for the shell, or else a program.
+  let command = [value("GIT_SSH_COMMAND"), setting("core.sshcommand")].find(f(one) = one != "")
+  let own = value("GIT_SSH")
+  let (script, name) = match command {
+    Option::Some(command) => ("${command} \"$@\"", first_word(command)),
+    Option::None => {
+      let name = if own == "" { "ssh" } else { own }
+      ("exec ${os::shell_quote(name)} \"$@\"", name)
+    },
+  }
+  let told = [value("GIT_SSH_VARIANT"), setting("ssh.variant")].find(f(one) = one != "")
+  let start = "unset ${OURS.join(" ")}\n"
+  let kind = match named(told, name) {
+    Option::Some(kind) => kind,
+    // It's asked if it knows of an option that only OpenSSH has.
+    Option::None => {
+      let args = with_port(Kind::Openssh, place)?.push(place.host)
+      let done = os::run("sh", ["-c", start + script, name, "-G"] + args).await
+      match done {
+        Result::Ok(done) => if done.ok() { Kind::Openssh } else { Kind::Simple },
+        Result::Err(_) => Kind::Simple,
+      }
+    },
+  }
+  let sends = if version != "" && kind is Kind::Openssh {
+    ["-o", "SendEnv=GIT_PROTOCOL"]
+  } else {
+    []
+  }
+  let args =
+    sends + with_port(kind, place)? + [place.host, "${program} ${os::shell_quote(place.path)}"]
+  let nothing: Map<string, string> = [:]
+  let env = if version == "" { nothing } else { ["GIT_PROTOCOL": version] }
+  let shown = address::shown(address)
+  match os::spawn("sh", ["-c", start + script, name] + args, env=env, stdin=Stdio::Pipe) {
+    Result::Ok(child) => {
+      let line = Line { address: shown, child }
+      match (Answer { url: shown, from: From::Program(child) }).begun().await {
+        Result::Ok(Option::Some(first)) => (line, first),
+        // (It has said why itself.)
+        _ => {
+          let _ = child.wait().await
+          child.close()
+          Result::Err(GitError::Unreachable {
+            url: shown,
+            why: "Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists.",
+          })?
+        },
+      }
+    },
+    Result::Err(error) => Result::Err(GitError::Unreachable { url: shown, why: error.message() })?,
+  }
+}
+
+// The program that `command` runs.
+f first_word(command: string): string {
+  let words = command.trim().words()
+  if words.length() == 0 { "" } else { words[0].replace("\"", "").replace("'", "") }
+}
+
+f named(told: Option<string>, name: string): Option<Kind> {
+  let base = path::filename(name).to_lowercase()
+  let name = if base.ends_with(".exe") { base.slice(0, base.length() - 4) } else { base }
+  match told {
+    Option::Some("ssh") => Option::Some(Kind::Openssh),
+    Option::Some("plink") => Option::Some(Kind::Plink),
+    Option::Some("putty") => Option::Some(Kind::Plink),
+    Option::Some("tortoiseplink") => Option::Some(Kind::Tortoise),
+    Option::Some("simple") => Option::Some(Kind::Simple),
+    _ => match name {
+      "ssh" => Option::Some(Kind::Openssh),
+      "plink" => Option::Some(Kind::Plink),
+      "tortoiseplink" => Option::Some(Kind::Tortoise),
+      _ => Option::None,
+    },
+  }
+}
+
+f with_port(kind: Kind, place: Place): Result<[string], GitError> {
+  let first = if kind is Kind::Tortoise { ["-batch"] } else { [] }
+  if place.port == "" {
+    first
+  } else {
+    match kind {
+      Kind::Openssh => ["-p", place.port],
+      Kind::Simple => Result::Err(GitError::Invalid {
+        why: "ssh variant 'simple' does not support setting port",
+      })?,
+      _ => first + ["-P", place.port],
+    }
+  }
+}
+
+impl Line {
+  f close(self): boolean = self.child.close()
+
+  // Tells the server that there's no more to come, and lets it end.
+  f end(self): Task<boolean> {
+    let _ = self.child.close_write().await
+    let _ = time::within(LONGEST_END, self.child.wait()).await
+    self.child.close()
+  }
+
+  // Sends a request. What answers it is what the server says next.
+  f ask(self, request: bytes): Task<Result<Answer, GitError>> {
+    match self.child.write(request).await {
+      Result::Ok(_) => true,
+      Result::Err(_) => fail(self.lost())?,
+    }
+    Answer { url: self.address, from: From::Program(self.child) }
+  }
+
+  // The same, for one that `write` gives a piece at a time.
+  f send(
+    self,
+    write: f(f(bytes): Task<Result<boolean, GitError>>): Task<Result<boolean, GitError>>,
+  ): Task<Result<Answer, GitError>> {
+    let sent =
+      write(f(data: bytes): Task<Result<boolean, GitError>> = match self.child.write(data).await {
+        Result::Ok(_) => Result::Ok(true),
+        Result::Err(_) => Result::Err(self.lost()),
+      }).await
+    match sent {
+      Result::Ok(_) => true,
+      // (If the server stopped reading, it's said why, which is there to read.)
+      Result::Err(error) => if error == self.lost() { false } else { fail(error)? },
+    }
+    Answer { url: self.address, from: From::Program(self.child) }
+  }
+
+  f lost(self): GitError =
+    GitError::Unreachable { url: self.address, why: "the remote end hung up unexpectedly" }
+}

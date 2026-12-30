@@ -16,9 +16,10 @@ use refs
 use refs::{ Note, Ref, Target }
 use remote
 use remote::address
-use remote::http
-use remote::http::{ Link }
-use remote::protocol::{ Listing, News, Theirs }
+use remote::advert::{ Listing, Theirs }
+use remote::incoming::{ News }
+use remote::link
+use remote::link::{ Link }
 use repository
 use repository::{ Repo }
 use revision
@@ -33,6 +34,7 @@ pub struct Wish {
   tags: boolean = true,
   depth: [string] = [], // how much of the history, as in `deepen 1`
   origin: string = "origin", // what to call the other repository
+  program: string = "", // what sends it there, if that isn't `git-upload-pack`
 }
 
 pub struct Cloned {
@@ -64,7 +66,21 @@ pub f clone(
   if !refs::is_valid("refs/remotes/${wish.origin}/x") {
     fail(GitError::Invalid { why: "'${wish.origin}' is not a valid remote name" })?
   }
-  let link = http::open(config, wish.origin, wish.address, ask).await?
+  with let link = link::open(config, wish.origin, wish.address, ask, program=wish.program).await? {
+    let done = cloned(config, wish, link, top, is_there, tell).await?
+    link.end().await
+    done
+  }
+}
+
+f cloned(
+  config: Config,
+  wish: Wish,
+  link: Link,
+  top: string,
+  is_there: boolean,
+  tell: Option<f(News)>,
+): Task<Result<Cloned, GitError>> {
   let listing = remote::listing(link, ["HEAD", "refs/heads/", "refs/tags/"]).await?
   let plan = planned(config, wish, listing)?
   let made = Made { path: top, is_all: !is_there }
@@ -275,6 +291,8 @@ f settings_for(config: Config, wish: Wish, plan: Plan, branch: string): string {
 
 // What the folder for a clone of `address` is called, if nobody says: the last part of it, without `.git`, or with it
 // if it's bare. It's "" if there's nothing to call it.
+f at_end(all: [string]): string = all[all.length() - 1]
+
 pub f folder_for(address: string, bare: boolean): string {
   let without = f(text: string, end: string): string =
     if text.ends_with(end) { text.slice(0, text.length() - end.length()) } else { text }
@@ -286,11 +304,15 @@ pub f folder_for(address: string, bare: boolean): string {
   let last = parts[parts.length() - 1]
   // (With nothing after the server's name, it's that, without its port or who's asking.)
   let last = if parts.length() == 1 {
-    let host = last.split("@")
-    host[host.length() - 1].split(":")[0]
+    let host = at_end(last.split("@"))
+    let end = host.last_index_of(":")
+    let is_port = end >= 0 && host.slice(end + 1).chars().all(f(one) = "0123456789".contains(one))
+    if is_port { host.slice(0, end) } else { host }
   } else {
     last
   }
+  // (Over SSH, a path can come right after the server's name.)
+  let last = last.slice(last.last_index_of(":") + 1)
   let name = without(last, ".git")
   if name == "" { "" } else if bare { name + ".git" } else { name }
 }
@@ -310,6 +332,11 @@ test "names the folder as git does" {
     ("https://example.com/pond", "pond"),
     ("https://duck:quack@example.com:8080/", "example.com"),
     ("https://example.com//", "example.com"),
+    ("dot@example.com:a/pond.git", "pond"),
+    ("dot@example.com:pond.git", "pond"),
+    ("example.com:pond/.git", "pond"),
+    ("ssh://dot@example.com:2222/pond.git/", "pond"),
+    ("ssh://example.com:2222/", "example.com"),
   ] {
     assert(
       folder_for(address, false) == name && folder_for(address, true) == name + ".git",

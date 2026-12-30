@@ -2,6 +2,7 @@
 // too. A length below 4 comes with no line: it's the end of a part of a message, or of all of it.
 use hex
 use http::{ ResponseStream }
+use os::{ Child }
 use root::src::error::{ GitError }
 
 pub enum Packet {
@@ -24,8 +25,15 @@ pub f line(text: string): bytes {
 
 f hex_length(length: i32): bytes = (length as u16).to_be_bytes().to_hex().to_bytes()
 
+// What an answer comes from.
+pub enum From {
+  Nothing, // it's all here
+  Http(ResponseStream),
+  Program(Child), // what a program prints, which goes on after this answer
+}
+
 // An answer, as it's read. `data` is what has come of it, and has been used up to `at`.
-pub struct Answer { url: string, from: Option<ResponseStream>, data: bytes = b"", at: i32 = 0 }
+pub struct Answer { url: string, from: From, data: bytes = b"", at: i32 = 0 }
 
 impl Answer {
   // The next line, and the answer after it.
@@ -57,13 +65,20 @@ impl Answer {
     }
   }
 
-  // Whether there's nothing more.
-  f is_over(self): Task<Result<boolean, GitError>> =
-    self.at >= self.data.length() && more(self).await? is Option::None
+  // The answer once there's some of it to read, or `None` if there's nothing more.
+  f begun(self): Task<Result<Option<Answer>, GitError>> = if self.at < self.data.length() {
+    Option::Some(self)
+  } else {
+    match more(self).await? {
+      Option::Some(data) => Option::Some(Answer { ...self, data, at: 0 }),
+      Option::None => Option::None,
+    }
+  }
 
+  // (A program goes on, for whoever started it to end.)
   f close(self): boolean = match self.from {
-    Option::Some(from) => from.close(),
-    Option::None => false,
+    From::Http(from) => from.close(),
+    _ => false,
   }
 }
 
@@ -83,16 +98,21 @@ f filled(answer: Answer, count: i32): Task<Result<Answer, GitError>> =
   }
 
 f more(answer: Answer): Task<Result<Option<bytes>, GitError>> = match answer.from {
-  Option::Some(from) => match from.read().await {
+  From::Http(from) => match from.read().await {
     Result::Ok(data) => data,
     Result::Err(error) =>
       Result::Err(GitError::Unreachable { url: answer.url, why: error.message() })?,
   },
-  Option::None => Option::None,
+  From::Program(child) => match child.read().await {
+    Result::Ok(data) => data,
+    Result::Err(error) =>
+      Result::Err(GitError::Unreachable { url: answer.url, why: error.message() })?,
+  },
+  From::Nothing => Option::None,
 }
 
 // An answer that has all come already.
-pub f whole(data: bytes): Answer = Answer { url: "a server", from: Option::None, data }
+pub f whole(data: bytes): Answer = Answer { url: "a server", from: From::Nothing, data }
 
 test "reads lines as they were written" {
   let first = whole(line("want 1") + DELIMITER + line("") + FLUSH + b"0004" + b"0006\xff\n")
@@ -106,11 +126,11 @@ test "reads lines as they were written" {
   let (packet, rest) = rest.next().await?
   assert(packet == Packet::Line(b"\n"))
   let (text, rest) = rest.text().await?
-  assert(text == Option::None && !rest.is_over().await?)
+  assert(text == Option::None && rest.begun().await? is Option::Some)
   let (packet, rest) = rest.next().await?
   assert(packet == Packet::Line(b""))
   let (packet, rest) = rest.next().await?
-  assert(packet == Packet::Line(b"\xff\n") && rest.is_over().await?)
+  assert(packet == Packet::Line(b"\xff\n") && rest.begun().await? is Option::None)
 }
 
 test "an answer that makes no sense is an error" {
