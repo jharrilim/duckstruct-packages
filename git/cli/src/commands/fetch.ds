@@ -9,7 +9,7 @@ use git::remote::{ Fetched, Order, Outcome, Tags, Updated }
 use git::remote::address
 use git::repository::{ Repo }
 use os
-use root::src::args::{ Usage }
+use root::src::args::{ Usage, loudness }
 use root::src::ask
 use root::src::heard
 use root::src::setup::{ Setup }
@@ -89,7 +89,7 @@ pub f fetched(
   } else {
     [remote::usual(repo).await?]
   }
-  let quiet = given.on("quiet")
+  let quiet = loudness(given, args) < 0
   let said = if given.on("no-progress") {
     Option::None
   } else {
@@ -103,7 +103,7 @@ pub f fetched(
   let begun = { repo, status: 0 }
   for (i, name) in names.enumerate() |begun| |s| {
     let from = remote::find(repo.config, name)
-    if named.length() == 0 && from.name == "" {
+    if named.length() == 0 && from.is_missing() {
       Result::Err(GitError::Invalid {
         why: "No remote repository specified.  Please, specify either a URL or a\nremote name from which new revisions should be fetched.",
       })?
@@ -133,7 +133,7 @@ pub f fetched(
       ask::at_terminal,
       said,
     ).await?
-    if !quiet { for line in lines_for(done, given.on("verbose")).await? { say(line) } }
+    if !quiet { for line in lines_for(done, loudness(given, args) > 0).await? { say(line) } }
     let is_refused = done.refs.any(f(one) = one.outcome is Outcome::Refused)
     { repo: done.repo, status: if is_refused { 1 } else { s.status } }
   }
@@ -155,7 +155,7 @@ f last_of(args: [string], yes: (string, string), no: (string, string)): Option<b
 }
 
 // What to fetch: `tag` before a name is for a tag, to be the same here.
-f specs_in(names: [string]): Result<[Refspec], Usage | GitError> {
+pub f specs_in(names: [string]): Result<[Refspec], Usage | GitError> {
   let none: [Refspec] = []
   let done = for name in names |{ all: none, is_tag: false }| |s| if s.is_tag {
     { all: s.all.push(Refspec::parse("refs/tags/${name}:refs/tags/${name}")), is_tag: false }

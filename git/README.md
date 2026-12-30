@@ -3,8 +3,8 @@
 Git repositories for [Duckstruct](https://josephharrisonlim.com/duckstruct/): a library, and a
 program built on it, `dgit`. They're written in Duckstruct, and never run the `git` command.
 
-So far they do a day's work on a repository with SHA-1 or SHA-256 ids: cloning and fetching over HTTPS, branches, commits,
-diffs and history, and going back. Pushing and merging come next: see [the plan](PLAN.md).
+So far they do a day's work on a repository with SHA-1 or SHA-256 ids: cloning, fetching and pushing over HTTPS and SSH,
+branches, commits, diffs and history, and going back. Merging comes next: see [the plan](PLAN.md).
 
 It's for native programs, so it needs a `ds` built with LLVM. It has to be from Duckstruct's `dev` branch, as
 what [duckstruct#317](https://github.com/jharrilim/duckstruct/pull/317),
@@ -55,6 +55,16 @@ let (repo, refs) = repo.fetch().await?
 for one in refs { print("${one.ours} is at ${one.to}") }
 ```
 
+To go on to what's new, and send back what you've made of it:
+
+```duckstruct nocheck
+let (repo, _) = repo.pull().await?
+repo.make_commit("Feed the ducks\n").await?
+for one in repo.push().await? {
+  print("${one.theirs}: ${if one.outcome.is_fine() { "sent" } else { "refused" }}")
+}
+```
+
 A `Repository` is a handle: what it gives is what's on disk at the time. Threads can share one.
 Paths, messages and files are `bytes`, as git doesn't say they're UTF-8.
 
@@ -73,6 +83,8 @@ is damaged, isn't supported or can't be read.
 | `Repository::init(path, hash, branch, bare)` | A new one, or the one that's there |
 | `Repository::clone(address, path, bare, branch, depth)` | A new one with what another has |
 | `repo.fetch(from, specs, depth)` | Gets what another has and this one doesn't. Gives the repository as it is after, and what became of each ref |
+| `repo.pull(from, specs)` | Fetches, and has the branch and the files go on to that. Gives the repository as it is after, and the commit it's at |
+| `repo.push(to, specs)` | Sends another what it's missing, and has its refs lead to that. Gives what became of each ref |
 | `repo.resolve(name)` | The id that `main`, `HEAD~2`, `v1.0^{tree}` or `main:README.md` leads to |
 | `repo.find(name)` | The same, or `None` if there's nothing of that name |
 | `repo.short(id)` | The start of an id, enough to tell it from the others |
@@ -100,7 +112,8 @@ is damaged, isn't supported or can't be read.
 
 `hash` is SHA-1, `branch` is `main` and `bare` is `false` unless said otherwise. `clone` takes the branch that the other
 one is on, and all of its history without a `depth`. `fetch` is from `origin`, and gets what the settings say, unless
-it's told what: `["main", "+side:theirs"]`. `log` gives all of them
+it's told what: `["main", "+side:theirs"]`. So is `push`, but to `origin`. `pull` is from what the branch follows, and gives an
+error if there are commits on both sides, as it can't merge yet. `log` gives all of them
 without `most`. `add` takes everything without `paths`. `make_branch`, `tag` and `reset` are about `HEAD` unless told
 otherwise. If `checkout` would lose what's been changed, it does
 nothing and gives a `GitError::WouldLose` with the paths. With `forced`, it loses it.
@@ -119,8 +132,10 @@ That makes `git/cli/output/llvm/dgit`. It takes git's own flags, and prints what
 | Command | Of git's flags, it has |
 |---|---|
 | `init` | `--bare`, `-b`, `--object-format`, `-q` |
-| `clone` | `--bare`, `-b`, `--depth`, `--[no-]single-branch`, `--no-tags`, `-n`, `-o`, `-q`, `--progress` |
-| `fetch` | What to fetch, `--all`, `-a`, `--depth`, `--deepen`, `--unshallow`, `-t`, `-n`, `-p`, `-f`, `-u`, `--dry-run`, `-q`, `-v` |
+| `clone` | `--bare`, `-b`, `--depth`, `--[no-]single-branch`, `--no-tags`, `-n`, `-o`, `-u`, `-q`, `--progress` |
+| `fetch` | What to fetch, `--all`, `-a`, `--depth`, `--deepen`, `--unshallow`, `-t`, `-n`, `-p`, `-f`, `-u`, `--dry-run`, `--upload-pack`, `-q`, `-v` |
+| `pull` | What `fetch` has, `--ff-only`, `--ff`, `-n`, `--stat`, and what it's to do if a merge or a rebase is needed, which it can't yet |
+| `push` | What to push, `--all`, `--tags`, `--follow-tags`, `--mirror`, `-d`, `--prune`, `-f`, `--force-with-lease`, `--atomic`, `-o`, `-u`, `--repo`, `--[no-]thin`, `--no-verify`, `--receive-pack`, `--porcelain`, `-n`, `-q`, `-v` |
 | `ls-remote` | `--heads`, `--tags`, `--refs`, `--symref`, `--exit-code`, `--get-url`, `-q` |
 | `hash-object` | `-t`, `-w`, `--stdin`, `--no-filters` |
 | `cat-file` | `-t`, `-s`, `-e`, `-p`, and `--batch` and `--batch-check`, with formats |
@@ -154,6 +169,9 @@ That makes `git/cli/output/llvm/dgit`. It takes git's own flags, and prints what
 Passwords come from the helper programs that git's settings name (`credential.helper`), from `~/.netrc`, or from whoever's
 at the terminal, as with git.
 
+For an address such as `git@github.com:you/ducks.git` or `ssh://host/path`, it runs `ssh`, or what `GIT_SSH_COMMAND`,
+`core.sshCommand` or `GIT_SSH` say, just as git does. So your keys and your `~/.ssh/config` count.
+
 To have `ds` use it, link it as `git` in a folder that's first in `PATH`:
 
 ```bash
@@ -171,13 +189,14 @@ Each of these is an error that says so. None is ignored.
 - **Signing** commits and tags, and checking signatures.
 - **Choosing parts of files** (`-p` and `--interactive`), files listed in a file (`--pathspec-from-file`), and
   `commit --trailer`.
-- **What needs merging:** `checkout -m`, `--conflict`, and going on after `merge --autostash`.
+- **What needs merging:** `pull` when there are commits on both sides, or with `--no-ff`, `checkout -m`, `--conflict`, and going on after `merge --autostash`.
 - **Hooks** `reference-transaction` and `post-index-change`, `reflog expire`, `--grep-reflog`, `notes.rewriteRef` and rerere.
 - **Listing branches and tags** with `--column`, some of what `--format` can have, such as `%(describe)`, and
   `versionsort.suffix`.
 - **What a push would do**, in `remote show`, when `remote.<name>.push` says what to push.
-- **Fetching** over SSH, from a folder, or from a server that doesn't know version 2 of git's protocol. (All the large
-  ones do.) Nor `--filter`, `--mirror`, `--reference` or `--recurse-submodules`.
+- **Other repositories** in a folder, or at a `git://` address: only over HTTP and SSH. Nor `--filter`, `clone --mirror`,
+  `--reference` or `--recurse-submodules`.
+- **Pushing** with a signature (`--signed`), and `--force-if-includes`.
 - **Certificates** that `http.sslCAInfo` and the like name, and `http.sslVerify=false`. If a connection fails, the
   error names those that are set. Servers are always checked, by the system's certificates or those in the file that
   `SSL_CERT_FILE` names.
@@ -212,6 +231,11 @@ And in these:
   update it. `dgit` looks at the history as it is after.
 - `fetch` can miss a new tag of what it just got, in git, until the next time. `dgit` has it at once. And git's
   `fetch --dry-run` can say twice that there's a new tag.
+- From a server that only knows version 0 of git's protocol, as one over SSH may, `fetch --unshallow` has the tags of what
+  it just got at once, too.
+- `push` with the same thing twice (`push origin v1 v1`) is always an error, and in git only if the server has something.
+- `push -v` doesn't say what it's asking for. How far a push or a fetch has got is in other words.
+- `pull <address>` leaves a password in the address out of the logs. Git's keeps it.
 - `fetch` never tidies up the repository after (`gc`), as there's no such command yet.
 - `add . ':!build'` is fine if `build` is ignored. Git 2.43 complains that it is.
 - `add ':(icase)a'` adds both `a` and `A`, and git only the first of them.
@@ -258,6 +282,6 @@ And in these:
 ds test --workspace git
 ```
 
-Many compare with `git`, so they need it installed. Nothing else runs it. Fetching is tested
-against `git http-backend`, on this machine. They were run on Linux
+Many compare with `git`, so they need it installed. Nothing else runs it. Fetching and pushing are tested
+against `git http-backend`, on this machine, and over SSH with a stand-in for `ssh` that runs git's side here. They were run on Linux
 x86-64 with git 2.43. macOS and ARM haven't been tried.

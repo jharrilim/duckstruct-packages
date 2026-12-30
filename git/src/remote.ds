@@ -45,6 +45,12 @@ pub struct Remote {
   prunes: boolean,
 }
 
+impl Remote {
+  // Whether it's only `origin` for want of anything else, if it's the `usual` one.
+  f is_missing(self): boolean = self.name == "" && self.address == "origin"
+}
+
+// `name` may also be an address. The settings of a branch can have that, too.
 pub f find(config: Config, name: string): Remote {
   let own = f(key: string) = config.get("remote.${name}.${key}")
   let specs = config.values("remote.${name}.fetch")
@@ -358,17 +364,19 @@ f stop_at(repo: Repo, shallow: Map<Oid, boolean>): Task<Result<boolean, GitError
   }).await?
 
 // Which of the server's refs `git pull` would merge into the branch we're on.
-f merged_by(config: Config, on: string, order: Order): [string] =
+f merged_by(config: Config, on: string, order: Order): [string] {
+  let { name, address } = order.remote
+  let own = if name == "" { address } else { name }
   match on.strip_prefix("refs/heads/") {
     Option::Some(branch) => if order.specs.length() == 0
-      && order.remote.name != ""
-      && config.get("branch.${branch}.remote") == Option::Some(order.remote.name) {
+      && config.get("branch.${branch}.remote") == Option::Some(own) {
       config.values("branch.${branch}.merge")
     } else {
       []
     },
     Option::None => [],
   }
+}
 
 // The server's refs that may be wanted. (It isn't asked if we know the ids already.)
 f listed(

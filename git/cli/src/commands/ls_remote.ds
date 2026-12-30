@@ -45,7 +45,7 @@ pub f run(
     }
   }
   let from = remote::find(config, name)
-  if named.length() == 0 && from.name == "" {
+  if named.length() == 0 && from.is_missing() {
     Result::Err(GitError::Invalid { why: "No remote configured to list refs from." })?
   }
   if given.on("get-url") {

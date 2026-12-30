@@ -14,7 +14,7 @@ use git::repository::{ Repo }
 use git::revision
 use os
 use os::{ Exit }
-use root::src::args::{ Usage }
+use root::src::args::{ Usage, loudness }
 use root::src::ask
 use root::src::commands::branch::{ told as follows }
 use root::src::heard
@@ -41,6 +41,12 @@ pub f flags(): Flags =
       "Only if it's still where we last saw it, or `=name:commit`",
     )
     .switch("no-force-with-lease", "", "Not that, after all")
+    .switch("thin", "", "Leave what they have there for them to put together")
+    .switch(
+      "no-thin",
+      "",
+      "Send all of each object, or what it differs in from others that are sent",
+    )
     .switch("atomic", "", "All of the refs, or none")
     .switch("no-atomic", "", "Those that can be")
     .switch("set-upstream", "u", "Have our branches follow what they're pushed to")
@@ -65,20 +71,21 @@ pub f run(
   setup: Setup,
   args: [string],
 ): Task<Result<i32, GitError | FlagError | ProcessError | Usage>> {
-  let told = done(setup, args).await?
-  for line in told.lines { os::eprint(line) }
-  told.out.flush()?
-  told.status
+  let { status, out } = done(setup, args, f(line: string) { os::eprint(line) }).await?
+  out.flush()?
+  status
 }
 
 f bad<T>(why: string): Result<T, GitError> = Result::Err(GitError::Invalid { why })
 
-// What to print: `lines` are for stderr.
-pub struct Told { status: i32, out: Out, lines: [string] }
+// How it ended, and what to print.
+pub struct Told { status: i32, out: Out }
 
+// Lines for stderr go to `say`.
 pub f done(
   setup: Setup,
   args: [string],
+  say: f(string),
   out: Out = out::NOTHING,
 ): Task<Result<Told, GitError | FlagError | ProcessError | Usage>> {
   let given = flags().parse(args)?
@@ -93,7 +100,7 @@ pub f done(
   let named = if words.length() > 0 { words[0] } else { given.get("repo") }
   let name = if named == "" { pairs::remote_for(repo).await? } else { named }
   let to = remote::find(repo.config, name)
-  if named == "" && to.name == "" {
+  if named == "" && to.is_missing() {
     bad("No configured push destination.\nEither specify the URL from the command-line or configure a remote repository using\n\n    git remote add <name> <url>\n\nand then push using the remote name\n\n    git push <name>\n")?
   }
   let refs = words.slice(1)
@@ -109,18 +116,27 @@ pub f done(
     if refs.length() > 0 { bad("--mirror can't be combined with refspecs")? }
     if all { bad("options '--all' and '--mirror' cannot be used together")? }
   }
+  // (The settings may say what a mirror has.)
+  let of_mirror = if !mirrors {
+    []
+  } else if repo.config.values("remote.${name}.push").length() > 0 {
+    for text in repo.config.values("remote.${name}.push") { Refspec::parse(text) }
+  } else {
+    [Refspec::parse("+refs/*:refs/*")]
+  }
+  let leases = leases_in(repo, args).await?
   let asked =
     specs_in(repo, name, refs, deletes).await?
       + (if tags { [Refspec::parse("refs/tags/*")] } else { [] })
       + (if all { [Refspec::parse("refs/heads/*")] } else { [] })
-      + (if mirrors { [Refspec::parse("+refs/*:refs/*")] } else { [] })
+      + of_mirror
   for spec in asked { pairs::check(spec)? }
   let usual = if asked.length() > 0 {
     pairs::Usual { specs: asked }
   } else {
     pairs::usual(repo, name).await?
   }
-  let quiet = given.on("quiet")
+  let quiet = loudness(given, args) < 0
   let shows = given.on("progress") || !quiet && !given.on("no-progress") && os::stderr().is_tty()
   let program = if given.get("receive-pack") != "" {
     given.get("receive-pack")
@@ -131,9 +147,10 @@ pub f done(
     remote: to,
     address: "",
     specs: usual.specs,
-    forced: given.on("force"),
-    leases: leases_in(repo, args).await?,
-    prunes: given.on("prune") || mirrors,
+    forced: given.on("force") || mirrors,
+    leases,
+    prunes: given.on("prune"),
+    mirrors,
     follows_tags: is_on(args, "follow-tags", repo.config.is_on("push.followtags", false)),
     atomic: is_on(args, "atomic", false),
     options: if given.all("push-option").length() > 0 {
@@ -146,6 +163,7 @@ pub f done(
         all.push(one)
       }
     },
+    thin: is_on(args, "thin", true),
     only_tries: given.on("dry-run"),
     verifies: is_on(args, "verify", true),
     quiet: !shows,
@@ -153,18 +171,17 @@ pub f done(
   }
   let look = Look {
     quiet,
-    verbose: given.on("verbose"),
+    verbose: loudness(given, args) > 0,
     porcelain: given.on("porcelain"),
     only_tries: given.on("dry-run"),
     follows: given.on("set-upstream") || usual.follows,
     on: head::find(repo).await?.branch,
   }
-  let lines: [string] = []
-  for address in push::addresses(repo.config, name) |Told { status: 0, out, lines }| |told| {
-    if look.verbose { os::eprint("Pushing to ${address::shown(address)}") }
+  for address in push::addresses(repo.config, name) |Told { status: 0, out }| |told| {
+    if look.verbose { say("Pushing to ${address::shown(address)}") }
     let done =
       push::push(repo, Order { ...order, address }, ask::at_terminal, heard::pushing(shows)).await?
-    said(repo, to, done, look, told).await?
+    said(repo, to, done, look, say, told).await?
   }
 }
 
@@ -202,7 +219,7 @@ f specs_in(
   done.all
 }
 
-f leases_in(repo: Repo, args: [string]): Task<Result<[Lease], GitError>> {
+f leases_in(repo: Repo, args: [string]): Task<Result<[Lease], GitError | Usage>> {
   let none: [Lease] = []
   let flag = "--force-with-lease"
   for arg in args.take_while(f(arg) = arg != "--") |none| |all| if arg == "--no-force-with-lease" {
@@ -221,7 +238,7 @@ f leases_in(repo: Repo, args: [string]): Task<Result<[Lease], GitError>> {
       let own = text.slice(colon + 1)
       match revision::find(repo, own).await? {
         Option::Some(id) => Expects::Is(id),
-        Option::None => bad("cannot parse expected object name '${own}'")?,
+        Option::None => Result::Err(Usage { why: "cannot parse expected object name '${own}'" })?,
       }
     }
     all.push(Lease { name, expects })
@@ -239,15 +256,20 @@ struct Look {
   on: string, // the branch we're on
 }
 
-// Adds what's to be said of a push to `told`, as git says it.
+// Says what came of a push as git does, after what's `told` already.
 f said(
   repo: Repo,
   to: Remote,
   done: push::Done,
   look: Look,
+  say: f(string),
   told: Told,
 ): Task<Result<Told, GitError | ProcessError>> {
-  let wrong = for why in done.wrong { "error: ${why}" }
+  let wrong = if done.empty {
+    ["No refs in common and none specified; doing nothing.\nPerhaps you should specify a branch."]
+  } else {
+    for why in done.wrong { "error: ${why}" }
+  }
   let trouble = if done.trouble == "" {
     []
   } else {
@@ -301,11 +323,8 @@ f said(
   } else {
     []
   }
-  Told {
-    status: if is_fine { told.status } else { 1 },
-    out,
-    lines: told.lines + wrong + trouble + (if look.porcelain { [] } else { table }) + kept + end,
-  }
+  for line in wrong + trouble + (if look.porcelain { [] } else { table }) + kept + end { say(line) }
+  Told { status: if is_fine { told.status } else { 1 }, out }
 }
 
 f short_name(name: string): string = match ["refs/heads/", "refs/tags/", "refs/remotes/"].find(
@@ -339,16 +358,22 @@ f row(repo: Repo, one: Pushed, porcelain: boolean, width: i32): Task<Result<stri
     Outcome::Unknown => ("!", "[remote failure]", "remote failed to report status"),
   }
   let end = if why == "" { "" } else { " (${why})" }
-  let is_gone = one.outcome is Outcome::Gone || one.ours == ""
-  if porcelain {
-    "${code}\t${if is_gone { "" } else { one.ours }}:${one.theirs}\t${what}${end}"
+  // (Git gives what's to be taken away a name of its own, if it's here that it's refused.)
+  let from = if one.ours != "" && !(one.outcome is Outcome::Gone) {
+    one.ours
+  } else if one.outcome is Outcome::Refused && why != "remote does not support deleting refs" {
+    "(delete)"
   } else {
-    let from = if is_gone { "" } else { "${short_name(one.ours)} -> " }
-    " ${code} ${what.pad_end(width)} ${from}${short_name(one.theirs)}${end}"
+    ""
+  }
+  if porcelain {
+    "${code}\t${from}:${one.theirs}\t${what}${end}"
+  } else {
+    let start = if from == "" { "" } else { "${short_name(from)} -> " }
+    " ${code} ${what.pad_end(width)} ${start}${short_name(one.theirs)}${end}"
   }
 }
 
-// What to do about the refs that weren't pushed, unless the settings say not to say.
 f hints(repo: Repo, refs: [Pushed], on: string): [string] {
   let is_why = f(one: Pushed, text: string) = match one.outcome {
     Outcome::Refused { why } => why == text,
@@ -401,6 +426,8 @@ f followed(
     let ours = if one.ours == "HEAD" { look.on } else { one.ours }
     if !ours.starts_with("refs/heads/") {
       out
+    } else if look.only_tries && look.quiet {
+      out
     } else if look.only_tries {
       out.line("Would set upstream of '${short_name(ours)}' to '${short_name(one.theirs)}' of '${name}'")?
     } else {
@@ -417,6 +444,7 @@ use git::oid::{ Hash }
 use git::remote::served
 use git::remote::served::{ Manner, Served }
 use root::src::compared
+use thread::{ shared }
 
 // What a server refuses.
 let HOOK = "#!/bin/sh
@@ -482,6 +510,10 @@ f pushes(
             "push origin side:new",
             "push origin side~1:refs/heads/newer",
             "push origin side~1:newest",
+            "push origin main side main",
+            "push origin @",
+            "push -v origin @:refs/heads/at",
+            "push --no-thin origin side:thin",
             "push origin side~1",
             "push origin HEAD^{tree}:tree",
             "push origin nothing",
@@ -554,13 +586,11 @@ f pushes(
             if step.starts_with("!") {
               for made in [ours, theirs] { made.git(args).await? }
             } else {
-              let own = match done(setup, args.slice(1), out=out::KEPT).await {
-                Result::Ok(told) => (
-                  told.status,
-                  told.out.held.to_text_lossy(),
-                  (for line in told.lines { line + "\n" }).join(""),
-                ),
-                Result::Err(error) => (128, "", "fatal: ${error.message()}\n"),
+              let heard = shared("")
+              let say = f(line: string) { heard.change(f(all) = (all + line + "\n", true)) }
+              let own = match done(setup, args.slice(1), say, out=out::KEPT).await {
+                Result::Ok({ status, out }) => (status, out.held.to_text_lossy(), heard.get()),
+                Result::Err(error) => (128, "", "${heard.get()}fatal: ${error.message()}\n"),
               }
               let ran = os::run("git", args, cwd=theirs.path, env=fixture::ALWAYS).await?
               let status = match ran.exit {
@@ -570,8 +600,9 @@ f pushes(
               }
               let lines = for line in ran.stderr
                 .to_text_lossy()
-                .split("\n") where !line.starts_with("remote: ")
-                && !line.starts_with("Pushing to ") { line }
+                .split("\n") where !line.starts_with("remote: ") && !line.starts_with("POST ") {
+                line
+              }
               // (Over SSH, it also says how it found out.)
               let lines = lines
                 .join("\n")

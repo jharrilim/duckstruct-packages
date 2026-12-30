@@ -128,10 +128,10 @@ git/
     store.ds               finds an object, wherever it is
     store/loose.ds
     store/pack.ds          packs and their indexes, reading
-    store/delta.ds         applying (+ and making) deltas
+    store/delta.ds         applying and making deltas
     store/entries.ds       what's in a pack, one after another
     store/index_pack.ds    taking in a pack that arrived
-  + store/write_pack.ds    making a pack
+    store/write_pack.ds    making a pack
     config.ds
     repository.ds          finding, checking and making repositories
     config/edit.ds         changing a config file, and leaving the rest as it was
@@ -142,7 +142,8 @@ git/
     revision.ds            `HEAD~2`, `main..topic`, `@{1}`, `:/text`
     walk.ds                history: order, limits, merge bases
     history.ds             picking commits from a walk
-    objects.ds             what commits need, for `rev-list --objects` and later for pushing
+    objects.ds             what commits need, for `rev-list --objects`
+    needed.ds              what one repository has to send another
     whole.ds               whether all that something leads to is here
     queue.ds               what a walk goes to next
     format.ds              commits as `git log` shows them
@@ -175,16 +176,21 @@ git/
     diff/stat.ds           counting lines
   + merge.ds
     clone.ds
-    remote.ds              fetching (+ and pushing)
+    remote.ds              fetching
+    push.ds                pushing, with push/pairs.ds for which refs go where
+    forward.ds             going on to what was fetched
     remote/known.ds        those that the settings name
     remote/address.ds      addresses, and the settings for them
-    remote/http.ds         asking a server
+    remote/link.ds         a server that's being talked to, over either of these:
+    remote/http.ds
+    remote/ssh.ds          running `ssh`
+    remote/advert.ds       what a server says first
     remote/credential.ds   names and passwords, with netrc.ds
     remote/pkt.ds          the protocol's lines
-    remote/protocol.ds     what can be asked
+    remote/protocol.ds     what can be asked, in version 2, and remote/older.ds before that
+    remote/incoming.ds     what a server sends
     remote/haves.ds        telling a server what's here
     remote/served.ds       a server for the tests
-  + remote/ssh.ds
   cli/
     duckstruct.toml        the program, `dgit`
     src/main.ds
@@ -331,6 +337,27 @@ Choosing what to send, making packs with deltas, and SSH by running `ssh`.
 
 - **Commands:** `push`, `pull --ff-only`, and `clone`, `fetch` and `push` over SSH
 - **Done when:** a branch pushed to a local git server, over each transport, passes `git fsck` there.
+- **Done.** It does, through `git http-backend` behind two web servers, and through `sshd`, with versions 0 and 2 of git's
+  protocol: this repository (SHA-256), and a clone of Duckstruct's (SHA-1). `clone`, `fetch` and `pull` work over each,
+  too. The rest was compared by doing the same with both programs, against copies of one server: 64 pushes picked by hand,
+  over HTTP and SSH and with each version, 48 pulls, and then random ones, with settings, tags, leases, histories that
+  change on both sides and files in the way. What was printed, the refs and logs on both sides, the settings, the index
+  and `FETCH_HEAD` were the same in the last 570 pushes, and in all but 2 of the last 518 pulls. Those two ended with
+  another status, which is mended.
+- The packs we make are at most 3% larger than git's, for this repository, Duckstruct's and one of 90,000 commits.
+- `pull` moves a branch on. If there are commits on both sides, it says what git says, and stops.
+
+Servers on this machine, and the repository of 90,000 commits unless it says otherwise:
+
+| Time, in seconds | git 2.43 | `dgit` |
+|---|---|---|
+| `push` of 100 commits, over HTTP | 0.14 | 0.16 |
+| `push` of 100 commits, over SSH | 0.28 | 0.37 |
+| `push` of 5,000 commits, over SSH | 0.79 | 1.21 |
+| `push` with nothing new, over SSH | 0.19 | 0.20 |
+| `push` of all of a clone of Duckstruct's repository, 10 MB, over HTTP | 1.00 | 1.04 |
+| `clone` of that, over SSH | 0.84 | 1.09 |
+| `pull` of 100 commits into 18,000 files, over SSH | 0.88 | 1.86 |
 
 ### 6. Merging
 
