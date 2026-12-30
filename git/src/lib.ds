@@ -73,6 +73,7 @@ use remote::address
 use remote::credential
 use remote::haves
 use remote::http
+use remote::netrc
 use remote::pkt
 use remote::protocol
 use rename

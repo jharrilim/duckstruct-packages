@@ -3,8 +3,8 @@
 A git that's written in Duckstruct: a library, `git`, and a program built on it. It reads and
 writes the same repositories as git does, byte for byte, and never runs the `git` command.
 
-This says what to build, in what order, and how we'll know it works. [Milestone 1](#1-read-any-repository)
-is done: see [the README](README.md) for what there is so far.
+This says what to build, in what order, and how we'll know it works. The first three
+[milestones](#milestones) are done: see [the README](README.md) for what there is so far.
 
 ## What it's for
 
@@ -13,17 +13,29 @@ is done: see [the README](README.md) for what there is so far.
   everyday part of git listed under [Milestones](#milestones). It has its own name so that it can be
   installed beside git, and be linked to `git` by anyone who trusts it to.
 
-The first real use is `ds` itself, which runs `git` to fetch dependencies. All it runs is:
+The first real use is `ds` itself, which runs `git` to fetch dependencies. It asks which commit to use, with one
+of these:
 
 ```
-git ls-remote <url> HEAD
+git ls-remote <url> HEAD                                  the default branch
+git ls-remote --tags <url>                                a `version`
+git ls-remote <url> refs/tags/<tag> refs/tags/<tag>^{}    a `tag`
+git ls-remote <url> refs/heads/<branch>                   a `branch`
+git ls-remote <url>                                       a `rev`, for which hash the repository uses
+git clone -q --bare <url> <folder>                        a `rev` that's only the start of an id
+git rev-parse --verify <rev>^{commit}                     and the same, in that folder
+```
+
+Then it gets that commit:
+
+```
 git init -q --object-format=sha256 <folder>
 git fetch -q --depth 1 <url> <commit>
 git -c advice.detachedHead=false checkout -q <commit>
 ```
 
-(Recorded from `ds add` and `ds update` of a dependency on its repository's default branch. One
-with a `version`, `tag` or `branch` may run others: record those too, in milestone 3.)
+If a server won't give a commit by its id, it fetches all of its branches and tags instead:
+`git fetch -q <url> +refs/heads/*:refs/remotes/origin/* +refs/tags/*:refs/tags/*`.
 
 ### Not planned
 
@@ -117,7 +129,9 @@ git/
     store/loose.ds
     store/pack.ds          packs and their indexes, reading
     store/delta.ds         applying (+ and making) deltas
-  + store/write_pack.ds    making a pack, and indexing one that arrived
+    store/entries.ds       what's in a pack, one after another
+    store/index_pack.ds    taking in a pack that arrived
+  + store/write_pack.ds    making a pack
     config.ds
     repository.ds          finding, checking and making repositories
     refs.ds                branches, tags, HEAD, packed-refs and reflogs
@@ -126,6 +140,7 @@ git/
     walk.ds                history: order, limits, merge bases
     history.ds             picking commits from a walk
     objects.ds             what commits need, for `rev-list --objects` and later for pushing
+    whole.ds               whether all that something leads to is here
     queue.ds               what a walk goes to next
     format.ds              commits as `git log` shows them
     date.ds, mailmap.ds, notes.ds
@@ -147,9 +162,15 @@ git/
     fixture.ds             repositories for the tests
   + diff.ds                trees against trees, and lines against lines
   + merge.ds
-  + remote.ds              clone, fetch and push
-  + remote/pkt.ds          the protocol's lines
-  + remote/http.ds
+    clone.ds
+    remote.ds              fetching (+ and pushing)
+    remote/address.ds      addresses, and the settings for them
+    remote/http.ds         asking a server
+    remote/credential.ds   names and passwords, with netrc.ds
+    remote/pkt.ds          the protocol's lines
+    remote/protocol.ds     what can be asked
+    remote/haves.ds        telling a server what's here
+    remote/served.ds       a server for the tests
   + remote/ssh.ds
   cli/
     duckstruct.toml        the program, `dgit`
@@ -159,6 +180,8 @@ git/
     src/asked.ds           which commits, as `log` and `rev-list` take them
     src/out.ds             output, gathered up
     src/paths.ds           paths as they're shown
+    src/ask.ds             asking whoever's at the terminal
+    src/heard.ds           what a server says while it works
     src/tracking.ds        how a branch stands next to the one it follows
     src/commands/*.ds      one for each command, with no git logic in them
 ```
@@ -232,6 +255,21 @@ the helper programs git uses, such as `git-credential-osxkeychain`.
 - **Commands:** `ls-remote`, `fetch`, `clone`
 - **Done when:** with `dgit` as the only `git` on `PATH` and an empty cache, `ds add` and `ds update` work
   on `vector-db`, and on a SHA-1 repository.
+- **Done.** They do, on `vector-db` (SHA-256) and on a package in Duckstruct's repository (SHA-1), from GitHub. So do
+  dependencies with a `version`, a `tag`, a `branch` and a `rev`, whole or short, from a server on this machine, and what
+  they leave in the cache is the same as with git. The rest was compared by doing the same with both programs, against one
+  server: 137 commands picked by hand, for each hash, and some 4,000 random ones, in histories that change in between.
+  The refs, the logs, `FETCH_HEAD`, where history stops and what's printed were the same, but for what the README
+  lists.
+- A connection that's cut, Ctrl-C and a wrong password leave nothing behind.
+
+| Time, in seconds | git 2.43 | `dgit` |
+|---|---|---|
+| `ls-remote`, from GitHub | 0.15 | 0.13 |
+| `ds add` of `vector-db`, from GitHub | 0.63 | 0.48 |
+| `ds add` of a package in Duckstruct's repository, from GitHub | 1.50 | 1.83 |
+| `clone` of Duckstruct's repository, 24,600 objects, from GitHub | 2.68 | 3.52 |
+| `clone --bare`, 450,000 objects, from this machine | 7.11 | 7.73 |
 
 ### 4. Everyday work
 

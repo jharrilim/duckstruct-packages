@@ -165,7 +165,9 @@ pub f fetch(
     Option::None => order.remote.prunes,
   }
   let gone = if prunes { pruned(repo, order, listing).await? } else { [] }
-  let ids = for one in all { one.theirs.id }
+  // As in git, how much history to have counts for the refs that have changed, or for all of them if none has.
+  let changed = for one in all where !is_there(repo, one).await? { one.theirs.id }
+  let ids = if changed.length() > 0 { changed } else { for one in all { one.theirs.id } }
   let first = if ids.length() > 0
     && (order.depth.length() > 0 || !whole::is_whole(repo, ids).await?) {
     get(repo, link, listing, ids, order.depth, follows, tell).await?
@@ -197,6 +199,16 @@ pub f fetch(
   release(first).await
   release(second).await
   Fetched { address: shown, refs: gone + done, repo: second.repo }
+}
+
+// Whether our ref leads to what theirs does already.
+f is_there(repo: Repo, one: Mapped): Task<Result<boolean, GitError>> = if one.ours == "" {
+  false
+} else {
+  match repo.refs.resolve(one.ours).await? {
+    Option::Some(own) => own.id == one.theirs.id,
+    Option::None => false,
+  }
 }
 
 // It's an error if one of `refs` is a branch that's checked out, here or in another working tree: what's there would seem
@@ -549,8 +561,6 @@ f distinct(all: [Mapped]): Result<[Mapped], GitError> {
 f pruned(repo: Repo, order: Order, listing: Listing): Task<Result<[Updated], GitError>> {
   let asked = if order.specs.length() > 0 { order.specs } else { order.remote.specs }
   let specs = for spec in asked where spec.to != "" { spec }
-  let none: Map<string, boolean> = [:]
-  let theirs = for one in listing.refs |none| |all| all.set(one.name, true)
   // The names there of what `name` is for here.
   let sources = f(name: string): [string] = (for spec in specs {
     match (Refspec { force: false, from: whole_name(spec.to), to: spec.from }).map(name) {
@@ -560,7 +570,8 @@ f pruned(repo: Repo, order: Order, listing: Listing): Task<Result<[Updated], Git
   }).flatten()
   let gone = for one in repo.refs.list().await?.refs where one.leads_to == "" {
     let all = sources(one.name)
-    if all.length() == 0 || all.any(f(name) = theirs.has(name) || is_excluded(order, name)) {
+    if all.length() == 0
+      || all.any(f(name) = named(listing, name) is Option::Some || is_excluded(order, name)) {
       []
     } else {
       [one]

@@ -1,0 +1,97 @@
+// Names and passwords in the file `~/.netrc`, which many programs read: `machine example.com login dot password quack`.
+use file
+use os
+use root::src::remote::credential::{ Login }
+use url::{ Url }
+
+struct Entry { machine: string, login: string, password: string }
+
+// Who to be at the server `to`, if the file says.
+pub f find(to: Url): Task<Option<Login>> = match os::env("HOME") {
+  Option::Some(home) => match file::read("${home}/.netrc").await {
+    Result::Ok(text) => found_in(text, to.host, to.user),
+    Result::Err(_) => Option::None,
+  },
+  Option::None => Option::None,
+}
+
+f found_in(text: string, host: string, user: string): Option<Login> {
+  // (`default` is for any server.)
+  let is_for = f(entry: Entry) =
+    (entry.machine == "" || entry.machine.to_lowercase() == host.to_lowercase())
+      && (user == "" || entry.login == user)
+      && entry.login != ""
+  match entries_in(text).find(is_for) {
+    Option::Some(entry) =>
+      Option::Some(Login { user: entry.login, password: entry.password, is_theirs: false }),
+    Option::None => Option::None,
+  }
+}
+
+// `key` is what the next word is for.
+struct Reading { all: [Entry], key: string, in_macro: boolean }
+
+f entries_in(text: string): [Entry] {
+  let none: [Entry] = []
+  let start = Reading { all: none, key: "", in_macro: false }
+  let done = for line in text.split("\n") |start| |reading| {
+    let line = line.trim()
+    if reading.in_macro {
+      // It goes on to an empty line.
+      Reading { ...reading, in_macro: line != "" }
+    } else if line.starts_with("#") {
+      reading
+    } else {
+      for word in line.words() |reading| |reading|
+        if reading.in_macro { reading } else { with_word(reading, word) }
+    }
+  }
+  done.all
+}
+
+f with_word(reading: Reading, word: string): Reading {
+  let own = if word.length() > 1 && word.starts_with("\"") && word.ends_with("\"") {
+    word.slice(1, word.length() - 1)
+  } else {
+    word
+  }
+  let done = Reading { ...reading, key: "" }
+  match reading.key {
+    "machine" => Reading {
+      ...done,
+      all: done.all.push(Entry { machine: own, login: "", password: "" }),
+    },
+    "login" => with_last(done, f(entry: Entry) = Entry { ...entry, login: own }),
+    "password" => with_last(done, f(entry: Entry) = Entry { ...entry, password: own }),
+    "" => match word {
+      "default" => Reading {
+        ...done,
+        all: done.all.push(Entry { machine: "", login: "", password: "" }),
+      },
+      "macdef" => Reading { ...done, in_macro: true },
+      _ => Reading { ...done, key: word },
+    },
+    _ => done,
+  }
+}
+
+f with_last(reading: Reading, change: f(Entry): Entry): Reading {
+  let count = reading.all.length()
+  if count == 0 {
+    reading
+  } else {
+    Reading { ...reading, all: reading.all.set(count - 1, change(reading.all[count - 1])) }
+  }
+}
+
+test "finds who to be" {
+  let text = "# mine\nmachine a.com login one password \"p1\"\nmachine b.com\n  login two\n  password p2\nmacdef init\nmachine c.com login no password no\n\nmachine B.com login three account x password p3\ndefault login any password p4\n"
+  let who = f(host: string, user: string): string = match found_in(text, host, user) {
+    Option::Some(login) => "${login.user}:${login.password}",
+    Option::None => "",
+  }
+  assert(who("a.com", "") == "one:p1" && who("b.com", "") == "two:p2")
+  assert(who("b.com", "three") == "three:p3" && who("c.com", "") == "any:p4")
+  assert(who("a.com", "two") == "")
+  assert(found_in("login x password y", "a.com", "") is Option::None)
+}

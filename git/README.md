@@ -3,12 +3,14 @@
 Git repositories for [Duckstruct](https://josephharrisonlim.com/duckstruct/): a library, and a
 program built on it, `dgit`. They're written in Duckstruct, and never run the `git` command.
 
-So far they read any repository, with SHA-1 or SHA-256 ids, keep files in it, and check them out. Fetching,
-everyday commits and the rest come next: see [the plan](PLAN.md).
+So far they read any repository, with SHA-1 or SHA-256 ids, keep files in it, check them out, and clone and fetch
+over HTTPS. That's all that `ds` needs of git to get its packages. Everyday commits, pushing and merging come next: see
+[the plan](PLAN.md).
 
 It's for native programs, so it needs a `ds` built with LLVM. It has to be from Duckstruct's `dev` branch, as
-what [duckstruct#317](https://github.com/jharrilim/duckstruct/pull/317) and
-[duckstruct#319](https://github.com/jharrilim/duckstruct/pull/319) changed isn't on `main` yet.
+what [duckstruct#317](https://github.com/jharrilim/duckstruct/pull/317),
+[duckstruct#319](https://github.com/jharrilim/duckstruct/pull/319) and
+[duckstruct#321](https://github.com/jharrilim/duckstruct/pull/321) changed isn't on `main` yet.
 
 ## Add it
 
@@ -41,6 +43,14 @@ let id = repo.commit_tree(repo.write_tree().await?, [head], "Feed the ducks\n").
 repo.checkout(id.hex()).await?
 ```
 
+To get a repository, and later what's new in it:
+
+```duckstruct nocheck
+let repo = Repository::clone("https://github.com/jharrilim/duckstruct.git", "duckstruct").await?
+let (repo, refs) = repo.fetch().await?
+for one in refs { print("${one.ours} is at ${one.to}") }
+```
+
 A `Repository` is a handle: what it gives is what's on disk at the time. Threads can share one.
 Paths, messages and files are `bytes`, as git doesn't say they're UTF-8.
 
@@ -57,6 +67,8 @@ is damaged, isn't supported or can't be read.
 | | |
 | `Repository::open(path)` | The one that the folder `path` is in |
 | `Repository::init(path, hash, branch, bare)` | A new one, or the one that's there |
+| `Repository::clone(address, path, bare, branch, depth)` | A new one with what another has |
+| `repo.fetch(from, specs, depth)` | Gets what another has and this one doesn't. Gives the repository as it is after, and what became of each ref |
 | `repo.resolve(name)` | The id that `main`, `HEAD~2`, `v1.0^{tree}` or `main:README.md` leads to |
 | `repo.find(name)` | The same, or `None` if there's nothing of that name |
 | `repo.short(id)` | The start of an id, enough to tell it from the others |
@@ -76,7 +88,9 @@ is damaged, isn't supported or can't be read.
 | `repo.commit_tree(tree, parents, message)` | Makes a commit of a tree. No branch changes |
 | `repo.checkout(name, forced)` | Goes to a branch or commit, unless that would lose something |
 
-`hash` is SHA-1, `branch` is `main` and `bare` is `false` unless said otherwise. `log` gives all of them
+`hash` is SHA-1, `branch` is `main` and `bare` is `false` unless said otherwise. `clone` takes the branch that the other
+one is on, and all of its history without a `depth`. `fetch` is from `origin`, and gets what the settings say, unless
+it's told what: `["main", "+side:theirs"]`. `log` gives all of them
 without `most`. `add` takes everything without `paths`. If `checkout` would lose what's been changed, it does
 nothing and gives a `GitError::WouldLose` with the paths. With `forced`, it loses it.
 
@@ -94,6 +108,9 @@ That makes `git/cli/output/llvm/dgit`. It takes git's own flags, and prints what
 | Command | Of git's flags, it has |
 |---|---|
 | `init` | `--bare`, `-b`, `--object-format`, `-q` |
+| `clone` | `--bare`, `-b`, `--depth`, `--[no-]single-branch`, `--no-tags`, `-n`, `-o`, `-q`, `--progress` |
+| `fetch` | What to fetch, `--all`, `-a`, `--depth`, `--deepen`, `--unshallow`, `-t`, `-n`, `-p`, `-f`, `-u`, `--dry-run`, `-q`, `-v` |
+| `ls-remote` | `--heads`, `--tags`, `--refs`, `--symref`, `--exit-code`, `--get-url`, `-q` |
 | `hash-object` | `-t`, `-w`, `--stdin`, `--no-filters` |
 | `cat-file` | `-t`, `-s`, `-e`, `-p`, and `--batch` and `--batch-check`, with formats |
 | `ls-tree` | What to list and how, but not `--format` |
@@ -112,17 +129,35 @@ That makes `git/cli/output/llvm/dgit`. It takes git's own flags, and prints what
 
 `dgit <command> --help` lists them.
 
+Passwords come from the helper programs that git's settings name (`credential.helper`), from `~/.netrc`, or from whoever's
+at the terminal, as with git.
+
+To have `ds` use it, link it as `git` in a folder that's first in `PATH`:
+
+```bash
+mkdir -p ~/dgit && ln -s "$PWD/output/llvm/dgit" ~/dgit/git
+```
+
+```bash
+PATH=~/dgit:$PATH ds update
+```
+
 ## What it doesn't do yet
 
 Each of these is an error that says so. None is ignored.
 
+- **Fetching** over SSH, from a folder, or from a server that doesn't know version 2 of git's protocol. (All the large
+  ones do.) Nor `--filter`, `--mirror`, `--reference` or `--recurse-submodules`.
+- **Certificates** that `http.sslCAInfo` and the like name, and `http.sslVerify=false`. If a connection fails, the
+  error names those that are set. Servers are always checked, by the system's certificates or those in the file that
+  `SSL_CERT_FILE` names.
 - **History:** of only some paths (`log <file>`), `--graph`, `--author`, `--grep` and patches.
 - **Formats:** `%G?`, `%w()`, `%<()` and `%(trailers)`, those for email, and output that isn't UTF-8.
 - **Notes** from more than one ref (`--notes=<ref>` and `notes.displayRef`).
 - **Names:** `main@{yesterday}`, `main@{push}`, and `:README`, which is in the index.
 - **Checking out** files by name, `-b`, `-m`, and making a branch from a remote's. Hooks aren't run.
 - **Files** with a filter, as Git LFS has, or in an encoding other than UTF-8 (`working-tree-encoding`).
-- **Submodules:** they're shown, added and left alone, but not checked out, moved or removed.
+- **Submodules:** they're shown, added and left alone, but not fetched, checked out, moved or removed.
 - **Large working trees:** sparse checkouts, and an index in more than one file or with folders in it.
 - **Status:** in its long form, during a rebase. `core.ignoreCase` only counts for ignored files.
 - **New repositories** from a template.
@@ -138,6 +173,13 @@ and says why:
 
 And in these:
 
+- `fetch --prune` with two names, such as `origin side main:mine`, can remove `mine` in git, and then fail to update it.
+  `dgit` only updates it.
+- `fetch --deepen` and `--unshallow` can take a branch that only moved on for one that was changed, in git, and refuse to
+  update it. `dgit` looks at the history as it is after.
+- `fetch` can miss a new tag of what it just got, in git, until the next time. `dgit` has it at once. And git's
+  `fetch --dry-run` can say twice that there's a new tag.
+- `fetch` never tidies up the repository after (`gc`), as there's no such command yet.
 - `add . ':!build'` is fine if `build` is ignored. Git 2.43 complains that it is.
 - `add ':(icase)a'` adds both `a` and `A`, and git only the first of them.
 - `checkout` goes on when a file is staged where the last commit had a folder. Git takes it for one that isn't in
@@ -162,5 +204,6 @@ And in these:
 ds test --workspace git
 ```
 
-Many compare with `git`, so they need it installed. Nothing else runs it. They were run on Linux
+Many compare with `git`, so they need it installed. Nothing else runs it. Fetching is tested
+against `git http-backend`, on this machine. They were run on Linux
 x86-64 with git 2.43. macOS and ARM haven't been tried.

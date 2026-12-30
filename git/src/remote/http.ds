@@ -2,6 +2,7 @@
 // has to be asking. After that, each request is a `POST`, and says all that the server needs to know.
 use base64
 use http::{ Client, Proxy, ResponseStream }
+use os
 use root::src::config
 use root::src::config::{ Config }
 use root::src::error::{ GitError, fail }
@@ -9,6 +10,7 @@ use root::src::oid::{ Hash }
 use root::src::remote::address
 use root::src::remote::credential
 use root::src::remote::credential::{ Login }
+use root::src::remote::netrc
 use root::src::remote::pkt
 use root::src::remote::pkt::{ Answer, Packet }
 use url
@@ -44,6 +46,7 @@ pub f open(
 ): Task<Result<Link, GitError>> {
   let address = address::rewritten(config, address)
   let whole = address::parsed(address)?
+  allowed(config, whole.scheme)?
   let to = Url {
     ...whole,
     path: if whole.path.ends_with("/") {
@@ -98,7 +101,7 @@ impl Link {
         request,
         content_type="application/x-${SERVICE}-request",
       ).await
-    let from = sent_by(sent, self.address)?
+    let from = sent_by(sent, self.address, self.config, self.to)?
     if from.status != 200 {
       let why = refusal(from).await
       from.close()
@@ -114,7 +117,14 @@ f value_of(abilities: [string], name: string): Option<string> =
     Option::None => Option::None,
   }
 
-struct Asking { config: Config, shown: string, to: Url, client: Client, login: Option<Login> }
+struct Asking {
+  config: Config,
+  shown: string,
+  to: Url,
+  client: Client,
+  login: Option<Login>,
+  has_file: boolean = true, // whether to look in `~/.netrc` yet
+}
 
 struct Asked { asking: Asking, answer: ResponseStream }
 
@@ -130,7 +140,7 @@ f asked(
     .with_header("accept", "*/*")
     .with_header("pragma", "no-cache")
     .open("GET", address_of(asking.to) + QUESTION).await
-  let from = sent_by(sent, asking.shown)?
+  let from = sent_by(sent, asking.shown, asking.config, asking.to)?
   let status = from.status
   if status == 200 {
     match asking.login {
@@ -156,21 +166,31 @@ f asked(
   } else if status == 401 {
     let challenges = from.header_values("www-authenticate")
     from.close()
+    let is_told = asking.to.user != "" && asking.to.password != ""
+    let in_file = if asking.has_file && !is_told {
+      netrc::find(asking.to).await
+    } else {
+      Option::None
+    }
     match asking.login {
-      Option::Some(login) => {
+      Option::Some(login) => if login.is_theirs || is_told {
         credential::tell(asking.config, asking.to, login, false).await?
         fail(GitError::Denied { url: asking.shown, what: "Authentication failed", why: "" })?
       },
       Option::None => false,
     }
-    let login = if asking.to.user != "" && asking.to.password != "" {
+    let login = if is_told {
       Login { user: asking.to.user, password: asking.to.password, is_theirs: false }
     } else {
-      credential::find(asking.config, asking.to, challenges, ask).await?
+      match in_file {
+        Option::Some(login) => login,
+        Option::None => credential::find(asking.config, asking.to, challenges, ask).await?,
+      }
     }
     let said = base64::encode("${login.user}:${login.password}".to_bytes())
     let client = asking.client.set_header("authorization", "Basic ${said}")
-    asked(Asking { ...asking, client, login: Option::Some(login) }, ask, redirects).await?
+    let next = Asking { ...asking, client, login: Option::Some(login), has_file: false }
+    asked(next, ask, redirects).await?
   } else {
     let why = refusal(from).await
     from.close()
@@ -212,6 +232,7 @@ f redirected(asking: Asking, from: ResponseStream): Result<Asking, GitError> {
     query: "",
     fragment: "",
   }
+  allowed(asking.config, to.scheme)?
   let is_same =
     to.scheme == asking.to.scheme
       && to.host == asking.to.host
@@ -226,6 +247,7 @@ f redirected(asking: Asking, from: ResponseStream): Result<Asking, GitError> {
       to,
       client: Client { ...client, proxy: asking.client.proxy },
       login: Option::None,
+      has_file: true,
     }
   }
 }
@@ -267,12 +289,59 @@ f client_for(config: Config, remote: string, to: Url): Result<Client, GitError> 
   }
 }
 
+// It's an error if the settings, or the environment, say not to use `scheme`.
+f allowed(config: Config, scheme: string): Result<boolean, GitError> {
+  let may = match os::env("GIT_ALLOW_PROTOCOL") {
+    Option::Some(names) => names.split(":").contains(scheme),
+    Option::None => {
+      let own = config.get("protocol.${scheme}.allow")
+      match if own is Option::Some { own } else { config.get("protocol.allow") } {
+        Option::Some(when) => match when.to_lowercase() {
+          "never" => false,
+          "user" => os::env("GIT_PROTOCOL_FROM_USER") != Option::Some("0"),
+          _ => true,
+        },
+        Option::None => true,
+      }
+    },
+  }
+  if !may { fail(GitError::Invalid { why: "transport '${scheme}' not allowed" })? }
+  true
+}
+
 f sent_by(
   sent: Result<ResponseStream, HttpError>,
   address: string,
+  config: Config,
+  to: Url,
 ): Result<ResponseStream, GitError> = match sent {
   Result::Ok(from) => from,
-  Result::Err(error) => Result::Err(GitError::Unreachable { url: address, why: error.message() })?,
+  Result::Err(error) => Result::Err(GitError::Unreachable {
+    url: address,
+    why: error.message() + if to.scheme == "https" { unused(config, to) } else { "" },
+  })?,
+}
+
+// Which settings may be why a server couldn't be trusted, or didn't trust us, as they aren't used here.
+f unused(config: Config, to: Url): string {
+  let own = for key in ["sslCAInfo", "sslCAPath", "sslVerify", "sslCert"] where address::setting(
+    config,
+    "http",
+    to,
+    key,
+  ) is Option::Some { "http.${key}" }
+  let more = for name in [
+    "GIT_SSL_CAINFO",
+    "GIT_SSL_CAPATH",
+    "GIT_SSL_NO_VERIFY",
+    "GIT_SSL_CERT",
+  ] where os::env(name) is Option::Some { name }
+  let all = own + more
+  if all.length() == 0 {
+    ""
+  } else {
+    " (${all.join(" and ")} can't be used here. To trust other certificates, have SSL_CERT_FILE name a file of them)"
+  }
 }
 
 // Why the server wouldn't. It can say so in plain text, which is often more use than the number.
@@ -374,6 +443,10 @@ test "says why it can't" {
           "/.git",
         ).await.contains("isn't a header"),
       )
+      let never = PLAIN.set("protocol.allow", Option::Some("never"))
+      assert(why(never, "/.git").await == "transport 'http' not allowed")
+      let own = never.set("protocol.http.allow", Option::Some("always"))
+      assert(why(own, "/.git").await == "")
       let away = PLAIN.set("http.proxy", Option::Some("127.0.0.1:1"))
       assert(why(away, "/.git").await.contains("127.0.0.1:1"))
     }

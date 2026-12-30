@@ -82,22 +82,14 @@ pub f run(
         remote: from,
         specs,
         excluded,
-        tags: if given.on("tags") {
-          Option::Some(Tags::All)
-        } else if given.on("no-tags") {
-          Option::Some(Tags::None)
-        } else {
-          Option::None
+        tags: match last_of(args, ("tags", "t"), ("no-tags", "n")) {
+          Option::Some(true) => Option::Some(Tags::All),
+          Option::Some(false) => Option::Some(Tags::None),
+          Option::None => Option::None,
         },
         depth,
         forced: given.on("force"),
-        prunes: if given.on("prune") {
-          Option::Some(true)
-        } else if given.on("no-prune") {
-          Option::Some(false)
-        } else {
-          Option::None
-        },
+        prunes: last_of(args, ("prune", "p"), ("no-prune", "")),
         only_tries: given.on("dry-run"),
         notes: !given.on("no-write-fetch-head"),
         adds: given.on("append") || i > 0,
@@ -112,6 +104,21 @@ pub f run(
     { repo: done.repo, status: if is_refused { 1 } else { s.status } }
   }
   ended.status
+}
+
+// Which of two flags that are each other's opposite was given last, each with its long and its short name. `None` is
+// neither.
+f last_of(args: [string], yes: (string, string), no: (string, string)): Option<boolean> {
+  let is_one = f(arg: string, (long, short): (string, string)) =
+    arg == "--" + long
+      || short != "" && arg.starts_with("-") && !arg.starts_with("--") && arg.contains(short)
+  for arg in args.take_while(f(arg) = arg != "--") |Option::None| |last| if is_one(arg, yes) {
+    Option::Some(true)
+  } else if is_one(arg, no) {
+    Option::Some(false)
+  } else {
+    last
+  }
 }
 
 // What to fetch: `tag` before a name is for a tag, to be the same here.
@@ -331,6 +338,12 @@ test "fetches what git does, and notes it as git does" {
       }
     }
   }
+}
+
+test "goes by the last of two opposite flags" {
+  let tags = f(args: string) = last_of(args.split(" "), ("tags", "t"), ("no-tags", "n"))
+  assert(tags("--no-tags -qt origin") == Option::Some(true) && tags("-t -n") == Option::Some(false))
+  assert(tags("origin --prune -- -t") is Option::None)
 }
 
 test "says it as git does" {
