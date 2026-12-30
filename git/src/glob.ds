@@ -8,7 +8,7 @@ enum Piece {
   Run, // `*`: any number, but no `/` if `paths`
   Across, // `**`: any number of anything
   Folders, // `**/`: nothing, or anything that ends in `/`
-  Never, // what's left of a `[` with no `]`, which nothing matches
+  Never, // a `[` with no `]`, or a `\` with nothing after it, which nothing matches
 }
 
 // A pattern that's been read. With `paths`, only `**` goes across a `/`.
@@ -19,8 +19,10 @@ pub f compile(pattern: bytes, paths: boolean = false, any_case: boolean = false)
   let length = pattern.length()
   let read = while s.at < length |{ at: 0i32, pieces: none }| |s| {
     let byte = pattern[s.at]
-    if byte == 92u8 && s.at + 1 < length {
-      { at: s.at + 2, pieces: s.pieces.push(Piece::One(pattern[s.at + 1])) }
+    if byte == 92u8 {
+      // (There's nothing for one at the end to be before, so then nothing matches.)
+      let piece = if s.at + 1 < length { Piece::One(pattern[s.at + 1]) } else { Piece::Never }
+      { at: s.at + 2, pieces: s.pieces.push(piece) }
     } else if byte == 63u8 {
       { at: s.at + 1, pieces: s.pieces.push(Piece::Any) }
     } else if byte == 91u8 {
@@ -157,6 +159,11 @@ f entered(glob: Glob, at: [boolean], i: i32): [boolean] {
     }
   }
 }
+
+// Whether these are the same but for which letters are capitals.
+pub f same_letters(one: bytes, other: bytes): boolean =
+  one.length() == other.length()
+    && for i in 0..one.length() |true| |same| same && lowered(one[i]) == lowered(other[i])
 
 f lowered(byte: u8): u8 = if byte >= 65u8 && byte <= 90u8 { byte + 32u8 } else { byte }
 

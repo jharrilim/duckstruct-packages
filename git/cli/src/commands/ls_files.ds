@@ -1,0 +1,180 @@
+use file
+use flags::{ FlagError, Flags }
+use git::error::{ GitError }
+use git::ignore
+use git::index
+use git::index::{ Entry, Index }
+use git::object
+use git::pathspec
+use git::pathspec::{ Pathspec }
+use git::repository::{ Repo }
+use git::text
+use git::untracked
+use git::untracked::{ Ignored, Look }
+use git::worktree
+use git::worktree::{ Current }
+use os
+use root::src::args::{ Usage }
+use root::src::out
+use root::src::out::{ Out }
+use root::src::paths
+use root::src::setup::{ Setup }
+
+pub f flags(): Flags =
+  Flags::new("dgit ls-files", "Lists the files in the index, or in the working tree.")
+    .switch("cached", "c", "Those in the index, which it does unless told otherwise")
+    .switch("deleted", "d", "Those that are gone from the working tree")
+    .switch("modified", "m", "Those that aren't as the index has them")
+    .switch("others", "o", "Those that aren't in the index")
+    .switch("ignored", "i", "Only those that are ignored, with -c or -o")
+    .switch("stage", "s", "Their modes, ids and stages too")
+    .switch("unmerged", "u", "Only those with conflicts, as -s shows them")
+    .switch("tags", "t", "What each is, as a letter")
+    .switch("assumed", "v", "The same, but small for those that are assumed not to change")
+    .switch("zero", "z", "End each with a 0 byte, not a line's end, and don't quote names")
+    .switch("directory", "", "With -o, a folder that has nothing in the index as one")
+    .switch("no-empty-directory", "", "With --directory, not those with nothing in them")
+    .many("exclude", "x", "Ignore what this pattern is for")
+    .switch("exclude-standard", "", "Ignore what `.gitignore` files say to")
+    .switch("error-unmatch", "", "It's an error if any of the paths is for nothing")
+    .switch("full-name", "", "Whole names, not from this folder")
+    .switch("deduplicate", "", "Each name once")
+    .optional("abbrev", "", "", "0", "Short ids, of at least this many digits")
+    .positional("paths", "Those to list")
+
+pub f run(
+  setup: Setup,
+  args: [string],
+): Task<Result<i32, GitError | FlagError | ProcessError | Usage>> {
+  let given = flags().parse(args)?
+  let repo = setup.open().await?
+  let (others, deleted, modified) = (given.on("others"), given.on("deleted"), given.on("modified"))
+  let (ignored, unmerged) = (given.on("ignored"), given.on("unmerged"))
+  let stage = given.on("stage") || unmerged
+  let cached = given.on("cached") || !(stage || deleted || others || modified)
+  let rules = (for text in given.all("exclude") {
+    ignore::read(text.to_bytes(), b"", any_case=repo.config.is_on("core.ignorecase", false))
+  }).flatten()
+  if ignored && !others && !cached && !stage {
+    Result::Err(GitError::Invalid { why: "ls-files -i must be used with either -o or -c" })?
+  }
+  if ignored && rules.length() == 0 && !given.on("exclude-standard") {
+    Result::Err(GitError::Invalid { why: "ls-files --ignored needs some exclude pattern" })?
+  }
+  let top = if others || deleted || modified || ignored {
+    paths::top(repo)?
+  } else {
+    match repo.work_tree { Option::Some(top) => top, Option::None => repo.folder }
+  }
+  let named = if given.rest().length() == 0 && repo.prefix != "" { ["."] } else { given.rest() }
+  let wanted = pathspec::read(named, repo.prefix, top)?
+  let index = index::open(repo.index, repo.hash).await?
+  let from = if given.on("full-name") { "" } else { repo.prefix }
+  let least = match given.get("abbrev").to_number() {
+    Option::Some(0) => repo.digits,
+    Option::Some(count) => count as i32,
+    Option::None => 0,
+  }
+  let zero = given.on("zero")
+  let has_tags = given.on("tags") || given.on("assumed")
+  let line = f(out: Out, tag: string, entry: Option<Entry>, path: bytes) {
+    let head = match entry {
+      Option::Some(entry) => if stage {
+        let id = if least > 0 { repo.store.short(entry.id, least).await? } else { entry.id.hex() }
+        "${object::octal(entry.mode).pad_start(6, "0")} ${id} ${entry.stage}\t"
+      } else {
+        ""
+      },
+      Option::None => "",
+    }
+    let is_assumed =
+      given.on("assumed")
+        && match entry { Option::Some(entry) => entry.assumed, Option::None => false }
+    let tag = if !has_tags { "" } else if is_assumed { tag.to_lowercase() + " " } else { tag + " " }
+    let name = if zero {
+      paths::relative(path, from.to_bytes()) + b"\0"
+    } else {
+      paths::shown(repo, path, from) + b"\n"
+    }
+    out.put((tag + head).to_bytes() + name)?
+  }
+
+  let look = Look {
+    paths: wanted,
+    folded: given.on("directory"),
+    no_empty: given.on("no-empty-directory"),
+    ignored: if ignored { Ignored::Only } else { Ignored::Hidden },
+    rules,
+    standard: given.on("exclude-standard"),
+  }
+  let found = if others {
+    let found = untracked::find(repo, top, index, look).await?
+    for folder in found.closed {
+      os::eprint("warning: could not open directory '${folder.to_text_lossy()}': Permission denied")
+    }
+    // (An ignored folder is listed whatever the paths are.)
+    for path in found.files where wanted.matches_either(path) { path }
+  } else {
+    []
+  }
+  let start = for path in found |out::NOTHING| |out| line(out, "?", Option::None, path).await?
+
+  let chosen = for entry in index.entries where wanted.matches(entry.path) { entry }
+  let chosen = if !ignored || !(cached || stage || deleted || modified) {
+    chosen
+  } else {
+    for entry in chosen where is_out(repo, top, look, entry.path).await? { entry }
+  }
+  let own = Index { ...index, entries: chosen }
+  let current: [Current] = if deleted || modified {
+    worktree::compare(repo, top, own).await?
+  } else {
+    []
+  }
+  // (Something else in its place, such as a folder, isn't what git calls deleted.)
+  let there = if deleted {
+    file::infos(for entry in chosen { worktree::place(top, entry.path) }, follow_links=false).await
+  } else {
+    []
+  }
+  let once = given.on("deduplicate") && !has_tags && !stage
+  let done = for i in 0..chosen.length() |{ out: start, last: b"" }| |s| {
+    let entry = chosen[i]
+    let its = if cached || stage && (!unmerged || entry.stage > 0) {
+      [if entry.stage > 0 { "M" } else if entry.skipped { "S" } else { "H" }]
+    } else {
+      []
+    }
+    let is_there = current.length() > 0 && !entry.skipped
+    let gone = if is_there && deleted && there[i] is Result::Err { ["R"] } else { [] }
+    let changed = if is_there && modified && !current[i].same { ["C"] } else { [] }
+    let tags = its + gone + changed
+    if tags.length() == 0 || once && s.last == entry.path {
+      s
+    } else {
+      let shown = for tag in if once { tags.slice(0, 1) } else { tags } |s.out| |out|
+        line(out, tag, Option::Some(entry), entry.path).await?
+      { out: shown, last: entry.path }
+    }
+  }
+  done.out.flush()?
+  if given.on("error-unmatch") {
+    let all = found + for entry in chosen { entry.path }
+    let unused = wanted.unused(all)
+    for item in unused {
+      os::eprint("error: pathspec '${item.given}' did not match any file(s) known to git")
+    }
+    if unused.length() > 0 { os::eprint("Did you forget to 'git add'?"); 1 } else { 0 }
+  } else {
+    0
+  }
+}
+
+// Whether the rules say to ignore the file `path`, although it's in the index.
+f is_out(repo: Repo, top: string, look: Look, path: bytes): Task<Result<boolean, GitError>> =
+  match ignore::verdict(look.rules, path, false) {
+    Option::Some(is_out) => is_out,
+    Option::None =>
+      index::folders_of(path).any(f(folder) = ignore::is_out(look.rules, folder, true))
+        || look.standard && ignore::is_ignored(repo, top, path, false).await?,
+  }

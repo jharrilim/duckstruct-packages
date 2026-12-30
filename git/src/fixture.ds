@@ -3,6 +3,7 @@ use file
 use file::{ TempFolder }
 use oid::{ Hash }
 use os
+use path
 
 pub struct Fixture { path: string, folder: TempFolder }
 
@@ -169,5 +170,72 @@ pub f tangled(count: i32, seed: i32): Task<Result<Fixture, GitFailed | ProcessEr
     { text: s.text + start + own + data("Commit ${i}") + chosen.text + "\n", dice }
   }
   made.git(["fast-import", "--quiet"], input=(input.text + "done\n").to_bytes()).await?
+  made
+}
+
+// One whose working tree isn't as its index has it: files changed, gone, new, ignored, and in place of a
+// folder or the other way round.
+pub f messy(hash: Hash): Task<Result<Fixture, GitFailed | ProcessError | FileError>> {
+  let made = empty(hash).await?
+  let write = f(name: string, content: string) {
+    let path = made.path + "/" + name
+    file::make_folder(path::parent(path)).await?
+    file::write(path, content).await?
+  }
+  for name in [
+    "same",
+    "changed",
+    "gone",
+    "src/a.ds",
+    "src/b.o",
+    "src/deep/c",
+    "folder/in",
+    "file",
+    "odd \u{e9}",
+  ] {
+    write(name, "${name}\n").await?
+  }
+  for name in ["moved", "docs/moved too"] {
+    write(name, "${name}\none\ntwo\nthree\nfour\nfive\n").await?
+  }
+  write(".gitignore", "*.o\nbuild/\n/only\n!keep.o\n").await?
+  write("src/.gitignore", "deep/*\n!deep/kept\n").await?
+  file::make_link("same", made.path + "/link").await?
+  made.git(["add", "--all", "--force"]).await?
+  made.git(["commit", "-q", "-m", "First"]).await?
+
+  write("changed", "other\n").await?
+  file::remove(made.path + "/gone").await?
+  file::remove_all(made.path + "/folder").await?
+  write("folder", "a file now\n").await?
+  file::remove(made.path + "/file").await?
+  write("file/in", "a folder now\n").await?
+  file::set_mode(made.path + "/src/a.ds", "755").await?
+  for name in [
+    "new",
+    "src/new",
+    "src/new.o",
+    "src/keep.o",
+    "src/deep/no",
+    "src/deep/kept",
+    "build/x",
+    "only",
+    "src/only",
+    "all/new/x",
+    "all/new/y.o",
+    "none/x.o",
+    "*star",
+  ] {
+    write(name, "${name}\n").await?
+  }
+  file::make_folder(made.path + "/empty/too").await?
+  write("staged", "staged\n").await?
+  write("staged and changed", "staged\n").await?
+  made.git(["add", "staged", "staged and changed"]).await?
+  write("staged and changed", "changed\n").await?
+  made.git(["mv", "moved", "src/moved"]).await?
+  made.git(["mv", "docs/moved too", "again"]).await?
+  write("again", "docs/moved too\none\ntwo\n3\nfour\nfive\nsix\n").await?
+  made.git(["add", "again"]).await?
   made
 }

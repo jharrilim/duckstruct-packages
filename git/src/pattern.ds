@@ -1,0 +1,57 @@
+// Patterns that say which files and folders a line is about, as `.gitignore` and `.gitattributes` have them.
+use glob
+use glob::{ Glob }
+use text
+
+pub struct Pattern {
+  shape: Shape,
+  base: bytes, // the folder it's for, and those in that: "" or `src/`, say
+  whole: boolean, // it's for the whole path from there, and not just for the name at its end
+  only_folders: boolean,
+}
+
+// Most patterns are a name, or `*.o`, which are quicker to look for than others.
+enum Shape { Same(bytes), Ends(bytes), Wild(Glob) }
+
+// `text` is all of the pattern. One that ends in `/` is for folders, and one with a `/` before that is for a
+// whole path.
+pub f compile(text: bytes, base: bytes, any_case: boolean = false): Pattern {
+  let only_folders = text.ends_with(b"/")
+  let text = if only_folders { text.slice(0, text.length() - 1) } else { text }
+  let whole = text::find(text, 47u8, 0) >= 0
+  let text = if text.starts_with(b"/") { text.slice(1) } else { text }
+  let is_plain = f(text: bytes) = !any_case && !text.to_array().any(is_special)
+  let shape = if is_plain(text) {
+    Shape::Same(text)
+  } else if !whole && text.starts_with(b"*") && is_plain(text.slice(1)) {
+    Shape::Ends(text.slice(1))
+  } else {
+    Shape::Wild(glob::compile(text, paths=true, any_case=any_case))
+  }
+  Pattern { shape, base, whole, only_folders }
+}
+
+// `*`, `?`, `[` or `\`.
+pub f is_special(byte: u8): boolean = byte == 42u8 || byte == 63u8 || byte == 91u8 || byte == 92u8
+
+impl Pattern {
+  // Whether it's for `path`, which is from the top of the working tree, and whose last part is `name`.
+  f matches(self, path: bytes, name: bytes, is_folder: boolean): boolean {
+    if self.only_folders && !is_folder || !path.starts_with(self.base) {
+      false
+    } else {
+      let own = if self.whole { path.slice(self.base.length()) } else { name }
+      match self.shape {
+        Shape::Same(text) => own == text,
+        Shape::Ends(text) => own.ends_with(text),
+        Shape::Wild(glob) => glob.matches(own),
+      }
+    }
+  }
+}
+
+// The last part of a path.
+pub f name_of(path: bytes): bytes {
+  let start = while i > 0 && path[i - 1] != 47u8 |path.length()| |i| i - 1
+  path.slice(start)
+}

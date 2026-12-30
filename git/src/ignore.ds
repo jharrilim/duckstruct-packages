@@ -1,0 +1,119 @@
+// Which files git takes no notice of, as `.gitignore` files say.
+use config::{ Config }
+use error::{ GitError, io_if_there }
+use file
+use file::{ FileKind }
+use index
+use os
+use pattern
+use pattern::{ Pattern }
+use repository::{ Repo }
+use text
+
+// One line of such a file. One that starts with `!` is for files that are to be shown after all.
+pub struct Rule { pattern: Pattern, shows: boolean }
+
+pub f read(data: bytes, base: bytes, any_case: boolean = false): [Rule] {
+  let data = if data.starts_with("\u{feff}".to_bytes()) { data.slice(3) } else { data }
+  let none: [Rule] = []
+  for line in text::lines(data) |none| |all| {
+    let line = trimmed(if line.ends_with(b"\r") { line.slice(0, line.length() - 1) } else { line })
+    let shows = line.starts_with(b"!")
+    let own = if shows { line.slice(1) } else { line }
+    if own.length() == 0 || line.starts_with(b"#") {
+      all
+    } else {
+      all.push(Rule { pattern: pattern::compile(own, base, any_case=any_case), shows })
+    }
+  }
+}
+
+// Without the spaces at the end, unless there's a `\` before them.
+f trimmed(line: bytes): bytes {
+  let length = line.length()
+  let read = while s.at < length |{ at: 0i32, end: 0i32 }| |s| {
+    let next = if line[s.at] == 92u8 && s.at + 1 < length { s.at + 2 } else { s.at + 1 }
+    { at: next, end: if line[s.at] == text::SPACE { s.end } else { next } }
+  }
+  line.slice(0, read.end)
+}
+
+// Whether `rules` say to ignore this, and `None` if they say nothing about it. The last that's for it
+// counts. They don't say so of what's in a folder that's ignored: see `is_ignored`.
+pub f verdict(rules: [Rule], path: bytes, is_folder: boolean): Option<boolean> {
+  let name = pattern::name_of(path)
+  let at = while i >= 0 && !rules[i].pattern.matches(path, name, is_folder) |rules.length() - 1| |i|
+    i - 1
+  if at < 0 { Option::None } else { Option::Some(!rules[at].shows) }
+}
+
+// The rules for all of a repository: the user's own, and then those in `.git/info/exclude`, which come
+// before them. What's in its `.gitignore` files comes before both: see `of_folder`.
+pub f standard(repo: Repo): Task<Result<[Rule], GitError>> {
+  let any_case = repo.config.is_on("core.ignorecase", false)
+  let own = match repo.config.get_path("core.excludesfile") {
+    Option::Some(path) => path,
+    Option::None => users_own("ignore"),
+  }
+  let none: [Rule] = []
+  let all = for path in [own, repo.folder + "/info/exclude"] |none| |all| match file::read_bytes(
+    path,
+  ).await {
+    Result::Ok(data) => all + read(data, b"", any_case=any_case),
+    // (Git does without one it can't read too.)
+    Result::Err(_) => all,
+  }
+  Result::Ok(all)
+}
+
+// Where one of the user's files for git is, when no setting says so.
+pub f users_own(name: string): string = match os::env("XDG_CONFIG_HOME") {
+  Option::Some(folder) => "${folder}/git/${name}",
+  Option::None => match os::home() {
+    Option::Some(home) => "${home}/.config/git/${name}",
+    Option::None => "",
+  },
+}
+
+// The rules in the folder `base` of the working tree `top`: "", or `src/`, say.
+pub f of_folder(top: string, base: bytes, any_case: boolean): Task<Result<[Rule], GitError>> {
+  let path = "${top}/".to_bytes() + base + b".gitignore"
+  // (Git doesn't follow a link there.)
+  match io_if_there(file::info(path, follow_links=false).await)? {
+    Option::Some(info) => if info.kind is FileKind::File {
+      match io_if_there(file::read_bytes(path).await)? {
+        Option::Some(data) => read(data, base, any_case=any_case),
+        Option::None => [],
+      }
+    } else {
+      []
+    },
+    Option::None => [],
+  }
+}
+
+// Whether git takes no notice of `path`, which is from the top of the working tree: if it, or a folder it's
+// in, is ignored.
+pub f is_ignored(
+  repo: Repo,
+  top: string,
+  path: bytes,
+  is_folder: boolean,
+): Task<Result<boolean, GitError>> {
+  let any_case = repo.config.is_on("core.ignorecase", false)
+  let start = {
+    rules: standard(repo).await? + of_folder(top, b"", any_case).await?,
+    ignored: false,
+  }
+  let inside = for folder in index::folders_of(path) |start| |s| if s.ignored {
+    s
+  } else if is_out(s.rules, folder, true) {
+    { ...s, ignored: true }
+  } else {
+    { ...s, rules: s.rules + of_folder(top, folder + b"/", any_case).await? }
+  }
+  inside.ignored || is_out(inside.rules, path, is_folder)
+}
+
+pub f is_out(rules: [Rule], path: bytes, is_folder: boolean): boolean =
+  match verdict(rules, path, is_folder) { Option::Some(is_out) => is_out, Option::None => false }

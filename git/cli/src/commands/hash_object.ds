@@ -1,11 +1,15 @@
 use file
 use flags::{ FlagError, Flags }
+use git::attributes
+use git::config::{ Config }
 use git::convert
 use git::error::{ GitError, io }
+use git::index
 use git::object
 use git::object::{ Kind }
 use git::oid::{ Hash }
 use git::repository::{ Repo }
+use git::worktree
 use os
 use root::src::out
 use root::src::setup::{ Setup }
@@ -38,14 +42,43 @@ pub f run(setup: Setup, args: [string]): Task<Result<i32, GitError | FlagError |
     out.line(one(repo, hash, kind, data, given.on("write")).await?)?
   let done = for name in given.rest() |start| |out| {
     let data = io(file::read_bytes(name).await)?
-    if kind is Kind::Blob && !given.on("no-filters") {
-      let config = match repo { Option::Some(repo) => repo.config, Option::None => own }
-      convert::check(config, repo, io(os::absolute(name))?, data).await?
+    let kept = if kind is Kind::Blob && !given.on("no-filters") {
+      converted(repo, own, io(os::absolute(name))?, data, given.on("write")).await?
+    } else {
+      data
     }
-    out.line(one(repo, hash, kind, data, given.on("write")).await?)?
+    out.line(one(repo, hash, kind, kept, given.on("write")).await?)?
   }
   done.flush()?
   0
+}
+
+// What git would keep of the file `path`, which is whole. It minds about the ends of its lines, and says so,
+// only when it's kept.
+f converted(
+  repo: Option<Repo>,
+  own: Config,
+  path: string,
+  data: bytes,
+  keep: boolean,
+): Task<Result<bytes, GitError>> {
+  let config = match repo { Option::Some(repo) => repo.config, Option::None => own }
+  let config = if keep { config } else { config.set("core.safecrlf", Option::Some("false")) }
+  let (name, attributes) = match repo {
+    Option::Some(repo) => match repo.work_tree {
+      Option::Some(top) => if path.starts_with(top + "/") {
+        let name = path.slice(top.length() + 1).to_bytes()
+        (name, attributes::read(repo, top, index::EMPTY, [worktree::folder_of(name)]).await?)
+      } else {
+        (path.to_bytes(), attributes::NONE)
+      },
+      Option::None => (path.to_bytes(), attributes::NONE),
+    },
+    Option::None => (path.to_bytes(), attributes::NONE),
+  }
+  let added = convert::to_git(convert::for_path(config, attributes, name), name, data)?
+  if added.warning != "" { os::eprint("warning: ${added.warning}") }
+  added.data
 }
 
 f one(

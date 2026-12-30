@@ -12,6 +12,8 @@ pub struct Setting { name: string, value: Option<string>, file: string = "" }
 
 pub struct Config { all: [Setting] }
 
+pub let NONE = Config { all: [] }
+
 // How deep files that include others may go.
 let MOST_INCLUDES = 10
 
@@ -165,6 +167,19 @@ impl Config {
   f get(self, name: string): Option<string> {
     let values = self.values(name)
     if values.length() == 0 { Option::None } else { Option::Some(values[values.length() - 1]) }
+  }
+
+  // The same, for one that's a path: `~` at its start is the user's own folder.
+  f get_path(self, name: string): Option<string> = match self.get(name) {
+    Option::Some(value) => if value.starts_with("~/") || value == "~" {
+      match os::home() {
+        Option::Some(home) => Option::Some(home + value.slice(1)),
+        Option::None => Option::None,
+      }
+    } else {
+      Option::Some(value)
+    },
+    Option::None => Option::None,
   }
 
   // Every value of it, in order.

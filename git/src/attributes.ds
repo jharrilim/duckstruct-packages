@@ -1,0 +1,228 @@
+// What `.gitattributes` files say of files, such as `*.ds text` or `*.png binary`.
+use error::{ GitError, io }
+use file
+use file::{ FileKind }
+use ignore
+use index
+use index::{ Index }
+use object::{ Kind }
+use pattern
+use pattern::{ Pattern }
+use repository::{ Repo }
+use text
+
+pub enum Value { On, Off, Text(string) }
+
+// One word of a line: `text`, `-text`, `eol=lf`, or `!text`, which is as if nothing was said.
+struct Word { name: string, value: Option<Value> }
+
+struct Line { pattern: Pattern, words: [Word] }
+
+pub struct Attributes {
+  first: [Line], // the system's and the user's own
+  folders: Map<bytes, [Line]>, // those in each folder of the working tree that has any
+  last: [Line], // the repository's own, in `info/attributes`
+  names: Map<string, [Word]>, // names that stand for several, such as `binary`
+}
+
+let BINARY = [
+  Word { name: "diff", value: Option::Some(Value::Off) },
+  Word { name: "merge", value: Option::Some(Value::Off) },
+  Word { name: "text", value: Option::Some(Value::Off) },
+]
+
+pub let NONE = Attributes { first: [], folders: [:], last: [], names: ["binary": BINARY] }
+
+// Those for the files in `folders`, each of which is "" or ends in `/`. A file's own `.gitattributes` are the
+// ones in the working tree, or else in the index. With `first_index`, it's the other way round, as when
+// checking files out.
+pub f read(
+  repo: Repo,
+  top: string,
+  index: Index,
+  folders: [bytes],
+  first_index: boolean = false,
+): Task<Result<Attributes, GitError>> {
+  let any_case = repo.config.is_on("core.ignorecase", false)
+  let own = match repo.config.get_path("core.attributesfile") {
+    Option::Some(path) => path,
+    Option::None => ignore::users_own("attributes"),
+  }
+  let start = NONE
+  let system = lines_in(start, whole_if_there("/etc/gitattributes".to_bytes()).await, b"", any_case)
+  let users = lines_in(system.all, whole_if_there(own.to_bytes()).await, b"", any_case)
+  let from = Attributes { ...users.all, first: system.lines + users.lines }
+  let inside = for folder in with_outer(folders) |from| |all| {
+    let path = folder + b".gitattributes"
+    let on_disk = if first_index && index.get(path) is Option::Some {
+      Option::None
+    } else {
+      whole_if_there("${top}/".to_bytes() + path).await
+    }
+    let data = match on_disk {
+      Option::Some(data) => Option::Some(data),
+      Option::None => match index.get(path) {
+        Option::Some(entry) => Option::Some(repo.store.read_kind(entry.id, Kind::Blob).await?),
+        Option::None => Option::None,
+      },
+    }
+    let read = lines_in(all, data, folder, any_case)
+    if read.lines.length() == 0 {
+      read.all
+    } else {
+      Attributes { ...read.all, folders: read.all.folders.set(folder, read.lines) }
+    }
+  }
+  let last = lines_in(
+    inside,
+    whole_if_there("${repo.folder}/info/attributes".to_bytes()).await,
+    b"",
+    any_case,
+  )
+  Attributes { ...last.all, last: last.lines }
+}
+
+// These folders and those they're in, each once, the outer ones first.
+f with_outer(folders: [bytes]): [bytes] {
+  let none: Map<bytes, boolean> = [b"": true]
+  let all = for folder in folders |none| |all| if all.has(folder) {
+    all
+  } else {
+    for outer in index::folders_of(folder) |all| |all| all.set(outer + b"/", true)
+  }
+  all.keys().sort()
+}
+
+// (Git doesn't follow a link there.)
+f whole_if_there(path: bytes): Task<Option<bytes>> = match file::info(
+  path,
+  follow_links=false,
+).await {
+  Result::Ok(info) => if info.kind is FileKind::File {
+    match file::read_bytes(path).await {
+      Result::Ok(data) => Option::Some(data),
+      Result::Err(_) => Option::None,
+    }
+  } else {
+    Option::None
+  },
+  Result::Err(_) => Option::None,
+}
+
+// Those that a file with `data` in it gives, at the top of the working tree.
+pub f for_all(data: bytes): Attributes {
+  let read = lines_in(NONE, Option::Some(data), b"", false)
+  Attributes { ...read.all, last: read.lines }
+}
+
+struct Read { all: Attributes, lines: [Line] }
+
+f lines_in(all: Attributes, data: Option<bytes>, base: bytes, any_case: boolean): Read {
+  let data = match data { Option::Some(data) => data, Option::None => b"" }
+  let data = if data.starts_with("\u{feff}".to_bytes()) { data.slice(3) } else { data }
+  for line in text::lines(data) |Read { all, lines: [] }| |s| {
+    let line = text::trimmed(line)
+    let (pattern, rest) = pattern_and_rest(line)
+    let words = words_in(rest)
+    match words {
+      Option::Some(words) => if line.starts_with(b"[attr]") {
+        // (Only those for the whole repository can say what a name stands for.)
+        if base.length() > 0 {
+          s
+        } else {
+          let name = pattern.slice(6).to_text_lossy()
+          Read { ...s, all: Attributes { ...s.all, names: s.all.names.set(name, words) } }
+        }
+      } else if pattern.length() == 0 || pattern[0] == 35u8 || pattern[0] == 33u8 {
+        // Empty, a comment, or a `!`, which means nothing here.
+        s
+      } else {
+        let own = Line { pattern: pattern::compile(pattern, base, any_case=any_case), words }
+        Read { ...s, lines: s.lines.push(own) }
+      },
+      Option::None => s,
+    }
+  }
+}
+
+f pattern_and_rest(line: bytes): (bytes, bytes) = match text::unquoted(line) {
+  Option::Some(read) => (read.0, line.slice(read.1)),
+  Option::None => {
+    let end = while i < line.length() && !text::is_space(line[i]) |0i32| |i| i + 1
+    (line.slice(0, end), line.slice(end))
+  },
+}
+
+// `None` if one of them can't be a name: git then takes no notice of the line.
+f words_in(rest: bytes): Option<[Word]> {
+  let words = for word in rest.to_text_lossy().words() {
+    let equals = word.index_of("=")
+    if word.starts_with("-") {
+      Word { name: word.slice(1), value: Option::Some(Value::Off) }
+    } else if word.starts_with("!") {
+      Word { name: word.slice(1), value: Option::None }
+    } else if equals >= 0 {
+      Word { name: word.slice(0, equals), value: Option::Some(Value::Text(word.slice(equals + 1))) }
+    } else {
+      Word { name: word, value: Option::Some(Value::On) }
+    }
+  }
+  if words.all(f(word) = is_name(word.name)) { Option::Some(words) } else { Option::None }
+}
+
+f is_name(name: string): boolean = name != "" && !name.starts_with("-") && name
+  .to_bytes()
+  .to_array()
+  .all(
+    f(byte) =
+      text::is_digit(byte)
+        || byte >= 65u8 && byte <= 90u8
+        || byte >= 97u8 && byte <= 122u8
+        || byte == 45u8
+        || byte == 46u8
+        || byte == 95u8,
+  )
+
+impl Attributes {
+  // All that's said of the file `path`. A name that nothing's said of isn't there, or is `None`.
+  f of(self, path: bytes): Map<string,Option<Value>> {
+    let name = pattern::name_of(path)
+    let none: Map<string,Option<Value>> = [:]
+    let apply = f(all: Map<string,Option<Value>>, lines: [Line]) =
+      for line in lines.reverse() where line.pattern.matches(path, name, false) |all| |all| {
+        said(self.names, line.words, all, 0)
+      }
+    // The last that's said counts, so this starts there, and keeps what it has.
+    let own = apply(none, self.last)
+    let inside = for folder in index::folders_of(path).reverse() |own| |all| {
+      match self.folders.get(folder + b"/") {
+        Option::Some(lines) => apply(all, lines),
+        Option::None => all,
+      }
+    }
+    let outer = match self.folders.get(b"") {
+      Option::Some(lines) => apply(inside, lines),
+      Option::None => inside,
+    }
+    apply(outer, self.first)
+  }
+}
+
+f said(
+  names: Map<string, [Word]>,
+  words: [Word],
+  all: Map<string,Option<Value>>,
+  depth: i32,
+): Map<string,Option<Value>> = for word in words.reverse() |all| |all| if all.has(word.name) {
+  all
+} else {
+  let own = all.set(word.name, word.value)
+  match names.get(word.name) {
+    Option::Some(others) => if word.value == Option::Some(Value::On) && depth < 20 {
+      said(names, others, own, depth + 1)
+    } else {
+      own
+    },
+    Option::None => own,
+  }
+}

@@ -85,6 +85,61 @@ f escaped(byte: u8): bytes = match byte {
   },
 }
 
+// With `new` for each `old`.
+pub f replaced(data: bytes, old: bytes, new: bytes): bytes {
+  let parts = data.split(old)
+  for i in 1..parts.length() |parts[0]| |out| out + new + parts[i]
+}
+
+// What's between the quotes that `text` starts with, as `quoted` writes it, and where it ends. `None` if it
+// doesn't start with one, or that has no end.
+pub f unquoted(text: bytes): Option<(bytes, i32)> = if !text.starts_with(b"\"") {
+  Option::None
+} else {
+  let length = text.length()
+  let read = while s.at < length && !s.done |{
+    at: 1i32,
+    out: b"",
+    done: false,
+    broken: false,
+  }| |s| {
+    let byte = text[s.at]
+    if byte == 34u8 {
+      { ...s, at: s.at + 1, done: true }
+    } else if byte != 92u8 {
+      { ...s, at: s.at + 1, out: s.out + [byte].to_bytes() }
+    } else {
+      let next = if s.at + 1 < length { text[s.at + 1] } else { 0u8 }
+      match meant_by(next) {
+        Option::Some(byte) => { ...s, at: s.at + 2, out: s.out + [byte].to_bytes() },
+        Option::None => match number_in(text.slice(s.at + 1, s.at + 4), 8i64) {
+          Option::Some(number) => if s.at + 4 <= length && number < 256i64 {
+            { ...s, at: s.at + 4, out: s.out + [number as u8].to_bytes() }
+          } else {
+            { ...s, done: true, broken: true }
+          },
+          Option::None => { ...s, done: true, broken: true },
+        },
+      }
+    }
+  }
+  if read.done && !read.broken { Option::Some((read.out, read.at)) } else { Option::None }
+}
+
+// What a letter after a `\` stands for.
+f meant_by(letter: u8): Option<u8> = match letter {
+  97u8 => Option::Some(7u8),
+  98u8 => Option::Some(8u8),
+  116u8 => Option::Some(9u8),
+  110u8 => Option::Some(10u8),
+  118u8 => Option::Some(11u8),
+  102u8 => Option::Some(12u8),
+  114u8 => Option::Some(13u8),
+  34u8 => Option::Some(34u8),
+  92u8 => Option::Some(92u8),
+  _ => Option::None,
+}
+
 // How many columns of a terminal `text` takes: two for each Chinese, Japanese or Korean character, or
 // emoji, and none for an accent that goes on the one before it.
 pub f columns(text: string): i32 = for char in text.chars() |0i32| |count| {
@@ -137,4 +192,18 @@ test "quotes only the paths that need it" {
   assert(quoted(b"caf\xc3\xa9", whole=true) == b"caf\xc3\xa9")
   assert(quoted(b"\xc3\xa9\t", whole=true) == b"\"\xc3\xa9\\t\"")
   assert(quoted(b"a\"b\\c\nd\x01") == b"\"a\\\"b\\\\c\\nd\\001\"")
+}
+
+test "reads the paths it quotes" {
+  let all = (for i in 1..256 { i as u8 }).to_bytes()
+  for path in [all, b"a\tb", b"\"\\\"", b"caf\xc3\xa9"] {
+    let shown = quoted(path)
+    assert(
+      unquoted(shown + b" text") == Option::Some((path, shown.length())),
+      shown.to_text_lossy(),
+    )
+  }
+  for text in [b"a", b"\"a", b"\"a\\", b"\"a\\q\"", b"\"\\77\"", b"\"\\400\"", b""] {
+    assert(unquoted(text) is Option::None, text.to_text_lossy())
+  }
 }

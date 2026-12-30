@@ -1,0 +1,304 @@
+// What's in the working tree but not in the index.
+use error::{ GitError }
+use file
+use file::{ FileKind }
+use ignore
+use ignore::{ Rule }
+use index
+use index::{ Index }
+use object
+use pathspec
+use pathspec::{ Match, Pathspec }
+use repository
+use repository::{ Repo }
+
+// What to do with files that are ignored: leave them out, list them too, or list them alone. `Matching`
+// lists them as the rules name them, not by a folder that holds nothing else.
+pub enum Ignored { Hidden, Shown, Matching, Only }
+
+pub struct Look {
+  paths: Pathspec = pathspec::ALL,
+  folded: boolean = true, // a folder with nothing in the index is listed as one, `src/`
+  no_empty: boolean = true, // with `folded`, one with no files in it isn't listed
+  ignored: Ignored = Ignored::Hidden,
+  rules: [Rule] = [], // these count over the repository's own
+  standard: boolean = true, // whether to go by the repository's own at all
+}
+
+pub struct Others {
+  files: [bytes], // those that aren't in the index, by path. Folders end in `/`
+  ignored: [bytes],
+  closed: [bytes], // the folders we couldn't look in
+}
+
+// What a file or folder turned out to be. The later ones count over the earlier ones for what they're in.
+let NOTHING = 0
+let OPENED = 1
+let IGNORED = 2
+let OTHER = 3
+
+struct Walk { repo: Repo, top: string, index: Index, look: Look, any_case: boolean }
+
+struct State { most: i32, found: Others }
+
+pub f find(repo: Repo, top: string, index: Index, look: Look): Task<Result<Others, GitError>> {
+  let walk = Walk { repo, top, index, look, any_case: repo.config.is_on("core.ignorecase", false) }
+  let rules = if look.standard { ignore::standard(repo).await? } else { [] }
+  let start = Others { files: [], ignored: [], closed: [] }
+  let all = folder(walk, b"", rules, false, false, start).await?.found
+  // (A file's name can be that of a folder that was there before, and the other way round.)
+  let is_new = f(path: bytes) = index.stages(without_slash(path)).length() == 0
+  let files = (for path in all.files where is_new(path) { path }).sort()
+  Others {
+    files: if look.ignored is Ignored::Hidden || look.ignored is Ignored::Only {
+      files
+    } else {
+      outermost(files)
+    },
+    ignored: (for path in all.ignored where is_new(path) { path }).sort(),
+    closed: all.closed.sort(),
+  }
+}
+
+pub f without_slash(path: bytes): bytes =
+  if path.ends_with(b"/") { path.slice(0, path.length() - 1) } else { path }
+
+// Without what's in a folder that's listed itself.
+f outermost(paths: [bytes]): [bytes] {
+  let none: [bytes] = []
+  for path in paths |none| |all| if all.length() > 0
+    && all[all.length() - 1].ends_with(b"/")
+    && path.starts_with(all[all.length() - 1]) {
+    all
+  } else {
+    all.push(path)
+  }
+}
+
+// Goes through the folder `base`, which is "" or ends in `/`. `rules` are those of the folders it's in, and
+// `is_out` is whether it's ignored. With `asking`, it's only to find out what the folder is.
+f folder(
+  walk: Walk,
+  base: bytes,
+  rules: [Rule],
+  is_out: boolean,
+  asking: boolean,
+  found: Others,
+): Task<Result<State, GitError>> {
+  let whole = "${walk.top}/".to_bytes() + base
+  match file::list_bytes(whole).await {
+    Result::Err(_) => State {
+      most: NOTHING,
+      found: Others { ...found, closed: found.closed.push(base) },
+    },
+    Result::Ok(names) => {
+      let own = if walk.look.standard && !is_out {
+        rules + ignore::of_folder(walk.top, base, walk.any_case).await?
+      } else {
+        rules
+      }
+      let names = for name in names where name != b".git" {
+        name
+      }
+      let infos = file::infos(for name in names { whole + name }, follow_links=false).await
+      for i in 0..names.length() |State { most: NOTHING, found }| |s| {
+        // (Once it's known what the folder is, there's no more to ask.)
+        if asking && (s.most == OTHER || is_out && s.most >= IGNORED) {
+          s
+        } else {
+          match infos[i] {
+            Result::Ok(info) =>
+              one(walk, base + names[i], info.kind, own, is_out, asking, s).await?,
+            Result::Err(_) => s,
+          }
+        }
+      }
+    },
+  }
+}
+
+f one(
+  walk: Walk,
+  path: bytes,
+  kind: FileKind,
+  rules: [Rule],
+  above_is_out: boolean,
+  asking: boolean,
+  s: State,
+): Task<Result<State, GitError>> {
+  let is_folder = kind is FileKind::Folder
+  let look = walk.look
+  let known = walk.index.stages(path)
+  // (There may be a folder now where it has a file. We don't look in a submodule.)
+  let is_known = known.length() > 0 && (!is_folder || known[0].mode == object::SUBMODULE)
+  let is_out = above_is_out || match ignore::verdict(look.rules, path, is_folder) {
+    Option::Some(is_out) => is_out,
+    Option::None => ignore::is_out(rules, path, is_folder),
+  }
+  if is_known {
+    s
+  } else if is_out && look.ignored is Ignored::Hidden {
+    State { ...s, most: larger(s.most, IGNORED) }
+  } else if is_folder {
+    inner(walk, path + b"/", rules, is_out, asking, s).await?
+  } else if (kind is FileKind::File || kind is FileKind::Link) && look.paths.matches(path) {
+    add(walk, path, if is_out { IGNORED } else { OTHER }, asking, s)
+  } else {
+    s
+  }
+}
+
+f larger(one: i32, other: i32): i32 = if one > other { one } else { other }
+
+// With `path` as what it is, unless we're only asking.
+f add(walk: Walk, path: bytes, what: i32, asking: boolean, s: State): State {
+  let found = if asking {
+    s.found
+  } else if what == IGNORED {
+    if walk.look.ignored is Ignored::Only {
+      Others { ...s.found, files: s.found.files.push(path) }
+    } else {
+      Others { ...s.found, ignored: s.found.ignored.push(path) }
+    }
+  } else if what == OTHER && !(walk.look.ignored is Ignored::Only) {
+    Others { ...s.found, files: s.found.files.push(path) }
+  } else {
+    s.found
+  }
+  State { most: larger(s.most, what), found }
+}
+
+// The folder `path`, which ends in `/`: whether to list it, what's in it, or neither.
+f inner(
+  walk: Walk,
+  path: bytes,
+  rules: [Rule],
+  is_out: boolean,
+  asking: boolean,
+  s: State,
+): Task<Result<State, GitError>> {
+  let look = walk.look
+  let name = without_slash(path)
+  let is_known = walk.index.has_folder(name)
+  let is_matching = look.ignored is Ignored::Matching
+  let is_hiding = look.folded && look.no_empty
+  let how = if look.paths.is_all() || is_out {
+    Match::Inside
+  } else {
+    look.paths.match_of(path, leads=true)
+  }
+  let is_asked = look.paths.is_all() || !(how is Match::Above)
+  // A repository of its own isn't looked in.
+  let is_nested =
+    !is_known
+      && !(how is Match::No)
+      && repository::is_nested("${walk.top}/".to_bytes() + name).await?
+  let may_open = !is_nested && !(how is Match::No)
+  if is_known || may_open && (!is_asked || !look.folded && !(is_out && is_matching)) {
+    let inside = folder(walk, path, rules, is_out, asking, s.found).await?
+    State { most: larger(larger(s.most, OPENED), inside.most), found: inside.found }
+  } else if how is Match::No || is_nested && how is Match::Above {
+    s
+  } else if is_nested {
+    add(walk, path, if is_out { IGNORED } else { OTHER }, asking, s)
+  } else if !look.folded {
+    add(walk, path, IGNORED, asking, s)
+  } else if is_out && (!is_hiding || is_matching) {
+    add(walk, path, IGNORED, asking, s)
+  } else if !is_out && !is_hiding && look.ignored is Ignored::Hidden {
+    add(walk, path, OTHER, asking, s)
+  } else {
+    // What's in it says what it is.
+    let is_showing = look.ignored is Ignored::Shown || is_matching
+    let start = Others { files: [], ignored: [], closed: s.found.closed }
+    let inside = folder(walk, path, rules, is_out, asking || is_hiding && !is_showing, start).await?
+    let what = if inside.most == IGNORED && is_matching {
+      NOTHING
+    } else if inside.most == NOTHING && !is_hiding {
+      if is_out { IGNORED } else { OTHER }
+    } else {
+      inside.most
+    }
+    // If all of it is ignored, that's said of the folder, and not of each.
+    let kept = if inside.most == IGNORED && !is_matching { [] } else { inside.found.ignored }
+    let files = if is_showing { [] } else { inside.found.files }
+    let found = if asking {
+      s.found
+    } else {
+      Others {
+        files: s.found.files + files,
+        ignored: s.found.ignored + kept,
+        closed: inside.found.closed,
+      }
+    }
+    // (One that only had others opened in it has nothing to list.)
+    add(walk, path, if what == OPENED { NOTHING } else { what }, asking, State { ...s, found })
+  }
+}
+
+use config
+use fixture
+use oid::{ Hash }
+use os
+
+test "lists what git does" {
+  with let made = fixture::messy(Hash::Sha256).await? {
+    let repo = repository::find(made.path, config::NONE).await?
+    let index = index::open(repo.index, repo.hash).await?
+    let from = f(folder: string, paths: [string], look: Look): Task<Result<string, GitError>> {
+      let wanted = pathspec::read(paths, folder, made.path)?
+      let found = find(repo, made.path, index, Look { ...look, paths: wanted }).await?
+      (for path in found.files where wanted.matches_either(path) {
+        path.to_text_lossy() + "\0"
+      }).join("")
+    }
+    let each = Look { folded: false }
+    let folders = Look { no_empty: false }
+    for paths in [
+      [],
+      ["src"],
+      ["*.o"],
+      ["src/n*", "new"],
+      [":!src"],
+      [":(icase)SRC/new"],
+      ["src/"],
+      [":(glob)*"],
+      ["none"],
+      [":(literal)*star"],
+    ] {
+      for { look, flags } in [
+        { look: each, flags: ["--exclude-standard"] },
+        { look: Look { ...each, standard: false }, flags: [] },
+        { look: Look { ...each, ignored: Ignored::Only }, flags: ["-i", "--exclude-standard"] },
+        { look: folders, flags: ["--directory", "--exclude-standard"] },
+        { look: Look {}, flags: ["--directory", "--no-empty-directory", "--exclude-standard"] },
+        {
+          look: Look { ...each, standard: false, rules: ignore::read(b"*\n!*.o", b"") },
+          flags: ["-x", "*", "-x", "!*.o"],
+        },
+      ] {
+        let its = made.git(["ls-files", "-o", "-z"] + flags + ["--"] + paths).await?
+        assert(from("", paths, look).await? == its, "${flags.join(" ")} ${paths.join(" ")}")
+      }
+    }
+    for path in [
+      "src/b.o",
+      "src/deep/no",
+      "src/deep/kept",
+      "only",
+      "src/only",
+      "build/x",
+      "build",
+      "src/keep.o",
+    ] {
+      let its = os::run(
+        "git",
+        ["check-ignore", "-q", "--no-index", path],
+        cwd=made.path,
+        env=fixture::ALWAYS,
+      ).await?
+      let ours = ignore::is_ignored(repo, made.path, path.to_bytes(), path == "build").await?
+      assert(ours == its.ok(), path)
+    }
+  }
+}

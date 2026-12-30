@@ -1,5 +1,6 @@
 // Finding things in trees, by their paths.
-use error::{ GitError }
+use error::{ GitError, fail }
+use index::{ Entry }
 use object
 use object::{ Kind, TreeEntry }
 use oid::{ Hash, Oid }
@@ -51,7 +52,71 @@ pub f list(
   }
 }
 
+// Writes the trees that hold `entries`, which are an index's, in its order, and gives the id of the top one.
+// It's an error if there are conflicts, or, with `whole`, if an object isn't there. Files that are only
+// promised are left out.
+pub f write(store: Store, entries: [Entry], whole: boolean = true): Task<Result<Oid, GitError>> {
+  let kept = for entry in entries where !entry.intended {
+    if entry.stage > 0 {
+      fail(GitError::Invalid { why: "${entry.path.to_text_lossy()}: unmerged (${entry.id})" })?
+    }
+    if whole && entry.mode != object::SUBMODULE && !store.has(entry.id).await? {
+      fail(GitError::NotFound {
+        what: "${object::octal(entry.mode)} ${entry.id}, which is `${entry.path.to_text_lossy()}`,",
+      })?
+    }
+    entry
+  }
+  written(store, kept, 0, 0).await?.id
+}
+
+// The tree of the entries from `from` on that start as that one does, up to `depth` bytes, and where they end.
+f written(
+  store: Store,
+  entries: [Entry],
+  from: i32,
+  depth: i32,
+): Task<Result<{ id: Oid, next: i32 }, GitError>> {
+  let none: [TreeEntry] = []
+  let folder = if from < entries.length() { entries[from].path.slice(0, depth) } else { b"" }
+  let read = while s.at < entries.length() && entries[s.at].path.starts_with(folder) |{
+    at: from,
+    all: none,
+  }| |s| {
+    let { path, mode, id } = entries[s.at]
+    let slash = text::find(path, 47u8, depth)
+    if slash < 0 {
+      { at: s.at + 1, all: s.all.push(TreeEntry { mode, name: path.slice(depth), id }) }
+    } else {
+      let inner = written(store, entries, s.at, slash + 1).await?
+      let name = path.slice(depth, slash)
+      { at: inner.next, all: s.all.push(TreeEntry { mode: object::FOLDER, name, id: inner.id }) }
+    }
+  }
+  { id: store.write(Kind::Tree, object::write_tree(read.all)).await?, next: read.at }
+}
+
+// The entries an index would have for the tree `id`, whose own path is `path`: "", or `src/`, say.
+pub f entries(store: Store, id: Oid, path: bytes = b""): Task<Result<[Entry], GitError>> {
+  let all = list(store, id, path, f(_) = true).await?
+  let files = for found in all where !found.entry.is_folder() {
+    Entry { path: found.path, mode: canonical(found.entry.mode), id: found.entry.id }
+  }
+  // (A tree has `a/` after `a.txt`, and an index the other way round.)
+  files.sort_by(f(entry) = entry.path)
+}
+
+// One of the modes that git writes now. Old trees have some others.
+f canonical(mode: i32): i32 = if mode & 0xf000 != 0x8000 {
+  mode
+} else if mode & 0x40 != 0 {
+  object::EXECUTABLE
+} else {
+  object::FILE
+}
+
 use fixture
+use index
 use store
 
 test "finds what's at a path, and lists what git does" {
@@ -75,5 +140,27 @@ test "finds what's at a path, and lists what git does" {
       assert(at(store, id, path).await? == Option::None)
     }
     assert(at(store, id, b"src/deep/").await? == at(store, id, b"src/deep").await?)
+  }
+}
+
+test "writes the trees git does" {
+  with let made = fixture::history(Hash::Sha1).await? {
+    let store = store::open(made.path + "/.git/objects", Hash::Sha1).await?
+    let all = index::open(made.path + "/.git/index", Hash::Sha1).await?.entries
+    let id = write(store, all).await?
+    assert(id.hex() == made.git(["rev-parse", "HEAD^{tree}"]).await?.trim())
+    let again = for entry in entries(store, id).await? { (entry.path, entry.mode, entry.id) }
+    assert(again == for entry in all { (entry.path, entry.mode, entry.id) })
+
+    // One that isn't there, one that's only promised, and a conflict.
+    let one = Entry { path: b"src/a", mode: object::FILE, id: Oid { raw: Hash::Sha1.of(b"") } }
+    assert(write(store, [one]).await is Result::Err)
+    assert(write(store, [Entry { ...one, stage: 2 }], whole=false).await is Result::Err)
+    let empty = write(store, [Entry { ...one, intended: true }]).await?
+    assert(
+      empty == write(store, []).await? && empty.hex() == "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+    )
+    let made_up = write(store, [one], whole=false).await?
+    assert(at(store, made_up, b"src/a").await? is Option::Some)
   }
 }

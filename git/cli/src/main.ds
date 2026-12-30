@@ -4,10 +4,12 @@ use commands::cat_file
 use commands::hash_object
 use commands::init
 use commands::log
+use commands::ls_files
 use commands::ls_tree
 use commands::rev_list
 use commands::rev_parse
 use commands::show_ref
+use commands::write_tree
 use flags::{ FlagError }
 use git::error::{ GitError, io }
 use os
@@ -22,6 +24,8 @@ Usage: dgit [-C <folder>] [-c <name>=<value>] [--git-dir=<folder>] [--work-tree=
   hash-object   Gives the id a file has as an object, and can keep it
   cat-file      Shows an object, or what it is
   ls-tree       Lists what's in a tree
+  ls-files      Lists the files in the index, or in the working tree
+  write-tree    Makes a tree of what's in the index
   show-ref      Lists refs, and what they lead to
   rev-parse     Gives the ids that revisions name, and says where things are
   rev-list      Lists the ids of commits
@@ -47,11 +51,13 @@ f run(
     "init" => init::run(setup, rest).await?,
     "hash-object" => hash_object::run(setup, rest).await?,
     "cat-file" => cat_file::run(setup, rest).await?,
+    "ls-files" => ls_files::run(setup, rest).await?,
     "ls-tree" => ls_tree::run(setup, rest).await?,
     "show-ref" => show_ref::run(setup, rest).await?,
     "rev-parse" => rev_parse::run(setup, rest).await?,
     "rev-list" => rev_list::run(setup, rest).await?,
     "log" => log::run(setup, rest).await?,
+    "write-tree" => write_tree::run(setup, rest).await?,
     _ => if first.starts_with("--git-dir=") {
       run(rest, Setup { ...setup, repository: first.slice(10) }).await?
     } else if first.starts_with("--work-tree=") {

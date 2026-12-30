@@ -17,6 +17,7 @@ use text
 
 pub struct Repo {
   folder: string, // `.git`, or the repository itself if it's bare
+  index: string, // the file with its index
   work_tree: Option<string>,
   prefix: string, // where in the working tree it was looked for from: "", or `src/`, say
   hash: Hash,
@@ -97,6 +98,38 @@ f kind_of(path: string): Task<Result<Option<FileKind>, GitError>> =
 f is_folder(path: string): Task<Result<boolean, GitError>> =
   kind_of(path).await? == Option::Some(FileKind::Folder)
 
+// Whether the folder `path` is the top of a working tree of its own, as a submodule's is.
+pub f is_nested(path: bytes): Task<Result<boolean, GitError>> {
+  let folder = folder_in(path.to_text_lossy()).await?
+  folder != "" && (is_repository(folder).await? || file::exists(folder + "/commondir").await)
+}
+
+// The repository of the working tree `path`: its `.git`, or where a file of that name says it is. It's "" if
+// there's no such thing.
+pub f folder_in(path: string): Task<Result<string, GitError>> {
+  let inside = path + "/.git"
+  match io_if_there(file::info(inside).await)? {
+    Option::Some(info) => match info.kind {
+      FileKind::Folder => inside,
+      FileKind::File => {
+        let content = io(file::read_bytes(inside).await)?.to_text_lossy()
+        if content.starts_with("gitdir: ") {
+          let other = content.slice(8).trim()
+          if other.starts_with("/") { other } else { path::normalize(path::join(path, other)) }
+        } else {
+          ""
+        }
+      },
+      _ => "",
+    },
+    Option::None => "",
+  }
+}
+
+// Which hash the repository in `folder` uses.
+pub f hash_of(folder: string): Task<Result<Hash, GitError>> =
+  checked(config::in_file(folder + "/config").await?)?
+
 // Whether this is what git takes for a repository.
 f is_repository(folder: string): Task<Result<boolean, GitError>> =
   is_folder(folder + "/objects").await?
@@ -128,6 +161,7 @@ pub f at(folder: string, work_tree: Option<string>, own: Config): Task<Result<Re
   let config = config::settled(own.with(its), around(folder, refs).await?).await?
   Repo {
     folder,
+    index: folder + "/index",
     work_tree: work_tree_of(folder, work_tree, its),
     prefix: "",
     hash,

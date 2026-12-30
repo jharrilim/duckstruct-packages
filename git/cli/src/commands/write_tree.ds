@@ -1,0 +1,34 @@
+use flags::{ FlagError, Flags }
+use git::error::{ GitError }
+use git::index
+use git::object::{ Kind }
+use git::revision
+use git::tree
+use root::src::setup::{ Setup }
+
+pub f flags(): Flags =
+  Flags::new("dgit write-tree", "Makes a tree of what's in the index, and gives its id.")
+    .switch("missing-ok", "", "Even if some of the objects in it aren't there")
+    .option("prefix", "", "", "Only the tree of this folder")
+
+pub f run(setup: Setup, args: [string]): Task<Result<i32, GitError | FlagError>> {
+  let given = flags().parse(args)?
+  let repo = setup.open().await?
+  let index = index::open(repo.index, repo.hash).await?
+  let id = tree::write(repo.store, index.entries, whole=!given.on("missing-ok")).await?
+  let prefix = given.get("prefix")
+  if prefix == "" {
+    print(id.hex())
+  } else {
+    match tree::at(repo.store, id, prefix.to_bytes()).await? {
+      Option::Some(entry) => if entry.is_folder() {
+        print(entry.id.hex())
+      } else {
+        Result::Err(GitError::Invalid { why: "git-write-tree: prefix ${prefix} not found" })?
+      },
+      Option::None =>
+        Result::Err(GitError::Invalid { why: "git-write-tree: prefix ${prefix} not found" })?,
+    }
+  }
+  0
+}

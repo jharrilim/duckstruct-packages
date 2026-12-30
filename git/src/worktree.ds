@@ -1,0 +1,282 @@
+// The working tree: which of its files are no longer as the index has them, and what git would keep of one.
+use attributes
+use attributes::{ Attributes }
+use convert
+use convert::{ Added }
+use error::{ GitError, io }
+use file
+use file::{ FileKind, Info }
+use index
+use index::{ Entry, Index, Seen }
+use object
+use object::{ Kind }
+use oid::{ Oid }
+use pattern
+use refs
+use refs::{ Ref }
+use repository
+use repository::{ Repo }
+
+// What there is where an entry's file should be.
+pub struct Current {
+  mode: i32, // as an entry would have it: 0 if there's no file
+  same: boolean, // whether it's what the entry says
+  seen: Option<Seen>, // what the entry should say it was like, if that's all that's different
+}
+
+let AS_IT_WAS = Option::None
+
+// How far to go by what the system says of a file: see `core.fileMode`, `core.symlinks`,
+// `core.trustctime` and `core.checkStat`.
+struct Trust { modes: boolean, links: boolean, changed: boolean, all: boolean }
+
+f trust(repo: Repo): Trust {
+  let config = repo.config
+  Trust {
+    modes: config.is_on("core.filemode", true),
+    links: config.is_on("core.symlinks", true),
+    changed: config.is_on("core.trustctime", true),
+    all: match config.get("core.checkstat") {
+      Option::Some(value) => value.to_lowercase() != "minimal",
+      Option::None => true,
+    },
+  }
+}
+
+pub f place(top: string, path: bytes): bytes =
+  (if top.ends_with("/") { top } else { top + "/" }).to_bytes() + path
+
+// The folder that `path` is in: "", or one that ends in `/`.
+pub f folder_of(path: bytes): bytes = path.slice(0, path.length() - pattern::name_of(path).length())
+
+// What there is for each of the index's entries, in order.
+pub f compare(repo: Repo, top: string, index: Index): Task<Result<[Current], GitError>> {
+  let trust = trust(repo)
+  let entries = index.entries
+  let infos = infos_of(top, for entry in entries { entry.path }).await
+  let quick = for i in 0..entries.length() { at_a_glance(trust, index, entries[i], infos[i]) }
+  // What's left are the files that have to be read.
+  let folders: Map<bytes, boolean> = [:]
+  let folders = for i in 0..entries.length() where (quick[i] is Option::None) |folders| |all|
+    all.set(folder_of(entries[i].path), true)
+  let attributes = if folders.length() == 0 {
+    attributes::NONE
+  } else {
+    attributes::read(repo, top, index, folders.keys()).await?
+  }
+  for i in 0..entries.length() {
+    match quick[i] {
+      Option::Some(current) => current,
+      Option::None => match infos[i] {
+        Option::Some(info) =>
+          read_one(repo, top, trust, index, attributes, entries[i], info).await?,
+        Option::None => Current { mode: 0, same: false, seen: AS_IT_WAS },
+      },
+    }
+  }
+}
+
+// What's at each of `paths`, unless that's nothing, or it's reached through a link.
+pub f infos_of(top: string, paths: [bytes]): Task<[Option<Info>]> {
+  let none: Map<bytes, boolean> = [:]
+  let parents = for path in paths |none| |all| {
+    let folder = folder_of(path)
+    if folder.length() == 0 || all.has(folder) {
+      all
+    } else {
+      for outer in index::folders_of(path) |all| |all| all.set(outer + b"/", true)
+    }
+  }
+  let folders = parents.keys().sort()
+  let their = file::infos(
+    for folder in folders { place(top, folder.slice(0, folder.length() - 1)) },
+    follow_links=false,
+  ).await
+  let real: Map<bytes, boolean> = [b"": true]
+  let real = for i in 0..folders.length() |real| |all| {
+    let outer = folder_of(folders[i].slice(0, folders[i].length() - 1))
+    let is_real = all.has(outer) && match their[i] {
+      Result::Ok(info) => info.kind is FileKind::Folder,
+      Result::Err(_) => false,
+    }
+    if is_real { all.set(folders[i], true) } else { all }
+  }
+  let infos = file::infos(for path in paths { place(top, path) }, follow_links=false).await
+  for i in 0..paths.length() {
+    match infos[i] {
+      Result::Ok(info) => if real.has(folder_of(paths[i])) {
+        Option::Some(info)
+      } else {
+        Option::None
+      },
+      Result::Err(_) => Option::None,
+    }
+  }
+}
+
+// The mode that a file has in the index: `old` is what it had, or 0.
+f mode_of(trust: Trust, info: Info, old: i32): i32 = match info.kind {
+  FileKind::Link => object::LINK,
+  FileKind::Folder => object::SUBMODULE,
+  FileKind::File => if old == object::LINK && !trust.links {
+    old
+  } else if !trust.modes {
+    if old == object::EXECUTABLE { old } else { object::FILE }
+  } else if is_executable(info.mode) {
+    object::EXECUTABLE
+  } else {
+    object::FILE
+  },
+  FileKind::Other => 0,
+}
+
+// Whether its owner may run a file with this mode, such as "755".
+f is_executable(mode: string): boolean = match mode.slice(mode.length() - 3, mode.length() - 2) {
+  "1" | "3" | "5" | "7" => true,
+  _ => false,
+}
+
+// What can be said without reading the file: `None` if that's nothing.
+f at_a_glance(trust: Trust, index: Index, entry: Entry, info: Option<Info>): Option<Current> =
+  if entry.assumed || entry.skipped {
+    Option::Some(Current { mode: entry.mode, same: true, seen: AS_IT_WAS })
+  } else {
+    match info {
+      Option::None => Option::Some(Current { mode: 0, same: false, seen: AS_IT_WAS }),
+      Option::Some(info) => {
+        let mode = mode_of(trust, info, entry.mode)
+        if mode == object::SUBMODULE {
+          Option::None
+        } else if mode != entry.mode || entry.intended {
+          Option::Some(Current { mode, same: false, seen: AS_IT_WAS })
+        } else {
+          let now = index::seen(info)
+          if entry.seen.size != 0u32 && entry.seen.size != now.size {
+            // (Git goes by this even if the ends of its lines are all that's different.)
+            Option::Some(Current { mode, same: false, seen: AS_IT_WAS })
+          } else if is_unchanged(trust, entry.seen, now) && !is_too_new(index, entry.seen) {
+            Option::Some(Current { mode, same: true, seen: AS_IT_WAS })
+          } else {
+            Option::None
+          }
+        }
+      },
+    }
+  }
+
+f is_unchanged(trust: Trust, old: Seen, now: Seen): boolean {
+  // Some programs write no nanoseconds.
+  let is_same = f(old: (u32, u32), now: (u32, u32)) =
+    old.0 == now.0 && (old.1 == now.1 || old.1 == 0u32 || !trust.all)
+  old.size == now.size
+    && is_same(old.modified, now.modified)
+    && (
+      !trust.all
+        || old.inode == now.inode
+          && old.user == now.user
+          && old.group == now.group
+          && (!trust.changed || is_same(old.changed, now.changed))
+    )
+}
+
+// Whether the file was written so shortly before the index was that it could have been written again since
+// with nothing to show for it.
+f is_too_new(index: Index, seen: Seen): boolean {
+  let (seconds, nanoseconds) = seen.modified
+  if nanoseconds == 0u32 {
+    (seconds as i64) >= index.written / 1000000000i64
+  } else {
+    (seconds as i64) * 1000000000i64 + (nanoseconds as i64) >= index.written
+  }
+}
+
+f read_one(
+  repo: Repo,
+  top: string,
+  trust: Trust,
+  index: Index,
+  attributes: Attributes,
+  entry: Entry,
+  info: Info,
+): Task<Result<Current, GitError>> {
+  let mode = mode_of(trust, info, entry.mode)
+  if mode == object::SUBMODULE {
+    let id = submodule_head(top, entry.path).await?
+    match id {
+      Option::Some(id) =>
+        Current { mode, same: entry.mode == mode && entry.id == id, seen: AS_IT_WAS },
+      // One that isn't checked out is an empty folder. For anything else, there's no file.
+      Option::None => if entry.mode == mode {
+        Current { mode, same: true, seen: AS_IT_WAS }
+      } else {
+        Current { mode: 0, same: false, seen: AS_IT_WAS }
+      },
+    }
+  } else {
+    let data = content(repo, top, index, attributes, entry.path, info).await?.data
+    let same = object::id_of(repo.hash, Kind::Blob, data) == entry.id
+    let now = index::seen(info)
+    Current {
+      mode,
+      same,
+      seen: if same && now != entry.seen { Option::Some(now) } else { AS_IT_WAS },
+    }
+  }
+}
+
+// The commit that's checked out in the repository in the folder `path`, if there's one there.
+pub f submodule_head(top: string, path: bytes): Task<Result<Option<Oid>, GitError>> {
+  let whole = place(top, path)
+  if !repository::is_nested(whole).await? {
+    Option::None
+  } else {
+    let folder = repository::folder_in(whole.to_text_lossy()).await?
+    let hash = repository::hash_of(folder).await?
+    match refs::open(folder, hash).resolve("HEAD").await? {
+      Option::Some(head) => Option::Some(head.id),
+      Option::None => Option::None,
+    }
+  }
+}
+
+// What git would keep of the file `path`, or of the link there. `attributes` have to be those for its folder.
+pub f content(
+  repo: Repo,
+  top: string,
+  index: Index,
+  attributes: Attributes,
+  path: bytes,
+  info: Info,
+): Task<Result<Added, GitError>> {
+  let whole = place(top, path)
+  if info.kind is FileKind::Link {
+    Added { data: io(file::read_link_bytes(whole).await)?, warning: "" }
+  } else {
+    let data = io(file::read_bytes(whole).await)?
+    let change = convert::for_path(repo.config, attributes, path)
+    let indexed = if !data.contains(b"\r\n") {
+      Option::None
+    } else {
+      match index.get(path) {
+        Option::Some(entry) => if entry.mode == object::SUBMODULE || entry.mode == object::LINK {
+          Option::None
+        } else {
+          Option::Some(repo.store.read_kind(entry.id, Kind::Blob).await?)
+        },
+        Option::None => Option::None,
+      }
+    }
+    convert::to_git(change, path, data, indexed=indexed)?
+  }
+}
+
+// The index with what files were like now, for those that are still as it says.
+pub f refreshed(index: Index, current: [Current]): Index {
+  let entries = for i in 0..index.entries.length() {
+    match current[i].seen {
+      Option::Some(seen) => Entry { ...index.entries[i], seen },
+      Option::None => index.entries[i],
+    }
+  }
+  Index { ...index, entries }
+}
