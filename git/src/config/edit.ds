@@ -271,6 +271,21 @@ pub f in_file(
   }).await?
 }
 
+// Sets `name` to each of `values` in the file at `path`, in place of all it had.
+pub f set_all(path: string, name: string, values: [string]): Task<Result<boolean, GitError>> =
+  in_file(path, f(data: bytes): Result<Option<bytes>, GitError> {
+    let start = match changed(data, path, name, Change::UnsetAll)? {
+      Outcome::Done { data } => data,
+      _ => data,
+    }
+    let first = if values.length() == 1 { data } else { start }
+    let done = for value in values |first| |data| {
+      let change = if values.length() == 1 { Change::SetAll(value) } else { Change::Add(value) }
+      match changed(data, path, name, change)? { Outcome::Done { data } => data, _ => data }
+    }
+    Option::Some(done)
+  }).await?
+
 // Sets `name` to `value` in the file at `path`, in place of all it had, or takes it out if that's `None`.
 pub f set(path: string, name: string, value: Option<string>): Task<Result<boolean, GitError>> =
   in_file(path, f(data: bytes): Result<Option<bytes>, GitError> {

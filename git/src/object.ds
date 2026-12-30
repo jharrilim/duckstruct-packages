@@ -284,6 +284,14 @@ impl Commit {
 }
 
 f subject_and_body(message: bytes): { subject: bytes, body: bytes } {
+  let { subject, body } = parts_of(message)
+  { subject, body: message.slice(body) }
+}
+
+// The first paragraph of `message` on one line, where that starts, and where the rest does.
+pub struct Said { subject: bytes, start: i32, body: i32 }
+
+pub f parts_of(message: bytes): Said {
   let length = message.length()
   let start = skip_blank(message, 0)
   let read = while s.at < length |{ at: start, subject: b"" }| |s| {
@@ -299,7 +307,7 @@ f subject_and_body(message: bytes): { subject: bytes, body: bytes } {
       }
     }
   }
-  { subject: read.subject, body: message.slice(skip_blank(message, read.at)) }
+  Said { subject: read.subject, start, body: skip_blank(message, read.at) }
 }
 
 // Where the first line that isn't blank starts, from the one at `at` on.

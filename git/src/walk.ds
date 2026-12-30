@@ -434,6 +434,19 @@ pub f merge_bases(source: Source, one: Oid, many: [Oid]): Task<Result<[Oid], Git
     }
   }
 
+// How many commits `one` leads to that `other` doesn't, and the other way round.
+pub f apart(source: Source, one: Oid, other: Oid): Task<Result<(i32, i32), GitError>> = if one
+  == other {
+  (0, 0)
+} else {
+  let { paint } = painted(source, one, [other]).await?
+  for { value } in paint |(0i32, 0i32)| |s| match value & (ONE | MANY) {
+    1i32 => (s.0 + 1, s.1),
+    2i32 => (s.0, s.1 + 1),
+    _ => s,
+  }
+}
+
 // Whether the commit `id` is before `other`, or is it.
 pub f is_ancestor(source: Source, id: Oid, other: Oid): Task<Result<boolean, GitError>> =
   id == other || is_painted(painted(source, id, [other]).await?, id, MANY)

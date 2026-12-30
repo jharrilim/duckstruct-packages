@@ -168,8 +168,9 @@ impl Refs {
     }
     let path = "${self.folder}/${name}"
     match in_the_way(self, name).await? {
-      Option::Some(other) =>
-        Result::Err(GitError::Invalid { why: "'${other}' exists; cannot create '${name}'" })?,
+      Option::Some(other) => Result::Err(GitError::Invalid {
+        why: "cannot lock ref '${name}': '${other}' exists; cannot create '${name}'",
+      })?,
       Option::None => {},
     }
     // (Where refs have been in a folder of that name, it may be there still.)
@@ -194,6 +195,72 @@ impl Refs {
       }
       old == to || lock.replace("${to}\n".to_bytes()).await?
     }).await?
+  }
+
+  // Has `HEAD`, which is on the branch `old`, be on `new`, as that's what `old` is called now. `head` is the commit it's
+  // on, if there's one: `HEAD`'s log has it leave the one, and come to the other.
+  f lead(
+    self,
+    new: string,
+    old: string,
+    head: Option<Ref>,
+    note: Note,
+  ): Task<Result<boolean, GitError>> =
+    fs::locked(self.folder + "/HEAD", f(lock: Lock): Task<Result<boolean, GitError>> {
+      match head {
+        Option::Some(head) => {
+          let zero = self.hash.zero()
+          keep(self, "HEAD", head.id, zero, note).await?
+          keep(self, "HEAD", if new == old { head.id } else { zero }, head.id, note).await?
+        },
+        Option::None => false,
+      }
+      lock.replace("ref: ${new}\n".to_bytes()).await?
+    }).await?
+
+  // Calls the ref `old`, which leads to an object, `new` instead, with its log. If there's one of that name already,
+  // it's gone. With `copies`, `old` stays, too.
+  f rename(
+    self,
+    old: string,
+    new: string,
+    note: Note,
+    copies: boolean = false,
+  ): Task<Result<boolean, GitError>> {
+    let id = match self.read(old).await? {
+      Option::Some(Target::Id(id)) => id,
+      Option::Some(Target::Name(other)) => Result::Err(GitError::Unsupported {
+        what: "renaming `${old}`, which leads to ${other},",
+      })?,
+      Option::None => Result::Err(GitError::NotFound { what: "the ref ${old}" })?,
+    }
+    let log = io_if_there(file::read_bytes("${self.folder}/logs/${old}").await)?
+    if new != old {
+      let is_there = self.read(new).await? is Option::Some
+      let other = in_the_way(self, new).await?
+      match other {
+        Option::Some(other) => if copies || other != old {
+          Result::Err(GitError::Invalid { why: "'${other}' exists; cannot create '${new}'" })?
+        },
+        Option::None => {},
+      }
+      self.remove((if is_there { [new] } else { [] }) + (if copies { [] } else { [old] })).await?
+    }
+    if new != old {
+      let path = "${self.folder}/${new}"
+      io(file::make_folder(path::parent(path)).await)?
+      fs::locked(path, f(lock: Lock) = lock.replace("${id}\n".to_bytes())).await?
+    }
+    let own = match log {
+      Option::Some(log) => log,
+      Option::None => b"",
+    }
+    if log is Option::Some || note.begins {
+      let path = "${self.folder}/logs/${new}"
+      io(file::make_folder(path::parent(path)).await)?
+      io(file::write_bytes(path, own + line_for(id, id, note)).await)?
+    }
+    true
   }
 
   // Takes the refs `names` away, and their logs.
@@ -276,15 +343,19 @@ pub f is_logged(config: Config, name: string): boolean = if config.get("core.log
     )
 }
 
+// (It's one line, whatever's in it.)
+f line_for(from: Oid, to: Oid, note: Note): bytes {
+  let why = note.why.words().join(" ")
+  "${from} ${to} ".to_bytes() + object::write_person(note.by) + "\t${why}\n".to_bytes()
+}
+
 // Adds a line to the log of `name`.
 f keep(refs: Refs, name: string, from: Oid, to: Oid, note: Note): Task<Result<boolean, GitError>> {
   let path = "${refs.folder}/logs/${name}"
   if !note.begins && !file::exists(path).await {
     false
   } else {
-    // (It's one line, whatever's in it.)
-    let why = note.why.words().join(" ")
-    let line = "${from} ${to} ".to_bytes() + object::write_person(note.by) + "\t${why}\n".to_bytes()
+    let line = line_for(from, to, note)
     io(file::make_folder(path::parent(path)).await)?
     with let log = io(file::open(path, OpenMode::Append).await)? { io(log.write(line).await)? }
     true

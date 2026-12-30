@@ -1,6 +1,7 @@
 // The program `dgit`: git's commands, over the library in the folder above.
 use args::{ Usage }
 use commands::add
+use commands::branch
 use commands::cat_file
 use commands::checkout
 use commands::clone
@@ -22,6 +23,7 @@ use commands::rm
 use commands::show
 use commands::show_ref
 use commands::status
+use commands::tag
 use commands::write_tree
 use editor
 use flags::{ FlagError }
@@ -50,6 +52,8 @@ Usage: dgit [-C <folder>] [-c <name>=<value>] [--git-dir=<folder>] [--work-tree=
   commit        Makes a commit of what's in the index, or of files as they are
   diff          Shows how files differ between commits, the index and the working tree
   show          Shows a commit and what it changed, or a tag, tree or file
+  branch        Lists branches, makes them, renames them and takes them away
+  tag           Lists tags, makes them, and takes them away
   checkout      Goes to another branch or commit
   ls-files      Lists the files in the index, or in the working tree
   write-tree    Makes a tree of what's in the index
@@ -90,6 +94,8 @@ f run(
     "cat-file" => cat_file::run(setup, rest).await?,
     "ls-files" => ls_files::run(setup, rest).await?,
     "ls-tree" => ls_tree::run(setup, rest).await?,
+    "branch" => branch::run(setup, rest).await?,
+    "tag" => tag::run(setup, rest).await?,
     "config" => config::run(setup, rest).await?,
     "status" => status::run(setup, rest).await?,
     "rm" => rm::run(setup, rest).await?,

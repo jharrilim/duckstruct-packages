@@ -344,6 +344,17 @@ pub f find_ref(repo: Repo, text: string): Task<Result<Option<Ref>, GitError>> {
   }
 }
 
+// The names of the refs that `text` is short for. It should only be one.
+pub f names_of(repo: Repo, text: string): Task<Result<[string], GitError>> {
+  let names = for (before, after) in PLACES { before + text + after }
+  let none: [string] = []
+  for name in names |none| |all| if repo.refs.read(name).await? is Option::Some {
+    all.push(name)
+  } else {
+    all
+  }
+}
+
 f short_ref(repo: Repo, text: string): Task<Result<Option<Ref>, GitError>> {
   let none: Option<Ref> = Option::None
   for (before, after) in PLACES |none| |found| match found {

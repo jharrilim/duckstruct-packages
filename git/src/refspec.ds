@@ -36,6 +36,13 @@ impl Refspec {
       )
     }
   }
+
+  // Which ref goes to `name`, if one does.
+  f back(self, name: string): Option<string> = if self.to == "" {
+    Option::None
+  } else {
+    Refspec { force: false, from: self.to, to: self.from }.map(name)
+  }
 }
 
 test "maps names" {
@@ -44,5 +51,7 @@ test "maps names" {
   assert(spec.map("refs/tags/a") == Option::None)
   assert(Refspec::parse("refs/heads/a-*-z:x/*").map("refs/heads/a-z") == Option::None)
   assert(Refspec::parse("main:refs/x").map("main") == Option::Some("refs/x"))
+  assert(spec.back("refs/remotes/origin/a/b") == Option::Some("refs/heads/a/b"))
+  assert(spec.back("refs/heads/a") == Option::None && Refspec::parse("a").back("") == Option::None)
   assert(Refspec::parse("main") == Refspec { force: false, from: "main", to: "" })
 }

@@ -2,6 +2,7 @@ use file
 use flags::{ FlagError, Flags }
 use git::error::{ GitError, fail, io_if_there }
 use git::format
+use git::head
 use git::history
 use git::history::{ Choice, History }
 use git::object
@@ -629,44 +630,6 @@ f doing(repo: Repo): Task<Result<Doing, GitError>> {
   }
 }
 
-// Where `HEAD` was put when it stopped being on a branch, and whether it's still there.
-f detached(repo: Repo, head: Ref): Task<Result<{ name: string, still: boolean }, GitError>> {
-  let moves = for one in repo.refs.log("HEAD").await? where one.why.starts_with(b"checkout: moving from ") {
-    one
-  }
-  if moves.length() == 0 {
-    { name: "", still: false }
-  } else {
-    let why = moves[0].why.to_text_lossy()
-    let to = why.slice(why.last_index_of(" to ") + 4)
-    let name = match revision::find_ref(repo, to).await? {
-      Option::Some(found) => {
-        let is_it =
-          found.id == moves[0].to
-            || revision::peel(repo.store, found.id, Option::Some(object::Kind::Commit)).await?
-              == Option::Some(moves[0].to)
-        if !is_it || found.name == "HEAD" {
-          ""
-        } else {
-          // (Git leaves branches as they are.)
-          match found.name.strip_prefix("refs/tags/") {
-            Option::Some(name) => name,
-            Option::None => match found.name.strip_prefix("refs/remotes/") {
-              Option::Some(name) => name,
-              Option::None => found.name,
-            },
-          }
-        }
-      },
-      Option::None => "",
-    }
-    {
-      name: if name == "" { repo.store.short(moves[0].to, repo.digits).await? } else { name },
-      still: head.id == moves[0].to,
-    }
-  }
-}
-
 f long(
   show: Show,
   all: Status,
@@ -684,7 +647,7 @@ f long(
 
   let on = match (name, head) {
     ("", Option::Some(head)) => {
-      let was = detached(show.repo, head).await?
+      let was = head::was_at(show.repo, head.id).await?
       if was.name == "" {
         paint(colors.nobranch, "Not currently on any branch.")
       } else {

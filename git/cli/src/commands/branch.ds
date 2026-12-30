@@ -1,0 +1,597 @@
+use file
+use flags::{ FlagError, Flags, Parsed }
+use git::branch
+use git::branch::{ Follow, Followed }
+use git::config
+use git::config::edit
+use git::error::{ GitError, io }
+use git::format
+use git::message
+use git::message::{ Cleanup }
+use git::refs::{ Listed, Ref, Target }
+use git::refs::layout
+use git::refs::picked
+use git::repository::{ Repo }
+use git::revision
+use git::text
+use os
+use root::src::args
+use root::src::args::{ Usage }
+use root::src::editor
+use root::src::listed
+use root::src::out
+use root::src::out::{ Out }
+use root::src::setup::{ Setup }
+
+pub f flags(): Flags = listed::with_flags(
+  Flags::new("dgit branch", "Lists branches, makes them, renames them and takes them away.")
+    .switch("all", "a", "List those of remotes, too")
+    .switch("remotes", "r", "Those of remotes only")
+    .switch("list", "l", "List those that patterns are for: without this, a name is a new branch's")
+    .switch("verbose", "v", "The commit each is on, too, and with `-vv` what it follows")
+    .switch("quiet", "q", "Say only what's wrong")
+    .switch("delete", "d", "Take branches away, if what they have is elsewhere, too")
+    .switch("force-delete", "D", "Take them away whatever they have")
+    .switch("move", "m", "Rename a branch: the one we're on, or <name> to <start>")
+    .switch("force-move", "M", "The same, even if there's one with that name")
+    .switch("copy", "c", "Make a copy of a branch, with its settings")
+    .switch("force-copy", "C", "The same, even if there's one with that name")
+    .switch("force", "f", "Move a branch that's there, or do the above whatever it takes")
+    .optional(
+      "track",
+      "t",
+      "",
+      "direct",
+      "Have the new branch follow what it starts from: `direct`, or `inherit` for what that follows",
+    )
+    .switch("no-track", "", "Have it follow nothing")
+    .option("set-upstream-to", "u", "", "Have a branch follow this one")
+    .switch("unset-upstream", "", "Have it follow nothing")
+    .switch("edit-description", "", "Write what a branch is for, in your editor")
+    .switch("show-current", "", "The name of the branch we're on")
+    .switch("create-reflog", "", "Keep a log of where it's been")
+    .option("abbrev", "", "", "How many digits of ids to show, at least")
+    .switch("no-abbrev", "", "Show all of them")
+    .optional("color", "", "", "always", "Use colours: `always`, `never` or `auto`")
+    .switch("no-color", "", "Don't use colours")
+    .positional("name", "A branch")
+    .positional("start", "Where a new one starts, if that's not here"),
+  "branches",
+)
+
+let HOW = "hint: 
+hint: If you are planning on basing your work on an upstream
+hint: branch that already exists at the remote, you may need to
+hint: run \"git fetch\" to retrieve it.
+hint: 
+hint: If you are planning to push out a new local branch that
+hint: will track its remote counterpart, you may want to use
+hint: \"git push -u\" to set the upstream config as you push.
+hint: Disable this message with \"git config advice.setUpstreamFailure false\""
+
+pub f run(
+  setup: Setup,
+  args: [string],
+): Task<Result<i32, GitError | FlagError | ProcessError | Usage>> {
+  let (status, out) = done(setup, args).await?
+  out.flush()?
+  status
+}
+
+f bad<T>(why: string): Result<T, GitError> = Result::Err(GitError::Invalid { why })
+
+pub f done(
+  setup: Setup,
+  args: [string],
+  out: Out = out::NOTHING,
+): Task<Result<(i32, Out), GitError | FlagError | ProcessError | Usage>> {
+  let given = flags().parse(listed::joined(args))?
+  let named = given.rest() + listed::after(given)
+  let repo = setup.open().await?
+  let on = match repo.refs.read("HEAD").await? {
+    Option::Some(Target::Name(name)) => name,
+    _ => "",
+  }
+  let forced = given.on("force")
+  let actions = [
+    ("delete", given.on("delete") || given.on("force-delete")),
+    ("move", given.on("move") || given.on("force-move")),
+    ("copy", given.on("copy") || given.on("force-copy")),
+    ("follow", given.get("set-upstream-to") != ""),
+    ("unfollow", given.on("unset-upstream")),
+    ("describe", given.on("edit-description")),
+    ("current", given.on("show-current")),
+    ("list", given.on("list") || listed::is_asked(given)),
+  ]
+  let said = for (name, is_said) in actions where is_said { name }
+  if said.length() > 1 {
+    Result::Err(Usage { why: "these can't be used together: ${said.join(", ")}" })?
+  }
+  match if said.length() > 0 { said[0] } else if named.length() == 0 { "list" } else { "make" } {
+    "list" => (0, list(repo, given, named, on, out).await?),
+    "current" => (0, if on == "" { out } else { out.line(branch::short(on))? }),
+    "delete" => remove(repo, given, named, on, out).await?,
+    "move" => {
+      renamed(repo, named, on, false, forced || given.on("force-move")).await?
+      (0, out)
+    },
+    "copy" => {
+      renamed(repo, named, on, true, forced || given.on("force-copy")).await?
+      (0, out)
+    },
+    "follow" => {
+      let name =
+        one_of(repo, named, on, "set upstream of HEAD to ${given.get("set-upstream-to")}").await?
+      if repo.refs.read(name).await? is Option::None {
+        bad(if name == on {
+          "no commit on branch '${branch::short(name)}' yet"
+        } else {
+          "branch '${branch::short(name)}' does not exist"
+        })?
+      }
+      let to = given.get("set-upstream-to")
+      let start = branch::start_of(repo, to, Follow::Always).await
+      let is_gone = match start {
+        Result::Ok(_) => false,
+        Result::Err(error) => error.message().ends_with("does not exist"),
+      }
+      if is_gone && repo.config.is_on("advice.setupstreamfailure", true) {
+        os::eprint("fatal: the requested upstream branch '${to}' does not exist\n${HOW}")
+        (128, out)
+      } else {
+        let followed = branch::follow(repo, name, start?.from).await?
+        (0, told(out, branch::short(name), followed, given.on("quiet"))?)
+      }
+    },
+    "unfollow" => {
+      let name = one_of(repo, named, on, "unset upstream of HEAD").await?
+      if !branch::unfollow(repo, name).await? {
+        bad("branch '${branch::short(name)}' has no upstream information")?
+      }
+      (0, out)
+    },
+    "describe" => (describe(setup, repo, named, on).await?, out),
+    _ => {
+      if named.length() > 2 { Result::Err(Usage { why: "too many arguments" })? }
+      if given.on("all") || given.on("remotes") {
+        bad("the -a, and -r, options to 'git branch' do not take a branch name.
+Did you mean to use: -a|-r --list <pattern>?")?
+      }
+      let from = if named.length() > 1 {
+        named[1]
+      } else if on == "" {
+        "HEAD"
+      } else {
+        branch::short(on)
+      }
+      let follow = follow_of(given, args)?
+      let made = new(repo, named[0], from, follow, forced, given.on("create-reflog"), false).await?
+      (0, told(out, made.name, made.followed, given.on("quiet"))?)
+    },
+  }
+}
+
+// What the flags say that a new branch is to follow.
+pub f follow_of(given: Parsed, args: [string]): Result<Follow, GitError> = if given.on("no-track")
+  && args::is_last(args, "no-track", "track", short="t") {
+  Follow::Never
+} else {
+  match given.get("track") {
+    "" => Follow::Usual,
+    "direct" => Follow::Always,
+    "inherit" => Follow::Same,
+    _ => bad("option `--track' expects \"direct\" or \"inherit\"")?,
+  }
+}
+
+pub struct Made { name: string, followed: Followed, was_there: boolean }
+
+// Makes the branch `name`, or moves it with `forced`. The one we're on can't be moved, unless `goes` is set, as we're
+// going to it then.
+pub f new(
+  repo: Repo,
+  name: string,
+  from: string,
+  follow: Follow,
+  forced: boolean,
+  logs: boolean,
+  goes: boolean,
+): Task<Result<Made, GitError>> {
+  let ref = branch::ref_of(repo, name).await?
+  let was_there = repo.refs.read(ref).await? is Option::Some
+  if was_there && !forced { bad("a branch named '${branch::short(ref)}' already exists")? }
+  if was_there && !goes {
+    match branch::used_at(repo, ref).await? {
+      Option::Some(place) =>
+        bad("cannot force update the branch '${name}' used by worktree at '${place}'")?,
+      Option::None => {},
+    }
+  }
+  let start = branch::start_of(repo, from, follow).await?
+  let followed = branch::make(repo, ref, start, follow, forced, logs=logs).await?
+  Made { name: branch::short(ref), followed, was_there }
+}
+
+// Says what the branch `name` follows now.
+pub f told(
+  out: Out,
+  name: string,
+  followed: Followed,
+  quiet: boolean,
+): Result<Out, ProcessError> = match followed {
+  Followed::Follows { name: other, rebases } => if quiet {
+    out
+  } else {
+    out.line("branch '${name}' set up to track '${other}'${if rebases { " by rebasing" } else { "" }}.")?
+  },
+  Followed::Not { why } => {
+    os::eprint("warning: ${why}")
+    out
+  },
+  Followed::Nothing => out,
+}
+
+// The branch that's named, or the one we're on.
+f one_of(
+  repo: Repo,
+  named: [string],
+  on: string,
+  what: string,
+): Task<Result<string, GitError | Usage>> = if named.length() > 1 {
+  bad("too many arguments to ${if what.starts_with("un") { "unset upstream" } else { "set new upstream" }}")?
+} else if named.length() == 1 && named[0] != "HEAD" {
+  let name = match revision::prior(repo, named[0]).await? {
+    Option::Some(name) => name,
+    Option::None => named[0],
+  }
+  "refs/heads/" + name
+} else if on == "" {
+  bad("could not ${what} when it does not point to any branch")?
+} else {
+  on
+}
+
+f renamed(
+  repo: Repo,
+  named: [string],
+  on: string,
+  copies: boolean,
+  forced: boolean,
+): Task<Result<boolean, GitError>> {
+  let what = if copies { "copy" } else { "rename" }
+  if named.length() == 0 { bad("branch name required")? }
+  if named.length() > 2 { bad("too many arguments for a ${what} operation")? }
+  if named.length() == 1 && on == "" {
+    bad("cannot ${what} the current branch while not on any")?
+  }
+  let old = if named.length() == 1 {
+    on
+  } else {
+    match branch::ref_of(repo, named[0]).await {
+      Result::Ok(ref) => ref,
+      Result::Err(_) => bad("invalid branch name: '${named[0]}'")?,
+    }
+  }
+  let name = named[named.length() - 1]
+  if (copies || old != on) && repo.refs.read(old).await? is Option::None {
+    bad(if old == on {
+      "no commit on branch '${branch::short(old)}' yet"
+    } else {
+      "no branch named '${branch::short(old)}'"
+    })?
+  }
+  let new = branch::ref_of(repo, name).await?
+  if old != new && repo.refs.read(new).await? is Option::Some {
+    if !forced { bad("a branch named '${branch::short(new)}' already exists")? }
+    match branch::used_at(repo, new).await? {
+      Option::Some(place) =>
+        bad("cannot force update the branch '${name}' used by worktree at '${place}'")?,
+      Option::None => {},
+    }
+  }
+  match branch::rename(repo, old, new, copies).await {
+    Result::Ok(done) => done,
+    Result::Err(error) => {
+      os::eprint("error: ${error.message()}")
+      bad("branch ${what} failed")?
+    },
+  }
+}
+
+f remove(
+  repo: Repo,
+  given: Parsed,
+  named: [string],
+  on: string,
+  out: Out,
+): Task<Result<(i32, Out), GitError | ProcessError>> {
+  // (Those of remotes are only what was fetched: they're there still.)
+  let is_remote = given.on("remotes")
+  let forced = given.on("force-delete") || given.on("force") || is_remote
+  if named.length() == 0 { bad("branch name required")? }
+  if given.on("all") { bad("cannot use -a with -d")? }
+  if !forced && repo.refs.resolve("HEAD").await? is Option::None { bad("couldn't look up HEAD")? }
+  let say = f(why: string) { os::eprint("error: ${why}") }
+  let none: [(string, Ref)] = []
+  let kept = for name in named |{ all: none, wrong: false }| |s| {
+    let own = match revision::prior(repo, name).await? {
+      Option::Some(own) => own,
+      Option::None => name,
+    }
+    let ref = (if is_remote { "refs/remotes/" } else { "refs/heads/" }) + own
+    let place = if is_remote { Option::None } else { branch::used_at(repo, ref).await? }
+    let found = repo.refs.read(ref).await?
+    let one = match found {
+      Option::Some(Target::Id(id)) => Option::Some(Ref { name: ref, id }),
+      Option::Some(Target::Name(other)) =>
+        Option::Some(Ref { name: ref, id: repo.hash.zero(), leads_to: other }),
+      Option::None => Option::None,
+    }
+    match (place, one) {
+      (Option::Some(place), _) => {
+        say("cannot delete branch '${own}' used by worktree at '${place}'")
+        { ...s, wrong: true }
+      },
+      (_, Option::None) => {
+        let is_there = !is_remote && repo.refs.read("refs/remotes/" + own).await? is Option::Some
+        let hint = if is_there { ".\nDid you forget --remote?" } else { "" }
+        say("${if is_remote { "remote-tracking branch" } else { "branch" }} '${own}' not found${hint}")
+        { ...s, wrong: true }
+      },
+      (_, Option::Some(one)) => {
+        let is_fine = if forced || one.leads_to != "" {
+          true
+        } else if repo.store.about(one.id).await? is Option::None {
+          say("couldn't look up commit object for '${ref}'")
+          false
+        } else {
+          let merged = branch::is_merged(repo, ref, one.id).await?
+          if merged.warns != "" { os::eprint("warning: ${merged.warns}") }
+          if !merged.is_so {
+            say("the branch '${own}' is not fully merged.
+If you are sure you want to delete it, run 'git branch -D ${own}'")
+          }
+          merged.is_so
+        }
+        let is_new = !s.all.any(f(other) = other.1.name == ref)
+        if is_fine && is_new { { ...s, all: s.all.push((own, one)) } }
+        else { { ...s, wrong: s.wrong || !is_fine } }
+      },
+    }
+  }
+  let shown = for (name, one) in kept.all |out| |out| if given.on("quiet") {
+    out
+  } else {
+    let was = if one.leads_to != "" {
+      one.leads_to
+    } else {
+      repo.store.short(one.id, repo.digits).await?
+    }
+    out.line("Deleted ${if is_remote { "remote-tracking " } else { "" }}branch ${name} (was ${was}).")?
+  }
+  branch::remove(repo, for one in kept.all { one.1.name }).await?
+  (if kept.wrong { 1 } else { 0 }, shown)
+}
+
+// The colours for what's listed, by git's names for them.
+struct Colors {
+  plain: string,
+  remote: string,
+  local: string,
+  current: string,
+  upstream: string,
+  worktree: string,
+  none: string,
+}
+
+f colors(repo: Repo, given: Parsed): Result<Colors, GitError> {
+  let own = f(name: string) = match repo.config.get(name) {
+    Option::Some(value) => value,
+    Option::None => "",
+  }
+  let said =
+    [given.get("color"), own("color.branch"), own("color.ui"), "auto"].find(f(one) = one != "")
+  let said = match said { Option::Some(said) => said, Option::None => "" }
+  let is_on = !given.on("no-color") && out::has_colors(said)
+  let of = f(name: string, usual: string): Result<string, GitError> = if !is_on {
+    ""
+  } else {
+    format::code_of(if own("color.branch.${name}") == "" {
+      usual
+    } else {
+      own("color.branch.${name}")
+    })?
+  }
+  Colors {
+    plain: of("plain", "normal")?,
+    remote: of("remote", "red")?,
+    local: of("local", "normal")?,
+    current: of("current", "green")?,
+    upstream: of("upstream", "blue")?,
+    worktree: of("worktree", "cyan")?,
+    none: if is_on { "\x1b[m" } else { "" },
+  }
+}
+
+f list(
+  repo: Repo,
+  given: Parsed,
+  patterns: [string],
+  on: string,
+  out: Out,
+): Task<Result<Out, GitError | FlagError | ProcessError | Usage>> {
+  let pick = listed::pick_of(repo, given, patterns).await?
+  let of = f(prefix: string): Task<Result<[Ref], GitError>> {
+    let { refs, broken } = repo.refs.list(prefix).await?
+    for name in broken { os::eprint("warning: ignoring broken ref ${name}") }
+    let named = for one in refs where picked::is_named(pick, one.name.slice(prefix.length())) {
+      one
+    }
+    picked::picked(repo, named, pick).await?
+  }
+  let local = if given.on("remotes") { [] } else { of("refs/heads/").await? }
+  let remote = if given.on("remotes") || given.on("all") { of("refs/remotes/").await? } else { [] }
+  let first = match repo.refs.resolve("HEAD").await? {
+    Option::Some(head) => if on == "" && !given.on("remotes") && picked::is_named(pick, "HEAD") {
+      let shown = Ref { name: branch::nowhere(repo, head.id).await?, id: head.id }
+      picked::picked(repo, [shown], pick).await?
+    } else {
+      []
+    },
+    Option::None => [],
+  }
+  let colors = colors(repo, given)?
+  let format = if given.get("format") != "" {
+    given.get("format")
+  } else {
+    usual(repo, given, first + local, remote, colors)
+  }
+  let scene = layout::scene(repo, colors=colors.none != "").await?
+  // (Without a flag or a setting, they're by their whole names: those of remotes come last.)
+  listed::put(out, scene, first, local + remote, format, given, "branch.sort").await?
+}
+
+// How git shows branches if no one says how, as a format like any other.
+f usual(repo: Repo, given: Parsed, local: [Ref], remote: [Ref], colors: Colors): string {
+  let prefix = if given.on("all") && !given.on("remotes") { "remotes/" } else { "" }
+  let widths =
+    (for one in local { text::columns(branch::short(one.name)) })
+      + for one in remote { text::columns(prefix + one.name.slice("refs/remotes/".length())) }
+  let width = for one in widths |0i32| |most| if one > most { one } else { most }
+  let digits = if given.on("no-abbrev") {
+    ""
+  } else {
+    match given.get("abbrev").to_number() {
+      Option::Some(0) => "",
+      Option::Some(digits) => ":short=${digits}",
+      Option::None => ":short",
+    }
+  }
+  let verbose = given.count("verbose")
+  let id = "%(objectname${digits})"
+  let name = "%(refname:lstrip=2)"
+  let own = if verbose == 0 {
+    "${name}${colors.none}%(if)%(symref)%(then) -> %(symref:short)%(end)"
+  } else {
+    let start = "%(align:${width},left)${name}%(end)${colors.none} ${id} "
+    if verbose == 1 {
+      start + "%(if)%(upstream:track)%(then)%(upstream:track) %(end)%(contents:subject)"
+    } else {
+      start
+        + "%(if:notequals=*)%(HEAD)%(then)%(if)%(worktreepath)%(then)(${colors.worktree}%(worktreepath)${colors.none}) %(end)%(end)"
+        + "%(if)%(upstream)%(then)[${colors.upstream}%(upstream:short)${colors.none}%(if)%(upstream:track)%(then): %(upstream:track,nobracket)%(end)] %(end)%(contents:subject)"
+    }
+  }
+  let theirs = if verbose == 0 {
+    "${prefix}${name}${colors.none}%(if)%(symref)%(then) -> %(symref:short)%(end)"
+  } else {
+    "%(align:${width},left)${prefix}${name}%(end)${colors.none}%(if)%(symref)%(then) -> %(symref:short)%(else) ${id} %(contents:subject)%(end)"
+  }
+  let mark = "%(if)%(HEAD)%(then)* ${colors.current}%(else)%(if)%(worktreepath)%(then)+ ${colors.worktree}%(else)  ${colors.local}%(end)%(end)"
+  "%(if:notequals=refs/remotes)%(refname:rstrip=-2)%(then)${mark}${own}%(else)  ${colors.remote}${theirs}%(end)"
+}
+
+f describe(
+  setup: Setup,
+  repo: Repo,
+  named: [string],
+  on: string,
+): Task<Result<i32, GitError | ProcessError>> {
+  if named.length() > 1 { bad("cannot edit description of more than one branch")? }
+  if named.length() == 0 && on == "" { bad("cannot give description to detached HEAD")? }
+  let ref = if named.length() == 0 { on } else { branch::ref_of(repo, named[0]).await? }
+  let name = branch::short(ref)
+  if repo.refs.read(ref).await? is Option::None {
+    os::eprint(if ref == on {
+      "error: no commit on branch '${name}' yet"
+    } else {
+      "error: no branch named '${name}'"
+    })
+    1
+  } else {
+    let key = "branch.${name}.description"
+    let was = match repo.config.get(key) { Option::Some(text) => text, Option::None => "" }
+    let start = if was.ends_with("\n") { was } else { was + "\n" }
+    let comment = match repo.config.get("core.commentchar") {
+      Option::Some(char) => if char == "auto" { "#" } else { char },
+      Option::None => "#",
+    }
+    let path = repo.folder + "/EDIT_DESCRIPTION"
+    let text = "${start}${comment} Please edit the description for the branch
+${comment}   ${name}
+${comment} Lines starting with '${comment}' will be stripped.
+"
+    io(file::write(path, text).await)?
+    match editor::edit(repo.config, path, setup.env()?).await? {
+      Option::Some(data) => {
+        let text = message::cleaned(data, Cleanup::Strip, comment=comment).to_text_lossy()
+        let value = if text == "" { Option::None } else { Option::Some(text) }
+        edit::set(repo.folder + "/config", key, value).await?
+        0
+      },
+      Option::None => 1,
+    }
+  }
+}
+
+use git::fixture
+use git::oid::{ Hash }
+use root::src::compared
+
+test "lists branches, and changes them, as git does" {
+  for hash in [Hash::Sha1, Hash::Sha256] {
+    with let ours = fixture::branched(hash).await? {
+      with let theirs = fixture::branched(hash).await? {
+        let setup = compared::as_git(ours, ["core.editor=echo What for >"])
+        theirs.git(["config", "core.editor", "echo What for >"]).await?
+        ours.git(["config", "core.editor", "echo What for >"]).await?
+        let commands = [
+          [],
+          ["-a"],
+          ["-r", "-v"],
+          ["-avv", "--color"],
+          ["-vv", "--no-abbrev", "--sort=-committerdate"],
+          ["--list", "feat/*", "m*"],
+          ["--contains", "main"],
+          ["--no-merged", "main", "-a"],
+          ["--merged", "-r"],
+          ["--format=%(refname) %(HEAD)"],
+          ["new"],
+          ["new"],
+          ["new/er", "main"],
+          ["-f", "main", "main~"],
+          ["-f", "new", "feat/one"],
+          ["here", "origin/dev"],
+          ["there", "nowhere"],
+          ["--no-track", "bad..name"],
+          ["-t", "of-main"],
+          ["--track=inherit", "same", "main"],
+          ["-m", "here", "moved/here"],
+          ["-m", "main", "other"],
+          ["-m", "same", "new"],
+          ["-M", "same", "new"],
+          ["-c", "copy"],
+          ["-C", "moved/here", "new"],
+          ["-u", "feat/one", "copy"],
+          ["-u", "nowhere"],
+          ["--unset-upstream"],
+          ["--unset-upstream"],
+          ["--show-current"],
+          ["--edit-description"],
+          ["-d", "copy", "feat/one", "none"],
+          ["-D", "feat/one", "other"],
+          ["-r", "-d", "origin/dev"],
+        ]
+        let run = f(args: [string]) = done(setup, args.slice(1), out=out::KEPT).await
+        compared::same(ours, theirs, for args in commands { ["branch"] + args }, run).await?
+        for made in [ours, theirs] { made.git(["checkout", "-q", "HEAD~"]).await? }
+        compared::same(
+          ours,
+          theirs,
+          [["branch"], ["branch", "-m", "x"], ["branch", "x"]],
+          run,
+        ).await?
+      }
+    }
+  }
+}

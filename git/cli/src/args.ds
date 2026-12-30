@@ -35,6 +35,7 @@ pub f is_last(args: [string], name: string, other: string, short: string = "\0")
   for arg in flags |false| |is_it| if arg == "--${name}" {
     true
   } else if arg == "--${other}"
+    || arg.starts_with("--${other}=")
     || arg.starts_with("-") && !arg.starts_with("--") && arg.contains(short) {
     false
   } else {

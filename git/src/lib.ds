@@ -32,6 +32,7 @@
 use add
 use add::{ Change }
 use attributes
+use branch
 use checkout
 use clone
 use clone::{ Wish }
@@ -76,6 +77,8 @@ use pattern
 use queue
 use refs
 use refs::{ Ref, Target }
+use refs::layout
+use refs::picked
 use refspec
 use refspec::{ Refspec }
 use remote
@@ -94,6 +97,7 @@ use revision
 use status
 use status::{ Status }
 use store
+use tag
 use store::delta
 use store::entries
 use store::index_pack

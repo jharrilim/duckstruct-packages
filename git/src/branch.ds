@@ -1,0 +1,353 @@
+// Making branches, renaming them and taking them away, and what each follows.
+use config::edit
+use error::{ GitError, io_if_there }
+use file
+use head
+use object::{ Kind }
+use oid::{ Oid }
+use person
+use person::{ Role }
+use refs
+use refs::{ Note, Ref, Target }
+use refspec::{ Refspec }
+use repository::{ Repo }
+use revision
+use text
+use walk
+
+f bad<T>(why: string): Result<T, GitError> = Result::Err(GitError::Invalid { why })
+
+// The ref of the branch that's given as `name`, which can be `@{-1}`, too.
+pub f ref_of(repo: Repo, name: string): Task<Result<string, GitError>> {
+  let own = match revision::prior(repo, name).await? {
+    Option::Some(name) => name,
+    Option::None => name,
+  }
+  if !is_name(own) { bad("'${name}' is not a valid branch name")? }
+  "refs/heads/" + own
+}
+
+pub f is_name(name: string): boolean =
+  !name.starts_with("-") && name != "HEAD" && refs::is_valid("refs/heads/" + name)
+
+pub f short(name: string): string = match name.strip_prefix("refs/heads/") {
+  Option::Some(name) => name,
+  Option::None => name,
+}
+
+// Where the working tree is that's on the branch `name`, if there's one.
+pub f used_at(repo: Repo, name: string): Task<Result<Option<string>, GitError>> =
+  if repo.refs.read("HEAD").await? == Option::Some(Target::Name(name)) {
+    match repo.work_tree { Option::Some(top) => Option::Some(top), Option::None => Option::None }
+  } else {
+    head::elsewhere(repo, name).await?
+  }
+
+// What a new branch is to follow: `Usual` is as `branch.autoSetupMerge` says, `Always` what it starts from, whatever
+// that is, and `Same` what that follows.
+pub enum Follow { Usual, Never, Always, Same }
+
+// Where a branch starts. `from` is the ref that was named, if it's one that a branch can follow.
+pub struct Start { name: string, commit: Oid, from: string }
+
+pub f start_of(repo: Repo, name: string, follow: Follow): Task<Result<Start, GitError>> {
+  let must = follow is Follow::Always
+  let commit = match revision::find(repo, name, want=revision::Want::Commit).await? {
+    Option::Some(id) => match revision::peel(repo.store, id, Option::Some(Kind::Commit)).await? {
+      Option::Some(commit) => commit,
+      Option::None => bad("not a valid branch point: '${name}'")?,
+    },
+    Option::None => if must {
+      bad("the requested upstream branch '${name}' does not exist")?
+    } else {
+      bad("not a valid object name: '${name}'")?
+    },
+  }
+  if revision::names_of(repo, name).await?.length() > 1 {
+    bad("ambiguous object name: '${name}'")?
+  }
+  let from = match revision::find_ref(repo, name).await? {
+    Option::Some(one) => {
+      let whole = if one.name == "HEAD" && one.leads_to != "" { one.leads_to } else { one.name }
+      if whole.starts_with("refs/heads/") || remotes_with(repo, whole).length() > 0 {
+        whole
+      } else {
+        ""
+      }
+    },
+    Option::None => "",
+  }
+  if must && from == "" {
+    bad("cannot set up tracking information; starting point '${name}' is not a branch")?
+  }
+  Start { name, commit, from }
+}
+
+struct Source { remote: string, theirs: string }
+
+// The remotes that `name` here is of, with what it is there.
+f remotes_with(repo: Repo, name: string): [Source] {
+  let names = (for { name } in repo.config.section("remote") where name.ends_with(".fetch") {
+    name.slice(0, name.length() - 6)
+  }).distinct()
+  (for remote in names {
+    let found = for text in repo.config.values("remote.${remote}.fetch") {
+      match Refspec::parse(text).back(name) {
+        Option::Some(theirs) => [Source { remote, theirs }],
+        Option::None => [],
+      }
+    }
+    found.flatten().slice(0, 1)
+  }).flatten()
+}
+
+// Makes the branch `name`, a whole ref, or moves it, and gives what to tell people. `moves` is if it's there already.
+pub f make(
+  repo: Repo,
+  name: string,
+  start: Start,
+  follow: Follow,
+  moves: boolean,
+  logs: boolean = false,
+): Task<Result<Followed, GitError>> {
+  let found = repo.refs.resolve(name).await?
+  let is_there = found is Option::Some
+  if is_there && !moves { bad("a branch named '${short(name)}' already exists")? }
+  let from = match found { Option::Some(one) => Option::Some(one.id), Option::None => Option::None }
+  let note = Note {
+    by: person::find(repo.config, Role::Committer, strict=false)?,
+    why: if is_there {
+      "branch: Reset to ${start.name}"
+    } else {
+      "branch: Created from ${start.name}"
+    },
+    begins: logs || refs::is_logged(repo.config, name),
+  }
+  repo.refs.update(name, from, start.commit, note).await?
+  if start.from == "" { Followed::Nothing } else { set_up(repo, name, start.from, follow).await? }
+}
+
+// What came of having a branch follow another. `Not` says why it doesn't.
+pub enum Followed { Nothing, Follows { name: string, rebases: boolean }, Not { why: string } }
+
+let NONE: [string] = []
+
+// Has the branch `name` follow what's in `from`, if `follow` and the settings say so.
+f set_up(repo: Repo, name: string, from: string, follow: Follow): Task<Result<Followed, GitError>> {
+  let usual = match repo.config.get("branch.autosetupmerge") {
+    Option::Some(value) => value.to_lowercase(),
+    Option::None => "true",
+  }
+  let how = match follow {
+    Follow::Never => "false",
+    Follow::Always => "explicit",
+    Follow::Same => "inherit",
+    Follow::Usual => if ["always", "inherit", "simple"].contains(usual) {
+      usual
+    } else if repo.config.is_on("branch.autosetupmerge", true) {
+      "true"
+    } else {
+      "false"
+    },
+  }
+  match how {
+    "false" => Followed::Nothing,
+    "inherit" => {
+      let own = "branch.${short(from)}"
+      let theirs = repo.config.values(own + ".merge")
+      match repo.config.get(own + ".remote") {
+        _ where !from.starts_with("refs/heads/") => Followed::Nothing,
+        Option::None => Followed::Not {
+          why: "asked to inherit tracking from '${short(from)}', but no remote is set",
+        },
+        Option::Some(remote) => if theirs.length() == 0 {
+          Followed::Not {
+            why: "asked to inherit tracking from '${short(from)}', but no merge configuration is set",
+          }
+        } else {
+          written(repo, name, remote, theirs).await?
+        },
+      }
+    },
+    _ => {
+      let sources = remotes_with(repo, from)
+      if sources.length() > 1 {
+        bad("not tracking: ambiguous information for ref '${from}'")?
+      } else if sources.length() == 1 {
+        let { remote, theirs } = sources[0]
+        if how == "simple" && theirs != name {
+          Followed::Nothing
+        } else {
+          written(repo, name, remote, [theirs]).await?
+        }
+      } else if how == "always" || how == "explicit" {
+        written(repo, name, ".", [from]).await?
+      } else {
+        Followed::Nothing
+      }
+    },
+  }
+}
+
+// Has the branch `name` follow what's in `from`, whether or not it did.
+pub f follow(repo: Repo, name: string, from: string): Task<Result<Followed, GitError>> =
+  set_up(repo, name, from, Follow::Always).await?
+
+f written(
+  repo: Repo,
+  name: string,
+  remote: string,
+  theirs: [string],
+): Task<Result<Followed, GitError>> {
+  let own = short(name)
+  let path = repo.folder + "/config"
+  if remote == "." && theirs == [name] {
+    Followed::Not { why: "not setting branch '${own}' as its own upstream" }
+  } else {
+    let when = match repo.config.get("branch.autosetuprebase") {
+      Option::Some(value) => value,
+      Option::None => "never",
+    }
+    let rebases = when == "always" || when == (if remote == "." { "local" } else { "remote" })
+    edit::set(path, "branch.${own}.remote", Option::Some(remote)).await?
+    edit::set_all(path, "branch.${own}.merge", theirs).await?
+    if rebases { edit::set(path, "branch.${own}.rebase", Option::Some("true")).await? }
+    let names = for one in theirs {
+      if remote == "." { short(one) } else { "${remote}/${short(one)}" }
+    }
+    Followed::Follows { name: names.join(", "), rebases }
+  }
+}
+
+// Has the branch `name` follow nothing. It's `false` if it didn't.
+pub f unfollow(repo: Repo, name: string): Task<Result<boolean, GitError>> {
+  let own = "branch.${short(name)}"
+  if revision::upstream(repo, short(name)) is Option::None
+    && (
+      repo.config.get(own + ".remote") is Option::None
+        || repo.config.get(own + ".merge") is Option::None
+    ) {
+    false
+  } else {
+    let path = repo.folder + "/config"
+    edit::set(path, own + ".remote", Option::None).await?
+    edit::set(path, own + ".merge", Option::None).await?
+    true
+  }
+}
+
+// Calls the branch `old` `new` instead, both whole refs, with its settings, or makes a copy of it.
+pub f rename(
+  repo: Repo,
+  old: string,
+  new: string,
+  copies: boolean,
+): Task<Result<boolean, GitError>> {
+  let is_on = !copies && repo.refs.read("HEAD").await? == Option::Some(Target::Name(old))
+  let head = repo.refs.resolve(old).await?
+  let note = Note {
+    by: person::find(repo.config, Role::Committer, strict=false)?,
+    why: "Branch: ${if copies { "copied" } else { "renamed" }} ${old} to ${new}",
+    begins: refs::is_logged(repo.config, new),
+  }
+  if head is Option::Some { repo.refs.rename(old, new, note, copies=copies).await? }
+  if is_on {
+    repo.refs.lead(new, old, head, note).await?
+  }
+  if old != new {
+    edit::in_file(
+      repo.folder + "/config",
+      f(data: bytes) = Result::Ok(
+        edit::renamed(
+          data,
+          "branch.${short(old)}",
+          Option::Some("branch.${short(new)}"),
+          copies=copies,
+        ),
+      ),
+    ).await?
+  }
+  true
+}
+
+// Why a branch isn't taken away, if it isn't: what it has may be nowhere else. `warns` is what to say either way.
+pub struct Merged { is_so: boolean, warns: string }
+
+// Whether what the branch `name` has is in what it follows, or in `HEAD` if it follows nothing.
+pub f is_merged(repo: Repo, name: string, id: Oid): Task<Result<Merged, GitError>> {
+  let source = revision::source_of(repo)
+  let own = short(name)
+  let commit = Option::Some(Kind::Commit)
+  let head = match repo.refs.resolve("HEAD").await? {
+    Option::Some(head) => Option::Some(head.id),
+    Option::None => Option::None,
+  }
+  let upstream = if name.starts_with("refs/heads/") {
+    revision::upstream(repo, own)
+  } else {
+    Option::None
+  }
+  let other = match upstream {
+    Option::Some(name) => match repo.refs.resolve(name).await? {
+      Option::Some(one) => revision::peel(repo.store, one.id, commit).await?,
+      Option::None => Option::None,
+    },
+    Option::None => Option::None,
+  }
+  let is_in = f(other: Option<Oid>): Task<Result<boolean, GitError>> = match other {
+    Option::Some(other) => walk::is_ancestor(source, id, other).await?,
+    Option::None => false,
+  }
+  let in_head = is_in(head).await?
+  match (other, upstream) {
+    (Option::Some(id), Option::Some(theirs)) => {
+      let is_so = is_in(other).await?
+      let warns = if is_so == in_head || head == other {
+        ""
+      } else if is_so {
+        "deleting branch '${own}' that has been merged to
+         '${theirs}', but not yet merged to HEAD"
+      } else {
+        "not deleting branch '${own}' that is not yet merged to
+         '${theirs}', even though it is merged to HEAD"
+      }
+      Merged { is_so, warns }
+    },
+    _ => Merged { is_so: in_head, warns: "" },
+  }
+}
+
+// Takes the refs `names` away, with the settings of those that are branches.
+pub f remove(repo: Repo, names: [string]): Task<Result<boolean, GitError>> {
+  repo.refs.remove(names).await?
+  for name in names where name.starts_with("refs/heads/") {
+    edit::in_file(
+      repo.folder + "/config",
+      f(data: bytes) = Result::Ok(edit::renamed(data, "branch.${short(name)}", Option::None)),
+    ).await?
+  }
+  true
+}
+
+// What's said in place of a branch's name when `HEAD` isn't on one: `(HEAD detached at v1)`.
+pub f nowhere(repo: Repo, id: Oid): Task<Result<string, GitError>> {
+  let whole = f(name: string): Task<Result<string, GitError>> =
+    match io_if_there(file::read_bytes(repo.folder + "/" + name).await)? {
+      Option::Some(data) => text::trimmed(data).to_text_lossy(),
+      Option::None => "",
+    }
+  let was = head::was_at(repo, id).await?
+  let rebased = whole("rebase-merge/head-name").await? + whole("rebase-apply/head-name").await?
+  let is_bisecting = file::exists(repo.folder + "/BISECT_LOG").await
+  if rebased.starts_with("refs/") {
+    "(no branch, rebasing ${short(rebased)})"
+  } else if rebased != "" {
+    "(no branch, rebasing detached HEAD ${was.name})"
+  } else if is_bisecting {
+    "(no branch, bisect started on ${whole("BISECT_START").await?})"
+  } else if was.name == "" {
+    "(no branch)"
+  } else {
+    "(HEAD detached ${if was.still { "at" } else { "from" }} ${was.name})"
+  }
+}

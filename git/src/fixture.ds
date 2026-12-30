@@ -239,3 +239,35 @@ pub f messy(hash: Hash): Task<Result<Fixture, GitFailed | ProcessError | FileErr
   made.git(["add", "again"]).await?
   made
 }
+
+// One like `history`, with branches that lead elsewhere, tags of all kinds, and refs of a remote that `main` and `behind`
+// follow.
+pub f branched(hash: Hash): Task<Result<Fixture, GitFailed | ProcessError | FileError>> {
+  let made = history(hash).await?
+  let commit = f(branch: string, date: string, message: string) = made.git(
+    ["commit", "-q", "--allow-empty", "-m", message],
+    env=["GIT_COMMITTER_DATE": "${date} +0100", "GIT_AUTHOR_NAME": "Ü ${branch}"],
+  )
+  made.git(["checkout", "-q", "-b", "feat/one"]).await?
+  commit("feat/one", "1700200000", "One\n\nof more\n\nlines").await?
+  made.git(["checkout", "-q", "-b", "behind", "main"]).await?
+  commit("behind", "1700300000", "Behind").await?
+  made.git(["checkout", "-q", "main"]).await?
+  for args in [
+    ["tag", "-a", "-m", "Ten\n\n-----BEGIN PGP SIGNATURE-----\nx", "v1.10", "feat/one"],
+    ["tag", "v1.9"],
+    ["tag", "tree", "HEAD^{tree}"],
+    ["config", "remote.origin.url", "../origin"],
+    ["config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"],
+    ["config", "branch.main.remote", "origin"],
+    ["config", "branch.main.merge", "refs/heads/main"],
+    ["config", "branch.behind.remote", "."],
+    ["config", "branch.behind.merge", "refs/heads/feat/one"],
+    ["config", "branch.feat/one.remote", "origin"],
+    ["config", "branch.feat/one.merge", "refs/heads/gone"],
+    ["update-ref", "refs/remotes/origin/main", "main~1"],
+    ["update-ref", "refs/remotes/origin/dev", "feat/one"],
+    ["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"],
+  ] { made.git(args).await? }
+  made
+}

@@ -1,0 +1,75 @@
+// Making tags: a ref alone, or one to an object with a message, and taking them away.
+use date
+use error::{ GitError }
+use object
+use object::{ Kind }
+use oid::{ Oid }
+use os
+use person
+use person::{ Role }
+use refs
+use refs::{ Note }
+use repository::{ Repo }
+
+pub f ref_of(name: string): Result<string, GitError> {
+  let whole = "refs/tags/" + name
+  if name.starts_with("-") || !refs::is_valid(whole) {
+    Result::Err(GitError::Invalid { why: "'${name}' is not a valid tag name." })?
+  }
+  whole
+}
+
+// Writes the object of the tag `name`, which is on `target`, and gives its id. The message is as it's given.
+pub f write(repo: Repo, name: string, target: Oid, message: bytes): Task<Result<Oid, GitError>> {
+  let kind = match repo.store.about(target).await? {
+    Option::Some(about) => about.kind,
+    Option::None => Result::Err(GitError::Invalid { why: "bad object type." })?,
+  }
+  let by = object::write_person(person::find(repo.config, Role::Committer)?)
+  let head = "object ${target}\ntype ${kind.name()}\ntag ${name}\ntagger ".to_bytes()
+  repo.store.write(Kind::Tag, head + by + b"\n\n" + message).await?
+}
+
+// Has the ref `name` lead to `to`. What it led to before is given, if it's been there: with `moves`, it can be.
+pub f put(
+  repo: Repo,
+  name: string,
+  to: Oid,
+  on: Oid, // what it's a tag of: `to` is that itself if the tag has no object of its own
+  moves: boolean = false,
+  logs: boolean = false,
+): Task<Result<Option<Oid>, GitError>> {
+  let found = repo.refs.resolve(name).await?
+  if found is Option::Some && !moves {
+    let short = name.slice("refs/tags/".length())
+    Result::Err(GitError::Invalid { why: "tag '${short}' already exists" })?
+  }
+  let from = match found { Option::Some(one) => Option::Some(one.id), Option::None => Option::None }
+  let note = Note {
+    by: person::find(repo.config, Role::Committer, strict=false)?,
+    why: said_of(repo, on).await?,
+    begins: logs || refs::is_logged(repo.config, name),
+  }
+  repo.refs.update(name, from, to, note).await?
+  from
+}
+
+// What the log of a tag has, if it has one: `tag: tagging 1a2b3c4 (The subject, 2020-01-02)`.
+f said_of(repo: Repo, id: Oid): Task<Result<string, GitError>> {
+  let object = repo.store.read(id).await?
+  let what = match object.kind {
+    Kind::Commit => {
+      let commit = object::read_commit(object.data, repo.hash)?
+      let when = date::shown(commit.committer, date::named("short")?, date::now())?
+      "${commit.subject().to_text_lossy()}, ${when}"
+    },
+    Kind::Tree => "tree object",
+    Kind::Blob => "blob object",
+    Kind::Tag => "other tag object",
+  }
+  let start = match os::env("GIT_REFLOG_ACTION") {
+    Option::Some(action) => action,
+    Option::None => "tag: tagging ",
+  }
+  "${start}${repo.store.short(id, repo.digits).await?} (${what})"
+}

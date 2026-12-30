@@ -1,0 +1,887 @@
+// How refs are listed: git's formats for them, such as `%(refname:short) %(authordate)`, and what they're sorted by.
+use root::src::date
+use root::src::date::{ Look }
+use root::src::error::{ GitError }
+use root::src::format
+use root::src::head
+use root::src::object
+use root::src::object::{ Commit, Kind, Person, Tag }
+use root::src::oid::{ Hash, Oid }
+use root::src::refs::{ Ref }
+use root::src::repository::{ Repo }
+use root::src::revision
+use root::src::text
+use root::src::walk
+
+// A part of a format. `If` has what's tried, and what's there if that's something, or isn't.
+pub enum Piece {
+  Text(bytes),
+  Value(Field),
+  Align { width: i32, place: Place, inner: [Piece] },
+  If { test: Test, tried: [Piece], then: [Piece], otherwise: [Piece] },
+}
+
+pub enum Place { Left, Middle, Right }
+
+pub enum Test { Something, Equals(string), Differs(string) }
+
+// `%(*authordate:short)`: the `*` is for what a tag is of.
+pub struct Field { name: string, how: string = "", inner: boolean = false }
+
+pub struct Layout { pieces: [Piece], reads: boolean, has_color: boolean }
+
+let NAMES = [
+  "refname",
+  "objecttype",
+  "objectsize",
+  "objectname",
+  "tree",
+  "parent",
+  "numparent",
+  "object",
+  "type",
+  "tag",
+  "author",
+  "authorname",
+  "authoremail",
+  "authordate",
+  "committer",
+  "committername",
+  "committeremail",
+  "committerdate",
+  "tagger",
+  "taggername",
+  "taggeremail",
+  "taggerdate",
+  "creator",
+  "creatordate",
+  "subject",
+  "body",
+  "contents",
+  "raw",
+  "upstream",
+  "symref",
+  "HEAD",
+  "color",
+  "worktreepath",
+  "ahead-behind",
+]
+
+// Those that git has, and we don't.
+let OTHERS = ["push", "deltabase", "describe", "trailers", "flag", "rest", "signature"]
+
+// Those that don't need the object to be read.
+let OUTSIDE = [
+  "refname",
+  "objectname",
+  "upstream",
+  "symref",
+  "HEAD",
+  "color",
+  "worktreepath",
+  "ahead-behind",
+]
+
+f bad<T>(why: string): Result<T, GitError> = Result::Err(GitError::Invalid { why })
+
+pub f field(text: string): Result<Field, GitError> {
+  let inner = text.starts_with("*")
+  let text = if inner { text.slice(1) } else { text }
+  let colon = text.index_of(":")
+  let name = if colon < 0 { text } else { text.slice(0, colon) }
+  if OTHERS.contains(name) {
+    Result::Err(GitError::Unsupported { what: "`%(${name})`" })?
+  }
+  if !NAMES.contains(name) { bad("unknown field name: ${text}")? }
+  Field { name, how: if colon < 0 { "" } else { text.slice(colon + 1) }, inner }
+}
+
+// Reading a format: up to `at`, in as many `%(if)`s and `%(align)`s as there are `open`.
+struct Reading { at: i32, pieces: [Piece], end: string }
+
+pub f parse(format: string): Result<Layout, GitError> {
+  let read = pieces(format.to_bytes(), 0, false)?
+  Layout {
+    pieces: read.pieces,
+    reads: any(read.pieces, f(one: Field) = !OUTSIDE.contains(one.name) || one.inner),
+    has_color: any(read.pieces, f(one: Field) = one.name == "color"),
+  }
+}
+
+f any(pieces: [Piece], test: f(Field): boolean): boolean = pieces.any(f(piece) = match piece {
+  Piece::Text(_) => false,
+  Piece::Value(field) => test(field),
+  Piece::Align { inner } => any(inner, test),
+  Piece::If { tried, then, otherwise } =>
+    any(tried, test) || any(then, test) || any(otherwise, test),
+})
+
+f digit(byte: u8): i32 = if byte >= 48u8 && byte <= 57u8 {
+  byte as i32 - 48
+} else if byte >= 97u8 && byte <= 102u8 {
+  byte as i32 - 87
+} else if byte >= 65u8 && byte <= 70u8 {
+  byte as i32 - 55
+} else {
+  -1
+}
+
+// What's from `from` on, up to the `%(end)`, `%(then)` or `%(else)` that isn't one's in it, or up to its end.
+f pieces(data: bytes, from: i32, is_in: boolean): Result<Reading, GitError> {
+  let none: [Piece] = []
+  let start = Reading { at: from, pieces: none, end: "" }
+  let read = while s.at < data.length() && s.end == "" |start| |s| {
+    let percent = text::find(data, 37u8, s.at)
+    let next = if percent < 0 { data.length() } else { percent }
+    if next > s.at {
+      with_text(s, data.slice(s.at, next), next)
+    } else if data.slice(next + 1, next + 2) == b"(" {
+      let close = text::find(data, 41u8, next)
+      if close < 0 { bad("malformed format string ${data.slice(next).to_text_lossy()}")? }
+      let name = data.slice(next + 2, close).to_text_lossy()
+      let colon = name.index_of(":")
+      let how = if colon < 0 { "" } else { name.slice(colon + 1) }
+      match if colon < 0 { name } else { name.slice(0, colon) } {
+        "end" | "then" | "else" => {
+          if !is_in {
+            bad(if name == "end" {
+              "format: %(end) atom used without corresponding atom"
+            } else {
+              "format: %(${name}) atom used without ${if name == "then" { "an" } else { "a" }} %(if) atom"
+            })?
+          }
+          Reading { ...s, at: close + 1, end: name }
+        },
+        "align" => {
+          let (width, place) = alignment(how)?
+          let inner = pieces(data, close + 1, true)?
+          if inner.end != "end" { bad("format: %(end) atom missing")? }
+          let one = Piece::Align { width, place, inner: inner.pieces }
+          Reading { ...s, at: inner.at, pieces: s.pieces.push(one) }
+        },
+        "if" => {
+          let test = if how == "" {
+            Test::Something
+          } else if how.starts_with("equals=") {
+            Test::Equals(how.slice(7))
+          } else if how.starts_with("notequals=") {
+            Test::Differs(how.slice(10))
+          } else {
+            bad("unrecognized %(if) argument: ${how}")?
+          }
+          let tried = pieces(data, close + 1, true)?
+          if tried.end == "" { bad("format: %(end) atom missing")? }
+          if tried.end != "then" { bad("format: %(if) atom used without a %(then) atom")? }
+          let then = pieces(data, tried.at, true)?
+          let otherwise = if then.end == "else" {
+            pieces(data, then.at, true)?
+          } else {
+            Reading { at: then.at, pieces: none, end: then.end }
+          }
+          if otherwise.end != "end" { bad("format: %(end) atom missing")? }
+          let one = Piece::If {
+            test,
+            tried: tried.pieces,
+            then: then.pieces,
+            otherwise: otherwise.pieces,
+          }
+          Reading { ...s, at: otherwise.at, pieces: s.pieces.push(one) }
+        },
+        _ => {
+          let one = field(name)?
+          if one.name == "color" { format::code_of(one.how)? }
+          Reading { ...s, at: close + 1, pieces: s.pieces.push(Piece::Value(one)) }
+        },
+      }
+    } else if data.slice(next + 1, next + 2) == b"%" {
+      with_text(s, b"%", next + 2)
+    } else {
+      let hex = data.slice(next + 1, next + 3)
+      let value = if hex.length() == 2 && digit(hex[0]) >= 0 && digit(hex[1]) >= 0 {
+        digit(hex[0]) * 16 + digit(hex[1])
+      } else {
+        -1
+      }
+      if value < 0 { with_text(s, b"%", next + 1) }
+      else { with_text(s, [value as u8].to_bytes(), next + 3) }
+    }
+  }
+  read
+}
+
+f with_text(s: Reading, more: bytes, at: i32): Reading = match s.pieces.last() {
+  Option::Some(Piece::Text(text)) => Reading {
+    ...s,
+    at,
+    pieces: s.pieces.set(s.pieces.length() - 1, Piece::Text(text + more)),
+  },
+  _ => Reading { ...s, at, pieces: s.pieces.push(Piece::Text(more)) },
+}
+
+// `30`, `30,right`, or `width=30,position=right`.
+f alignment(how: string): Result<(i32, Place), GitError> {
+  let place = f(name: string): Option<Place> = match name {
+    "left" => Option::Some(Place::Left),
+    "middle" => Option::Some(Place::Middle),
+    "right" => Option::Some(Place::Right),
+    _ => Option::None,
+  }
+  let done = for part in how.split(",") |(-1i32, Place::Left)| |s| {
+    let value = match part.strip_prefix("position=") {
+      Option::Some(value) => value,
+      Option::None => match part.strip_prefix("width=") {
+        Option::Some(value) => value,
+        Option::None => part,
+      },
+    }
+    match (place(value), value.to_number()) {
+      (Option::Some(place), _) => (s.0, place),
+      (_, Option::Some(number)) => (number as i32, s.1),
+      _ => bad("unrecognized %(align) argument: ${part}")?,
+    }
+  }
+  if done.0 < 0 { bad("positive width expected with the %(align) atom")? }
+  done
+}
+
+// What refs are listed in. `on` is the ref that `HEAD` leads to, or "".
+pub struct Scene { repo: Repo, now: i64, on: string, colors: boolean = false }
+
+pub f scene(repo: Repo, colors: boolean = false): Task<Result<Scene, GitError>> {
+  let on = match repo.refs.resolve("HEAD").await? {
+    Option::Some(head) => head.leads_to,
+    Option::None => "",
+  }
+  Scene { repo, now: date::now(), on, colors }
+}
+
+// A ref with its object, if that's been read.
+pub struct Item { one: Ref, own: Read, inner: Option<Read> = Option::None }
+
+pub struct Read { id: Oid, kind: Kind, data: bytes, commit: Option<Commit>, tag: Option<Tag> }
+
+// `one` as it's listed. If `reads` isn't set, its object isn't looked at.
+pub f item(repo: Repo, one: Ref, reads: boolean): Task<Result<Item, GitError>> {
+  if !reads {
+    let own = Read {
+      id: one.id,
+      kind: Kind::Blob,
+      data: b"",
+      commit: Option::None,
+      tag: Option::None,
+    }
+    Item { one, own }
+  } else {
+    let read = f(id: Oid): Task<Result<Read, GitError>> {
+      let object = match repo.store.read_if_there(id).await? {
+        Option::Some(object) => object,
+        Option::None => bad("missing object ${id} for ${one.name}")?,
+      }
+      let { kind, data } = object
+      Read {
+        id,
+        kind,
+        data,
+        commit: if kind is Kind::Commit {
+          Option::Some(object::read_commit(data, repo.hash)?)
+        } else {
+          Option::None
+        },
+        tag: if kind is Kind::Tag {
+          Option::Some(object::read_tag(data, repo.hash)?)
+        } else {
+          Option::None
+        },
+      }
+    }
+    let own = read(one.id).await?
+    let inner = match own.tag {
+      Option::Some(tag) => Option::Some(read(tag.target).await?),
+      Option::None => Option::None,
+    }
+    Item { one, own, inner }
+  }
+}
+
+// What a layout says of `item`, without an end to its line.
+pub f shown(scene: Scene, layout: Layout, item: Item): Task<Result<bytes, GitError>> {
+  let text = joined(scene, layout.pieces, item).await?
+  if layout.has_color && scene.colors { text + b"\x1b[m" } else { text }
+}
+
+f joined(scene: Scene, pieces: [Piece], item: Item): Task<Result<bytes, GitError>> =
+  for piece in pieces |b""| |out| {
+    let more = match piece {
+      Piece::Text(text) => text,
+      Piece::Value(field) => value(scene, field, item).await?,
+      Piece::Align { width, place, inner } =>
+        aligned(joined(scene, inner, item).await?, width, place),
+      Piece::If { test, tried, then, otherwise } => {
+        let value = joined(scene, tried, item).await?
+        let is_so = match test {
+          Test::Something => text::trimmed(value).length() > 0,
+          Test::Equals(other) => value == other.to_bytes(),
+          Test::Differs(other) => value != other.to_bytes(),
+        }
+        joined(scene, if is_so { then } else { otherwise }, item).await?
+      },
+    }
+    out + more
+  }
+
+pub f aligned(text: bytes, width: i32, place: Place): bytes {
+  let left = width - text::columns(text.to_text_lossy())
+  let gap = f(count: i32) = " ".repeat(count).to_bytes()
+  if left <= 0 {
+    text
+  } else {
+    match place {
+      Place::Left => text + gap(left),
+      Place::Right => gap(left) + text,
+      Place::Middle => gap(left / 2) + text + gap(left - left / 2),
+    }
+  }
+}
+
+pub f value(scene: Scene, field: Field, item: Item): Task<Result<bytes, GitError>> {
+  let { name, how, inner } = field
+  if !inner {
+    let { one } = item
+    match name {
+      "refname" => named(scene.repo, one.name, how).await?.to_bytes(),
+      "symref" => (if one.leads_to == "" {
+        ""
+      } else {
+        named(scene.repo, one.leads_to, how).await?
+      }).to_bytes(),
+      "HEAD" => if one.name == scene.on || one.name.starts_with("(") { b"*" } else { b" " },
+      "color" => if scene.colors { format::code_of(how)?.to_bytes() } else { b"" },
+      "upstream" => upstream(scene, one, how).await?.to_bytes(),
+      "worktreepath" => worktree(scene, one).await?.to_bytes(),
+      "ahead-behind" => apart(scene, one, how).await?.to_bytes(),
+      _ => of_object(scene, field, item.own).await?,
+    }
+  } else {
+    match item.inner {
+      Option::Some(inner) => of_object(scene, field, inner).await?,
+      Option::None => b"",
+    }
+  }
+}
+
+// The name of a ref: all of it, the shortest that's clear, or without some of its parts.
+f named(repo: Repo, name: string, how: string): Task<Result<string, GitError>> {
+  let parts = name.split("/")
+  let length = parts.length()
+  let count = f(text: string): Result<i32, GitError> = match text.to_number() {
+    Option::Some(number) => number as i32,
+    Option::None => bad("Integer value expected refname:${how}")?,
+  }
+  // (A count below 0 is of those that stay.)
+  let kept = f(count: i32) = if count < 0 { length + count } else { count }
+  let from = f(at: i32) = if at < 0 { 0 } else if at > length { length } else { at }
+  // (What's said for a `HEAD` that's on no branch isn't a name.)
+  if how == "" || name.starts_with("(") {
+    name
+  } else if how == "short" {
+    revision::shortened(repo, name).await?
+  } else if how.starts_with("lstrip=") || how.starts_with("strip=") {
+    parts.slice(from(kept(count(how.slice(how.index_of("=") + 1))?))).join("/")
+  } else if how.starts_with("rstrip=") {
+    parts.slice(0, from(length - kept(count(how.slice(7))?))).join("/")
+  } else {
+    bad("unrecognized %(refname) argument: ${how}")?
+  }
+}
+
+f upstream(scene: Scene, one: Ref, how: string): Task<Result<string, GitError>> {
+  let { repo } = scene
+  let branch = match one.name.strip_prefix("refs/heads/") {
+    Option::Some(name) => name,
+    Option::None => "",
+  }
+  let setting = f(key: string) = match repo.config.get("branch.${branch}.${key}") {
+    Option::Some(value) => value,
+    Option::None => "",
+  }
+  match if branch == "" { Option::None } else { revision::upstream(repo, branch) } {
+    Option::Some(other) => match how {
+      "remotename" => setting("remote"),
+      "remoteref" => setting("merge"),
+      _ => {
+        let hows = how.split(",")
+        let is_short = hows.contains("trackshort")
+        if hows.contains("track") || is_short {
+          let (open, close) = if hows.contains("nobracket") { ("", "") } else { ("[", "]") }
+          match repo.refs.resolve(other).await? {
+            Option::Some(theirs) => {
+              let (ahead, behind) = walk::apart(revision::source_of(repo), one.id, theirs.id).await?
+              if is_short {
+                (if behind > 0 { "<" } else { "" })
+                  + (if ahead > 0 { ">" } else { "" })
+                  + (if ahead == 0 && behind == 0 { "=" } else { "" })
+              } else if ahead == 0 && behind == 0 {
+                ""
+              } else {
+                let both = [
+                  if ahead > 0 { "ahead ${ahead}" } else { "" },
+                  if behind > 0 { "behind ${behind}" } else { "" },
+                ]
+                open + (for one in both where one != "" { one }).join(", ") + close
+              }
+            },
+            Option::None => if is_short { "" } else { open + "gone" + close },
+          }
+        } else {
+          named(repo, other, how).await?
+        }
+      },
+    },
+    Option::None => "",
+  }
+}
+
+f worktree(scene: Scene, one: Ref): Task<Result<string, GitError>> = match scene.repo.work_tree {
+  Option::Some(top) => if one.name == scene.on {
+    top
+  } else if one.name.starts_with("refs/heads/") {
+    match head::elsewhere(scene.repo, one.name).await? {
+      Option::Some(path) => path,
+      Option::None => "",
+    }
+  } else {
+    ""
+  },
+  Option::None => "",
+}
+
+// How many commits a ref has that `other` hasn't, and the other way round.
+f apart(scene: Scene, one: Ref, other: string): Task<Result<string, GitError>> {
+  let { repo } = scene
+  let commit = Option::Some(Kind::Commit)
+  let id = match revision::find(repo, other).await? {
+    Option::Some(id) => id,
+    Option::None => bad("failed to find '${other}'")?,
+  }
+  match (
+    revision::peel(repo.store, one.id, commit).await?,
+    revision::peel(repo.store, id, commit).await?,
+  ) {
+    (Option::Some(one), Option::Some(other)) => {
+      let (ahead, behind) = walk::apart(revision::source_of(repo), one, other).await?
+      "${ahead} ${behind}"
+    },
+    _ => "",
+  }
+}
+
+f of_object(scene: Scene, field: Field, read: Read): Task<Result<bytes, GitError>> {
+  let { name, how } = field
+  let { commit, tag } = read
+  match name {
+    "objecttype" => read.kind.name().to_bytes(),
+    "objectsize" => if how == "" {
+      "${read.data.length()}".to_bytes()
+    } else {
+      Result::Err(GitError::Unsupported { what: "`%(objectsize:${how})`" })?
+    },
+    "objectname" => id_as(scene, read.id, how).await?,
+    "tree" => match commit {
+      Option::Some(commit) => id_as(scene, commit.tree, how).await?,
+      Option::None => b"",
+    },
+    "parent" => match commit {
+      Option::Some(commit) => {
+        let ids = for id in commit.parents { id_as(scene, id, how).await?.to_text_lossy() }
+        ids.join(" ").to_bytes()
+      },
+      Option::None => b"",
+    },
+    "numparent" => match commit {
+      Option::Some(commit) => "${commit.parents.length()}".to_bytes(),
+      Option::None => b"",
+    },
+    "object" => match tag { Option::Some(tag) => tag.target.hex().to_bytes(), Option::None => b"" },
+    "type" => match tag { Option::Some(tag) => tag.kind.name().to_bytes(), Option::None => b"" },
+    "tag" => match tag { Option::Some(tag) => tag.name, Option::None => b"" },
+    "raw" => match how {
+      "" => read.data,
+      "size" => "${read.data.length()}".to_bytes(),
+      _ => bad("unrecognized %(raw) argument: ${how}")?,
+    },
+    "subject" | "body" | "contents" => match (commit, tag) {
+      (Option::Some(commit), _) => of_message(commit.message, name, how)?,
+      (_, Option::Some(tag)) => of_message(tag.message, name, how)?,
+      _ => b"",
+    },
+    _ => match who(name, read) {
+      Option::Some(person) => of_person(scene, person, name, how)?,
+      Option::None => b"",
+    },
+  }
+}
+
+f who(name: string, read: Read): Option<Person> = match (read.commit, read.tag) {
+  (Option::Some(commit), _) => if name.starts_with("author") {
+    Option::Some(commit.author)
+  } else if name.starts_with("committer") || name.starts_with("creator") {
+    Option::Some(commit.committer)
+  } else {
+    Option::None
+  },
+  (_, Option::Some(tag)) => if name.starts_with("tagger") || name.starts_with("creator") {
+    tag.tagger
+  } else {
+    Option::None
+  },
+  _ => Option::None,
+}
+
+f of_person(
+  scene: Scene,
+  person: Person,
+  name: string,
+  how: string,
+): Result<bytes, GitError> = if name.ends_with("date") {
+  date::shown(person, date::named(if how == "" { "default" } else { how })?, scene.now)?.to_bytes()
+} else if name.ends_with("name") {
+  person.name
+} else if name.ends_with("email") {
+  match how {
+    "" => b"<" + person.email + b">",
+    "trim" => person.email,
+    "localpart" => {
+      let at = text::find(person.email, 64u8, 0)
+      if at < 0 { person.email } else { person.email.slice(0, at) }
+    },
+    _ => Result::Err(GitError::Unsupported { what: "`%(${name}:${how})`" })?,
+  }
+} else {
+  object::write_person(person)
+}
+
+f id_as(scene: Scene, id: Oid, how: string): Task<Result<bytes, GitError>> = if how == "" {
+  id.hex().to_bytes()
+} else if how == "short" {
+  scene.repo.store.short(id, scene.repo.digits).await?.to_bytes()
+} else {
+  match how.strip_prefix("short=") {
+    Option::Some(digits) => match digits.to_number() {
+      Option::Some(digits) => scene.repo.store.short(id, digits as i32).await?.to_bytes(),
+      Option::None => bad("positive value expected objectname:${how}")?,
+    },
+    Option::None => bad("unrecognized %(objectname) argument: ${how}")?,
+  }
+}
+
+let SIGNATURES = [
+  b"-----BEGIN PGP SIGNATURE-----",
+  b"-----BEGIN PGP MESSAGE-----",
+  b"-----BEGIN SIGNED MESSAGE-----",
+  b"-----BEGIN SSH SIGNATURE-----",
+]
+
+// Where the signature at the end of `message` starts, if there's one.
+pub f signature_at(message: bytes): i32 {
+  let done = while s.at < message.length() |{ at: 0i32, found: message.length() }| |s| {
+    let end = text::line_end(message, s.at)
+    let line = message.slice(s.at, end)
+    let is_it = SIGNATURES.any(f(one) = line.starts_with(one))
+    if is_it { { at: end + 1, found: s.at } } else { { ...s, at: end + 1 } }
+  }
+  done.found
+}
+
+f of_message(message: bytes, name: string, how: string): Result<bytes, GitError> {
+  let parts = object::parts_of(message)
+  let signed = signature_at(message)
+  let (start, end) = (parts.start, if signed < parts.start { parts.start } else { signed })
+  let body = if parts.body > end { end } else { parts.body }
+  match (name, how) {
+    ("subject", "") => parts.subject,
+    ("contents", "subject") => parts.subject,
+    ("subject", "sanitize") => sanitized(parts.subject),
+    ("body", "") => message.slice(body),
+    ("contents", "") => message.slice(start),
+    ("contents", "body") => message.slice(body, end),
+    ("contents", "signature") => message.slice(end),
+    ("contents", "size") => "${message.length() - start}".to_bytes(),
+    _ => match how.strip_prefix("lines=") {
+      Option::Some(count) => match count.to_number() {
+        Option::Some(count) => first_lines(message.slice(start, end), count as i32),
+        Option::None => bad("positive value expected contents:lines=${count}")?,
+      },
+      Option::None => bad("unrecognized %(${name}) argument: ${how}")?,
+    },
+  }
+}
+
+pub f first_lines(data: bytes, count: i32): bytes {
+  let lines = text::lines(data)
+  for i in 0..lines.length() where i < count |b""| |all|
+    all + (if i > 0 { b"\n    " } else { b"" }) + lines[i]
+}
+
+// As a name for a file: what isn't a letter, a digit, `.` or `_` is a `-`, but not several.
+f sanitized(subject: bytes): bytes {
+  let done = for byte in subject.to_array() |{ out: b"", gap: 2i32 }| |s| {
+    let is_plain =
+      text::is_digit(byte)
+        || byte >= 65u8 && byte <= 90u8
+        || byte >= 97u8 && byte <= 122u8
+        || byte == 46u8
+        || byte == 95u8
+    if !is_plain {
+      { ...s, gap: s.gap | 1 }
+    } else if byte == 46u8 && s.out.ends_with(b".") && s.gap == 0 {
+      s
+    } else {
+      { out: s.out + (if s.gap == 1 { b"-" } else { b"" }) + [byte].to_bytes(), gap: 0 }
+    }
+  }
+  let end = while i > 0
+    && (done.out[i - 1] == 46u8 || done.out[i - 1] == 45u8) |done.out.length()| |i| i - 1
+  done.out.slice(0, end)
+}
+
+// What refs are sorted by. `down` is for the largest first.
+pub struct Key { field: Field, down: boolean, version: boolean }
+
+// `-authordate`, or `version:refname`.
+pub f key(text: string): Result<Key, GitError> {
+  let down = text.starts_with("-")
+  let own = if down { text.slice(1) } else { text }
+  let version = own.starts_with("version:") || own.starts_with("v:")
+  let own = if version { own.slice(own.index_of(":") + 1) } else { own }
+  Key { field: field(own)?, down, version }
+}
+
+struct Sorted { item: Item, values: [bytes] }
+
+let NUMBERS = [
+  "objectsize",
+  "numparent",
+  "authordate",
+  "committerdate",
+  "taggerdate",
+  "creatordate",
+]
+
+// `items`, by `keys`: the last counts most. Those that are the same by all of them are by name.
+pub f sorted(
+  scene: Scene,
+  items: [Item],
+  keys: [Key],
+  any_case: boolean = false,
+): Task<Result<[Item], GitError>> {
+  let keys = if keys.length() == 0 && any_case { [key("refname")?] } else { keys }
+  let all = for item in items {
+    let values = for key in keys {
+      if key.field.name.ends_with("date") {
+        let own = if key.field.inner { item.inner } else { Option::Some(item.own) }
+        let person = match own {
+          Option::Some(read) => who(key.field.name, read),
+          Option::None => Option::None,
+        }
+        match person { Option::Some(person) => "${person.time}".to_bytes(), Option::None => b"0" }
+      } else {
+        value(scene, key.field, item).await?
+      }
+    }
+    Sorted { item, values }
+  }
+  let comes_first = f(one: Sorted, other: Sorted): boolean {
+    let order = for i in 0..keys.length() |0i32| |order| {
+      let at = keys.length() - 1 - i
+      if order != 0 {
+        order
+      } else {
+        let own = compared(one.values[at], other.values[at], keys[at], any_case)
+        if keys[at].down { -own } else { own }
+      }
+    }
+    if order != 0 { order < 0 } else { one.item.one.name < other.item.one.name }
+  }
+  for one in in_order(all, comes_first) { one.item }
+}
+
+f compared(one: bytes, other: bytes, key: Key, any_case: boolean): i32 {
+  let order = f(is_less: boolean, is_same: boolean) = if is_same {
+    0
+  } else if is_less {
+    -1
+  } else {
+    1
+  }
+  if NUMBERS.contains(key.field.name) {
+    let number = f(text: bytes) = match text::decimal(text) {
+      Option::Some(number) => number,
+      Option::None => 0i64,
+    }
+    order(number(one) < number(other), number(one) == number(other))
+  } else if key.version {
+    by_version(one, other)
+  } else if any_case {
+    let small = f(text: bytes) = text.to_text_lossy().to_lowercase()
+    order(small(one) < small(other), small(one) == small(other))
+  } else {
+    order(one < other, one == other)
+  }
+}
+
+// (Two sorted halves make a whole.)
+f in_order<T>(all: [T], comes_first: f(T, T): boolean): [T] {
+  let length = all.length()
+  if length < 2 {
+    all
+  } else {
+    let one = in_order(all.slice(0, length / 2), comes_first)
+    let other = in_order(all.slice(length / 2), comes_first)
+    let none: [T] = []
+    let start = { out: none, i: 0i32, j: 0i32 }
+    let done = while s.i < one.length() && s.j < other.length() |start| |s| if comes_first(
+      other[s.j],
+      one[s.i],
+    ) {
+      { ...s, out: s.out.push(other[s.j]), j: s.j + 1 }
+    } else {
+      { ...s, out: s.out.push(one[s.i]), i: s.i + 1 }
+    }
+    done.out + one.slice(done.i) + other.slice(done.j)
+  }
+}
+
+// Which of two versions is the lower, as in `v1.9` and `v1.10`: below 0 if it's `one`. Numbers that start with a 0 are
+// as if there was a point before them.
+pub f by_version(one: bytes, other: bytes): i32 {
+  let length = if one.length() < other.length() { one.length() } else { other.length() }
+  let at = while i < length && one[i] == other[i] |0i32| |i| i + 1
+  if at == one.length() && at == other.length() {
+    0
+  } else {
+    let byte = f(text: bytes, i: i32): u8 = if i < text.length() { text[i] } else { 0u8 }
+    let begin = while i > 0 && text::is_digit(one[i - 1]) |at| |i| i - 1
+    let end = f(text: bytes): i32 = while i < text.length() && text::is_digit(text[i]) |at| |i|
+      i + 1
+    let plain = if byte(one, at) < byte(other, at) { -1 } else { 1 }
+    let (own, theirs) = (text::is_digit(byte(one, at)), text::is_digit(byte(other, at)))
+    // What they have the same of the number, if they're in one: only zeros, or another that starts with one?
+    let is_part = begin < at && one[begin] == 48u8
+    let is_zeros = is_part && one.slice(begin, at).to_array().all(f(byte) = byte == 48u8)
+    if is_part && !is_zeros {
+      plain
+    } else if is_zeros {
+      if own && !theirs { -1 } else if theirs && !own { 1 } else { plain }
+    } else if !own && !theirs || begin == at && !(own && theirs) {
+      plain
+    } else if begin == at && (byte(one, at) == 48u8 || byte(other, at) == 48u8) {
+      plain
+    } else if end(one) != end(other) {
+      if end(one) < end(other) { -1 } else { 1 }
+    } else {
+      plain
+    }
+  }
+}
+
+use root::src::config
+use root::src::fixture
+use root::src::repository
+
+test "puts versions in order" {
+  let all = [
+    "v1",
+    "v1.0",
+    "v1.01",
+    "v1.1",
+    "v1.1-rc",
+    "v1.2",
+    "v1.09",
+    "v1.9",
+    "v1.10",
+    "v1.010",
+    "v1.00",
+    "v1.001",
+    "v1.0a",
+    "v2",
+    "va",
+    "v01",
+    "1",
+    "10",
+    "010",
+    "09",
+  ]
+  let sorted = in_order(
+    for name in all.reverse() { name.to_bytes() },
+    f(one: bytes, other: bytes) = by_version(one, other) < 0,
+  )
+  with let made = fixture::empty(Hash::Sha1).await? {
+    made.commit("One", "a", "a").await?
+    for name in all { made.git(["tag", name]).await? }
+    let git = made.git(["tag", "--sort=version:refname"]).await?
+    assert((for name in sorted { name.to_text_lossy() + "\n" }).join("") == git)
+  }
+}
+
+test "says what's wrong with a format" {
+  let why = f(format: string) = match parse(format) {
+    Result::Ok(_) => "",
+    Result::Err(error) => error.message(),
+  }
+  assert(why("%(refname) %% %41 %zz") == "")
+  assert(why("a %(nope) b") == "unknown field name: nope")
+  assert(why("%(refname") == "malformed format string %(refname")
+  assert(why("%(if)x%(end)") == "format: %(if) atom used without a %(then) atom")
+  assert(why("x%(end)") == "format: %(end) atom used without corresponding atom")
+  assert(why("%(align:3)x") == "format: %(end) atom missing")
+}
+
+test "shows refs as git does, in its order" {
+  let formats = [
+    "%(refname)|%(refname:short)|%(refname:lstrip=1)|%(refname:rstrip=1)|%(refname:lstrip=-1)|%(HEAD)",
+    "%(objecttype) %(objectsize) %(objectname:short) %(tree:short) %(parent:short=5) %(numparent)",
+    "%(tag)|%(type)|%(object)|%(*objectname)|%(*subject)|%(creator)|%(taggeremail)",
+    "%(authorname)%(authoremail:trim)%(committeremail:localpart)|%(authordate:iso)|%(creatordate:short)",
+    "%(subject)|%(subject:sanitize)|%(contents:body)|%(contents:signature)|%(contents:lines=3)",
+    "%(contents)|%(body)|%(contents:size)",
+    "%(upstream)|%(upstream:short)|%(upstream:track)|%(upstream:trackshort)|%(upstream:remoteref)",
+    "%(upstream:track,nobracket)|%(symref)|%(symref:short)|%(ahead-behind:main)",
+    "%(align:12,right)%(refname:lstrip=2)%(end)|%(align:width=14,position=middle)%(authorname)%(end)|",
+    "%(if)%(upstream)%(then)yes%(else)no%(end)%(if:equals=main)%(refname:short)%(then)!%(end)%41%%",
+  ]
+  for hash in [Hash::Sha1, Hash::Sha256] {
+    with let made = fixture::branched(hash).await? {
+      let repo = repository::find(made.path, config::NONE).await?
+      let scene = scene(repo).await?
+      let list = f(format: string, keys: [string]): Task<Result<string, GitError>> {
+        let layout = parse(format)?
+        let none: [Item] = []
+        let items = for one in repo.refs.list().await?.refs |none| |all|
+          all.push(item(repo, one, true).await?)
+        let sorted = sorted(scene, items, for text in keys { key(text)? }).await?
+        let start: [string] = []
+        let lines = for one in sorted |start| |all|
+          all.push(shown(scene, layout, one).await?.to_text_lossy() + "\n")
+        lines.join("")
+      }
+      for format in formats {
+        assert(
+          list(format, []).await? == made.git(["for-each-ref", "--format=${format}"]).await?,
+          format,
+        )
+      }
+      for keys in [
+        ["-refname"],
+        ["creatordate"],
+        ["-authordate", "objecttype"],
+        ["version:refname"],
+        ["-numparent", "-v:refname"],
+        ["objectsize"],
+      ] {
+        let args = for one in keys { "--sort=${one}" }
+        let git = made.git(["for-each-ref", "--format=%(refname)"] + args).await?
+        assert(list("%(refname)", keys).await? == git, keys.join(" "))
+      }
+    }
+  }
+}

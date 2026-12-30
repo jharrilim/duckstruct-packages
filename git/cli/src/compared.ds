@@ -1,5 +1,8 @@
 // For tests: what a command prints next to what git does.
+use file
+use git::error::{ io_if_there }
 use git::fixture::{ Fixture, GitFailed }
+use out::{ Out }
 use setup::{ Setup }
 
 // To run a command in the repository `made`, with these settings.
@@ -24,3 +27,66 @@ pub f tried(made: Fixture, settings: [string], args: [string]): Task<(boolean, s
     Result::Ok(text) => (true, text),
     Result::Err(_) => (false, ""),
   }
+
+// What a repository has, but for its objects and files.
+pub f state(made: Fixture): Task<Result<string, GitFailed | ProcessError>> {
+  let refs = made.git([
+    "for-each-ref",
+    "--format=%(refname) %(if)%(tag)%(then)%(contents)%(if:equals=commit)%(*objecttype)%(then)%(*objectname)%(else)%(*objecttype)%(end)%(else)%(objectname)%(end) %(symref)",
+  ]).await?
+  let settings = made.git(["config", "--local", "--list"]).await?
+  let index = made.git(["ls-files", "-s"]).await?
+  let status = made.git(["status", "--porcelain=v2", "--branch"]).await?
+  refs + settings + logs(made).await? + index + status
+}
+
+// What each ref has been, without the ids of tags, as they have times in them.
+f logs(made: Fixture): Task<Result<string, GitFailed | ProcessError>> {
+  let names = made.git(["for-each-ref", "--format=%(refname)"]).await?.lines()
+  let none: [string] = []
+  let all = for name in ["HEAD"] + names |none| |all| match io_if_there(
+    file::read_bytes("${made.path}/.git/logs/${name}").await,
+  ) {
+    Result::Ok(Option::Some(data)) => {
+      let lines = for line in data.to_text_lossy().lines() {
+        let why = line.slice(line.index_of("\t") + 1)
+        if name.starts_with("refs/tags/") { why } else { line.slice(0, 82) + why }
+      }
+      all + [name] + lines
+    },
+    _ => all,
+  }
+  all.join("\n")
+}
+
+// Settings that have us be who git is in the tests, at the same time.
+pub f as_git(made: Fixture, settings: [string] = []): Setup =
+  setup_for(made, ["user.name=A Goose", "user.email=goose@example.com"] + settings)
+
+// The first line that's different.
+f unlike(one: string, other: string): string {
+  let (ours, git) = (one.split("\n"), other.split("\n"))
+  let at = while i < ours.length() && i < git.length() && ours[i] == git[i] |0i32| |i| i + 1
+  let line = f(all: [string]) = if at < all.length() { all[at] } else { "nothing" }
+  if one == other { "" } else { "${line(ours)}\n  and git's: ${line(git)}" }
+}
+
+// Does `commands`, one after another, in one of two that are the same, and git does them in the other: what's printed and
+// what's there then has to be the same, and so does whether it could be done.
+pub f same(
+  ours: Fixture,
+  theirs: Fixture,
+  commands: [[string]],
+  run: f([string]): Task<Result<(i32, Out), Error>>,
+): Task<Result<boolean, GitFailed | ProcessError>> {
+  for args in commands {
+    let own = match run(args).await {
+      Result::Ok((0, out)) => (true, out.held.to_text_lossy()),
+      _ => (false, ""),
+    }
+    let shown = args.join(" ")
+    assert(own == tried(theirs, [], args).await, shown)
+    assert(unlike(state(ours).await?, state(theirs).await?) == "", shown)
+  }
+  true
+}
