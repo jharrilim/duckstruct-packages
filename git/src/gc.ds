@@ -1,0 +1,253 @@
+// Tidying up a repository: refs and objects are put together in few files, and what's not needed any more goes, once it's
+// old enough.
+use commit_graph
+use config
+use config::{ Config }
+use date
+use error::{ GitError, io, io_if_there }
+use expire
+use file
+use fs
+use hooks
+use object::{ Kind }
+use oid::{ Oid }
+use os
+use prune
+use repack
+use repack::{ Lost }
+use repository
+use repository::{ Repo }
+use revision
+use store::packs
+use store::packs::{ Own }
+use store::write_pack::{ Search }
+
+pub struct Order {
+  // Only if there are many files, and then only as much as needed.
+  auto: boolean = false,
+  // Whether to look for better deltas, which takes much longer.
+  thorough: boolean = false,
+  // What nothing leads to goes if it's as old as this, in seconds, or older. Without it, all of it stays.
+  before: Option<i64>,
+  // Whether what nothing leads to is put in a pack of its own until then, and not in many files.
+  together: boolean = true,
+  // Whether the largest pack stays as it is. If it isn't said, the settings say which do.
+  keeps_largest: Option<boolean> = Option::None,
+  // Even if it's said to be running already.
+  forced: boolean = false,
+}
+
+pub enum News {
+  Starting, // with `auto`: there's something to do
+  Counted(i32),
+  Written { count: i32, of: i32 },
+  StillMany, // with `auto`: there are many files still, whose objects nothing leads to, but which aren't old enough
+}
+
+// How much there is to do.
+enum Needed { Nothing, Files, All }
+
+let FOREVER = 9223372036854775807i64
+
+// Whether it did anything.
+pub f run(repo: Repo, order: Order, now: i64, tell: f(News)): Task<Result<boolean, GitError>> {
+  let { config } = repo
+  if config.get("gc.recentobjectshook") is Option::Some {
+    Result::Err(GitError::Unsupported { what: "the setting `gc.recentObjectsHook`" })?
+  }
+  let needed = if order.auto { needed(repo).await? } else { Needed::All }
+  if needed is Needed::Nothing || order.auto && !is_let(repo).await? {
+    false
+  } else {
+    let path = repo.folder + "/gc.pid"
+    let other = running(path, now).await?
+    match if order.forced { Option::None } else { other } {
+      Option::Some((host, pid)) => if order.auto {
+        false
+      } else {
+        Result::Err(GitError::Invalid {
+          why: "gc is already running on machine '${host}' pid ${pid} (use --force if not)",
+        })?
+      },
+      Option::None => {
+        if order.auto { tell(News::Starting) }
+        fs::place(path, "${os::pid()} ${os::hostname()}".to_bytes()).await?
+        fs::ours(path)
+        let done = tidy(repo, order, needed, now, tell).await
+        let _ = file::remove(path).await
+        fs::not_ours(path)
+        done?
+      },
+    }
+  }
+}
+
+f tidy(
+  repo: Repo,
+  order: Order,
+  needed: Needed,
+  now: i64,
+  tell: f(News),
+): Task<Result<boolean, GitError>> {
+  let { config } = repo
+  if config.get("gc.packrefs") == Option::Some("notbare") && repo.work_tree is Option::Some
+    || config.get("gc.packrefs") != Option::Some("notbare") && config.is_on("gc.packrefs", true) {
+    pack_refs(repo, true, false).await?
+  }
+  expire::run(repo, expire::logged(repo).await?, expire::Order {}, now).await?
+  let whole = needed is Needed::All
+  let since = match order.before { Option::Some(time) => time, Option::None => -1i64 }
+  let lost = if since == FOREVER || !whole {
+    Lost::Gone
+  } else if order.together {
+    Lost::Together(since)
+  } else {
+    Lost::Alone(since)
+  }
+  let number = f(name: string, usual: i32): i32 = number_of(config, name, usual as i64) as i32
+  let search = if order.thorough {
+    Search {
+      anew: true,
+      window: number("gc.aggressivewindow", 250),
+      depth: number("gc.aggressivedepth", 50),
+    }
+  } else {
+    search_of(config)
+  }
+  let kept = if whole { large(repo, order).await? } else { [] }
+  repack::run(
+    repo,
+    repack::Order {
+      whole,
+      removes: true,
+      lost,
+      local: true,
+      search,
+      kept,
+      repeats: config.is_on("repack.packkeptobjects", false),
+      informs: config.is_on("repack.updateserverinfo", true),
+    },
+    f(news: repack::News) = match news {
+      repack::News::Counted(count) => tell(News::Counted(count)),
+      repack::News::Written { count, of } => tell(News::Written { count, of }),
+    },
+  ).await?
+  let after = repository::again(repo).await?
+  match order.before {
+    Option::Some(before) => { prune::run(after, prune::Order { before }).await?; {} },
+    Option::None => {},
+  }
+  if config.is_on("gc.writecommitgraph", true) { commit_graph::write(after).await? }
+  if order.auto && has_many_files(after).await? { tell(News::StillMany) }
+  true
+}
+
+// How deltas are found, by the settings.
+pub f search_of(config: Config): Search = Search {
+  anew: false,
+  window: number_of(config, "pack.window", 10i64) as i32,
+  depth: number_of(config, "pack.depth", 50i64) as i32,
+}
+
+f number_of(config: Config, name: string, usual: i64): i64 = match config.get(name) {
+  Option::Some(value) => match config::number_in(value) {
+    Option::Some(number) => if number < 0i64 || number > 0x7fffffffffi64 { usual } else { number },
+    Option::None => usual,
+  },
+  Option::None => usual,
+}
+
+// Puts refs in one file: see `Refs.pack_all`. It gives the names of those that lead to nothing.
+pub f pack_refs(repo: Repo, all: boolean, keeps: boolean): Task<Result<[string], GitError>> {
+  let { store } = repo
+  repo.refs.pack_all(
+    all,
+    keeps,
+    f(id: Oid): Task<Result<Option<Oid>, GitError>> = match store.about(id).await? {
+      Option::Some(about) => if about.kind == Kind::Tag {
+        match revision::peel(store, id, Option::None).await {
+          Result::Ok(Option::Some(end)) => Option::Some(end),
+          _ => Option::Some(id),
+        }
+      } else {
+        Option::Some(id)
+      },
+      Option::None => Option::None,
+    },
+  ).await?
+}
+
+// The packs that stay as they are because they're so large.
+f large(repo: Repo, order: Order): Task<Result<[string], GitError>> {
+  let found = for one in packs::here(repo.store).await? where !one.is_lost {
+    (one.name, io(file::info(one.path + ".pack").await)?.size as i64)
+  }
+  let limit = number_of(repo.config, "gc.bigpackthreshold", 0i64)
+  let largest = f(): [string] =
+    for (name, _) in found.sort_by(f((_, size): (string, i64)) = -size).slice(0, 1) { name }
+  match order.keeps_largest {
+    Option::Some(keeps) => if keeps { largest() } else { [] },
+    Option::None => if limit > 0i64 {
+      for (name, size) in found where size >= limit { name }
+    } else {
+      []
+    },
+  }
+}
+
+f needed(repo: Repo): Task<Result<Needed, GitError>> {
+  let { config } = repo
+  if number_of(config, "gc.auto", 6700i64) == 0i64 {
+    Needed::Nothing
+  } else {
+    let limit = number_of(config, "gc.autopacklimit", 50i64)
+    let count = (packs::here(repo.store).await?.count(f(one: Own) = !one.stays)) as i64
+    if limit > 0i64 && count > limit {
+      Needed::All
+    } else if has_many_files(repo).await? {
+      Needed::Files
+    } else {
+      Needed::Nothing
+    }
+  }
+}
+
+// Whether there are many objects in files of their own. (They're spread evenly over 256 folders, so one of them says it.)
+f has_many_files(repo: Repo): Task<Result<boolean, GitError>> {
+  let most = (number_of(repo.config, "gc.auto", 6700i64) + 255i64) / 256i64
+  match io_if_there(file::list(repo.store.folders[0] + "/17").await)? {
+    Option::Some(names) => {
+      let digits = repo.hash.width() * 2 - 2
+      (names.count(f(name) = name.length() == digits) as i64) > most
+    },
+    Option::None => false,
+  }
+}
+
+// Whether the hook `pre-auto-gc` lets it go on.
+f is_let(repo: Repo): Task<Result<boolean, GitError>> =
+  hooks::run(repo, "pre-auto-gc").await?.status() == 0
+
+// Who else is doing this, if someone is: the machine and the process. A file that says so counts for 12 hours.
+f running(path: string, now: i64): Task<Result<Option<(string, string)>, GitError>> =
+  match io_if_there(file::info(path).await)? {
+    Option::None => Option::None,
+    Option::Some(info) => {
+      let words = match io_if_there(file::read_bytes(path).await)? {
+        Option::Some(data) => data.to_text_lossy().words(),
+        Option::None => [],
+      }
+      let is_old = now - info.modified_ns / 1000000000i64 > 43200i64
+      if is_old || words.length() < 2 {
+        Option::None
+      } else {
+        let (pid, host) = (words[0], words[1])
+        // (Whether a process is there can only be seen here, and only where the system shows them as files.)
+        let is_gone =
+          host == os::hostname()
+            && file::exists("/proc/self").await
+            && !file::exists("/proc/${pid}").await
+        if is_gone { Option::None } else { Option::Some((host, pid)) }
+      }
+    },
+  }

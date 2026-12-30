@@ -43,6 +43,10 @@
 // - remote/link.ds a server that's being talked to, over http.ds or ssh.ds there, with address.ds and credential.ds. pkt.ds
 //                  has how things are written, advert.ds what a server says first, protocol.ds and older.ds what can be
 //                  asked, haves.ds how to tell it what's here, and incoming.ds what it sends
+// - gc.ds          tidies up: repack.ds puts objects together in packs, prune.ds takes away what uses.ds says isn't in use,
+//                  expire.ds shortens the logs of refs, commit_graph.ds writes what each commit leads to, and
+//                  server_info.ds what a web server needs. store/graph.ds and store/several.ds read what's written to be
+//                  quicker
 // - config.ds      settings, and config/edit.ds changes them
 use add
 use add::{ Change }

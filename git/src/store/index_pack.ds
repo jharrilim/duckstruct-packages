@@ -8,17 +8,19 @@ use compress::{ crc32, Zlib }
 use file
 use file::{ OpenMode }
 use os
-use root::src::error::{ GitError, damaged, io, need }
+use root::src::error::{ GitError, io, need }
 use root::src::fs
 use root::src::object
 use root::src::object::{ Kind, Object }
 use root::src::oid::{ Hash, Oid }
 use root::src::store::{ Store }
-use root::src::store::delta
 use root::src::store::entries
 use root::src::store::entries::{ Base, Entries }
 use root::src::store::loose
-use thread::{ processors, shared, thread, Shared }
+use root::src::store::whole_pack
+use root::src::store::whole_pack::{ Made, Whole, Work }
+use root::src::store::write_index
+use root::src::store::write_index::{ Row }
 
 // What was in a pack that has been taken in.
 pub struct Taken {
@@ -30,9 +32,6 @@ pub struct Taken {
   keep: string,
 }
 
-// How much of the pack is read at once.
-let BUFFER = 8388608i64
-
 // Takes in the pack `path`, a file in `objects/pack`, which is gone afterwards. The parents of the commits in
 // `shallow` don't count as missing. If there are fewer than `few` objects, they get files of their own.
 pub f take_in(
@@ -41,13 +40,20 @@ pub f take_in(
   shallow: Map<Oid, boolean>,
   few: i32,
 ): Task<Result<Taken, GitError>> {
-  let entries = entries::open(path, store.hash).await?
+  let hash = store.hash
+  let entries = entries::open(path, hash).await?
   let is_few = entries.count < (few as i64)
-  let made = made_of(store, entries, is_few).await?
-  let missing = missing_from(made, shallow)
+  let work = Work {
+    start: Found { links: [:], parents: [], objects: [:] },
+    add: f(found: Found, made: Made): Result<Found, GitError> = with(found, made, hash, is_few)?,
+    join: joined,
+  }
+  let whole = whole_pack::each(entries, work, f(id: Oid) = store.read_if_there(id).await?).await?
+  let ids = for row in whole.rows { row.id }
+  let missing = missing_from(ids, whole.state, shallow)
   let keep = if is_few {
-    fs::each(made.ids.enumerate(), f((at, id): (i32, Oid)): Task<Result<boolean, GitError>> {
-      let object = need(made.share.objects.get(at), GitError::NotFound { what: "an object" })?
+    fs::each(ids.enumerate(), f((at, id): (i32, Oid)): Task<Result<boolean, GitError>> {
+      let object = need(whole.state.objects.get(at), GitError::NotFound { what: "an object" })?
       if store.has(id).await? {
         false
       } else {
@@ -57,9 +63,46 @@ pub f take_in(
     io(file::remove(path).await)?
     ""
   } else {
-    placed(store, entries, made).await?
+    placed(store, entries, whole).await?
   }
-  Taken { ids: made.ids, missing, keep }
+  Taken { ids, missing, keep }
+}
+
+// What there is to say about the objects of a pack: what they lead to, and the objects themselves by their places, if
+// they're to be kept.
+struct Found {
+  links: Map<Oid, boolean>,
+  parents: [{ of: Oid, id: Oid }], // of commits, which aren't in `links`
+  objects: Map<i32, Object>,
+}
+
+f with(found: Found, made: Made, hash: Hash, keeps: boolean): Result<Found, GitError> {
+  let { id, object } = made
+  let objects = if keeps { found.objects.set(made.at, object) } else { found.objects }
+  match object.kind {
+    Kind::Blob => Found { ...found, objects },
+    Kind::Tree =>
+      Found { ...found, objects, links: object::ids_in_tree(found.links, object.data, hash)? },
+    Kind::Tag => Found {
+      ...found,
+      objects,
+      links: found.links.set(object::read_tag(object.data, hash)?.target, true),
+    },
+    Kind::Commit => {
+      let links = object::read_links(object.data, hash)?
+      Found {
+        objects,
+        links: found.links.set(links.tree, true),
+        parents: for parent in links.parents |found.parents| |all| all.push({ of: id, id: parent }),
+      }
+    },
+  }
+}
+
+f joined(one: Found, other: Found): Found = Found {
+  links: for { key } in other.links |one.links| |links| links.set(key, true),
+  parents: one.parents + other.parents,
+  objects: for { key, value } in other.objects |one.objects| |all| all.set(key, value),
 }
 
 // Lets `git gc` do as it likes with the pack.
@@ -71,345 +114,25 @@ pub f release(taken: Taken): Task<boolean> {
   true
 }
 
-// An entry of the pack: it's from `at` to `end`, and `size` is of what's compressed at `data`.
-struct Item { at: i64, data: i64, end: i64, size: i64, kind: Option<Kind>, crc: u32 }
-
-// The pack's entries, and which are made from which. It doesn't change once they're all read.
-struct Plan {
-  entries: Entries,
-  items: [Item],
-  // The first delta whose base is the item at the same place, and the next one with the same base as that. -1 is
-  // for none.
-  first: [i32],
-  next: [i32],
-  // The deltas whose base is known by its id.
-  named: Map<Oid, [i32]>,
-  keeps: boolean, // whether to keep the objects, and not only their ids
-}
-
-// How many objects have to be in a pack for more than one thread to work on it, and how many roots each takes
-// at once.
-let MANY = 1000
-let AT_ONCE = 16
-
-// The part of the objects that one thread has made: the id of the item at each place, and what they lead to.
-struct Share {
-  ids: [{ item: i32, id: Oid }],
-  links: Map<Oid, boolean>,
-  parents: [{ of: Oid, id: Oid }], // of commits, which aren't in `links`
-  objects: Map<i32, Object>,
-}
-
-struct Made {
-  ids: [Oid],
-  items: [Item],
-  named: Map<Oid, [i32]>,
-  share: Share,
-  places: Map<Oid, i32>,
-}
-
-f nothing(): Share = Share { ids: [], links: [:], parents: [], objects: [:] }
-
-f made_of(store: Store, entries: Entries, keeps: boolean): Task<Result<Made, GitError>> {
-  let sum = thread(f(_) = sum_of(entries).await)
-  let read = scan(entries, keeps).await?
-  let (plan, whole) = (read.plan, read.share)
-  if sum.await? != read.sum { damaged(entries.path, "it isn't what its checksum says")? }
-
-  // The deltas of those that are whole, and theirs. Then those whose bases aren't in it.
-  let inside = joined(whole, resolve(plan, roots_in(plan, whole)).await?)
-  let all = joined(inside, resolve(plan, roots_outside(plan, store, inside).await?).await?)
-
-  let unknown = Oid { raw: b"" }
-  let ids = for { item, id } in all.ids |for _ in plan.items { unknown }| |ids| ids.set(item, id)
-  let left = ids.count(f(id) = id.raw.length() == 0)
-  if left > 0 { damaged(entries.path, "the bases of ${left} of its deltas aren't there")? }
-  Made {
-    ids,
-    items: plan.items,
-    named: plan.named,
-    share: all,
-    places: for id in ids |[:]| |places, at| places.set(id, at),
-  }
-}
-
-// The objects that are whole, and have deltas.
-f roots_in(plan: Plan, share: Share): [Root] = for { item, id } in share.ids where plan.first[item]
-  >= 0
-  || plan.named.has(id) { Root { item, id, base: Option::None } }
-
-// The bases that aren't among the objects made so far, but are in `store`.
-f roots_outside(plan: Plan, store: Store, share: Share): Task<Result<[Root], GitError>> {
-  let own = for { id } in share.ids |nothing().links| |own| own.set(id, true)
-  let none: [Root] = []
-  for { key } in plan.named where !own.has(key) |none| |all| match store.read_if_there(key).await? {
-    Option::Some(object) => all.push(Root { item: -1, id: key, base: Option::Some(object) }),
-    Option::None => all,
-  }
-}
-
-// The hash of all the pack but its last bytes, which should be the same.
-f sum_of(entries: Entries): Task<Result<bytes, GitError>> =
-  summed(entries, entries.size - (entries.hash.width() as i64)).await?
-
-f summed(entries: Entries, size: i64): Task<Result<bytes, GitError>> {
-  let done = while s.at < size |{ at: 0i64, sum: entries.hash.start() }| |s| {
-    let data = entries.read(s.at, if size - s.at < BUFFER { size - s.at } else { BUFFER }).await?
-    if data.length() == 0 { damaged(entries.path, "it ends too early")? }
-    { at: s.at + (data.length() as i64), sum: s.sum.add(data) }
-  }
-  done.sum.digest()
-}
-
-struct Scanned { plan: Plan, share: Share, sum: bytes }
-
-// Goes through the pack from its start, as an entry doesn't say where it ends. The objects that aren't deltas
-// are made on the way.
-f scan(entries: Entries, keeps: boolean): Task<Result<Scanned, GitError>> {
-  let (what, hash) = (entries.path, entries.hash)
-  let upto = entries.size - (hash.width() as i64)
-  let start = {
-    at: entries::FIRST,
-    // What was read last, and where in the pack it starts.
-    data: b"",
-    from: 0i64,
-    plan: Plan { entries, items: [], first: [], next: [], named: [:], keeps },
-    share: nothing(),
-  }
-  let done = while (s.plan.items.length() as i64) < entries.count |start| |s| {
-    if s.at >= upto { damaged(what, "it ends too early")? }
-    let place = (s.at - s.from) as i32
-    let has = s.data.length() - place
-    let ends = s.from + (s.data.length() as i64) >= upto
-    let read = if has < (entries::LONGEST_START as i32) && !ends {
-      Option::None
-    } else {
-      let entry = entries::entry_in(s.data, place, s.at, hash, what)?
-      match entries::unpacked(s.data, place + ((entry.data - s.at) as i32), entry.size, what)? {
-        Option::Some(value) => Option::Some((entry, value)),
-        Option::None => Option::None,
-      }
-    }
-    match read {
-      Option::Some((entry, unpacked)) => {
-        let end = entry.data + (unpacked.used as i64)
-        let item = Item {
-          at: s.at,
-          data: entry.data,
-          end,
-          size: entry.size,
-          kind: entry.kind,
-          crc: crc32(s.data.slice(place, (end - s.from) as i32)) as u32,
-        }
-        let share = match entry.kind {
-          Option::Some(kind) => {
-            let object = Object { kind, data: unpacked.data }
-            with(s.share, s.plan.items.length(), object, hash, keeps)?
-          },
-          Option::None => s.share,
-        }
-        { ...s, at: end, plan: planned(s.plan, item, entry.base)?, share }
-      },
-      Option::None => {
-        // More is needed: from this entry on, and twice as much as before if that wasn't enough.
-        if ends && s.from == s.at { damaged(what, "it ends too early")? }
-        let twice = (s.data.length() as i64) * 2i64
-        let count = if s.from == s.at && twice > BUFFER { twice } else { BUFFER }
-        let count = if count > upto - s.at { upto - s.at } else { count }
-        if count > 2147483647i64 { damaged(what, "an object in it is too large")? }
-        { ...s, data: entries.read(s.at, count).await?, from: s.at }
-      },
-    }
-  }
-  if done.at != upto { damaged(what, "there's something after its last object")? }
-  Scanned {
-    plan: done.plan,
-    share: done.share,
-    sum: entries.read(upto, hash.width() as i64).await?,
-  }
-}
-
-// (Each list is only used where it's added to. One that something else still held would be copied each time.)
-f planned(plan: Plan, item: Item, base: Base): Result<Plan, GitError> {
-  let at = plan.items.length()
-  let own = match base { Base::At(place) => place_of(plan.items, place), _ => -1 }
-  if base is Base::At && own < 0 {
-    damaged(plan.entries.path, "a delta's base isn't where it says")?
-  }
-  let before = if own < 0 { -1 } else { plan.first[own] }
-  Plan {
-    ...plan,
-    items: plan.items.push(item),
-    first: (if own < 0 { plan.first } else { plan.first.set(own, at) }).push(-1),
-    next: plan.next.push(before),
-    named: match base {
-      Base::Id(id) => plan.named.update(id, [], f(all) = all.push(at)),
-      _ => plan.named,
-    },
-  }
-}
-
-// Which of `items`, which are in order, starts at `place`: -1 if none does.
-f place_of(items: [Item], place: i64): i32 {
-  let (low, _) = while low < high |(0, items.length())| |(low, high)| {
-    let middle = low + (high - low) / 2
-    if items[middle].at < place { (middle + 1, high) } else { (low, middle) }
-  }
-  if low < items.length() && items[low].at == place { low } else { -1 }
-}
-
-// `share` with the object of the item `at`.
-f with(share: Share, at: i32, object: Object, hash: Hash, keeps: boolean): Result<Share, GitError> {
-  let id = object::id_checked(hash, object.kind, object.data)?
-  let ids = share.ids.push({ item: at, id })
-  let objects = if keeps { share.objects.set(at, object) } else { share.objects }
-  match object.kind {
-    Kind::Blob => Share { ...share, ids, objects },
-    Kind::Tree => Share {
-      ...share,
-      ids,
-      objects,
-      links: object::ids_in_tree(share.links, object.data, hash)?,
-    },
-    Kind::Tag => Share {
-      ...share,
-      ids,
-      objects,
-      links: share.links.set(object::read_tag(object.data, hash)?.target, true),
-    },
-    Kind::Commit => {
-      let links = object::read_links(object.data, hash)?
-      Share {
-        ids,
-        objects,
-        links: share.links.set(links.tree, true),
-        parents: for parent in links.parents |share.parents| |all| all.push({ of: id, id: parent }),
-      }
-    },
-  }
-}
-
-// What deltas are made from: an item of the pack that's whole, or if `item` is -1, `base`, which is here
-// already.
-struct Root { item: i32, id: Oid, base: Option<Object> }
-
-// Every object that's made from `roots`, and from what's made from them.
-f resolve(plan: Plan, roots: [Root]): Task<Result<Share, GitError>> {
-  let turn = shared(0i32)
-  if plan.items.length() < MANY || roots.length() <= AT_ONCE {
-    resolve_some(plan, roots, turn).await?
-  } else {
-    let tasks = for _ in 0..processors() {
-      thread(f(_) = resolve_some(plan, roots, turn).await)
-    }
-    for share in tasks.await |nothing()| |all| joined(all, share?)
-  }
-}
-
-// Takes roots until there are none left. `turn` is the next one that nobody has taken.
-f resolve_some(plan: Plan, roots: [Root], turn: Shared<i32>): Task<Result<Share, GitError>> {
-  let done = while s.from < roots.length() |{ from: taken(turn), share: nothing() }| |s| {
-    let upto = if s.from + AT_ONCE > roots.length() { roots.length() } else { s.from + AT_ONCE }
-    let share = for at in s.from..upto |s.share| |share| with_family(plan, share, roots[at]).await?
-    { from: taken(turn), share }
-  }
-  done.share
-}
-
-f taken(turn: Shared<i32>): i32 = turn.change(f(at) = (at + AT_ONCE, at))
-
-f joined(one: Share, other: Share): Share = if one.ids.length() == 0 {
-  other
-} else {
-  Share {
-    ids: one.ids + other.ids,
-    links: for { key } in other.links |one.links| |links| links.set(key, true),
-    parents: one.parents + other.parents,
-    objects: for { key, value } in other.objects |one.objects| |all| all.set(key, value),
-  }
-}
-
-// A delta that can be made now, as its base is here.
-struct Due { item: i32, base: Object }
-
-struct Family { due: [Due], count: i32, share: Share }
-
-f with_family(plan: Plan, share: Share, from: Root): Task<Result<Share, GitError>> {
-  let none = Family { due: [], count: 0, share }
-  let start = match from.base {
-    Option::Some(base) => with_deltas(plan, none, -1, from.id, base),
-    Option::None => {
-      let item = plan.items[from.item]
-      let kind = need(item.kind, GitError::NotFound { what: "an object" })?
-      let base = Object { kind, data: data_of(plan, item).await? }
-      with_deltas(plan, none, from.item, from.id, base)
-    },
-  }
-  let done = while s.count > 0 |start| |s| {
-    let due = s.due[s.count - 1]
-    let data = delta::apply(due.base.data, data_of(plan, plan.items[due.item]).await?)?
-    let object = Object { kind: due.base.kind, data }
-    let share = with(s.share, due.item, object, plan.entries.hash, plan.keeps)?
-    let id = share.ids[share.ids.length() - 1].id
-    with_deltas(plan, Family { ...s, count: s.count - 1, share }, due.item, id, object)
-  }
-  done.share
-}
-
-f data_of(plan: Plan, item: Item): Task<Result<bytes, GitError>> {
-  let (data, start) = plan.entries.part(item.data, item.end - item.data).await?
-  match entries::unpacked(data, start, item.size, plan.entries.path)? {
-    Option::Some(value) => value.data,
-    Option::None =>
-      Result::Err(GitError::Damaged { what: plan.entries.path, why: "it ends too early" })?,
-  }
-}
-
-// `family` with the deltas whose base is `base`: the item `at`, if that isn't -1, whose id is `id`.
-f with_deltas(plan: Plan, family: Family, at: i32, id: Oid, base: Object): Family {
-  let start = if at < 0 { -1 } else { plan.first[at] }
-  let near = while s.next >= 0 |{ next: start, family }| |s| {
-    next: plan.next[s.next],
-    family: with_due(s.family, Due { item: s.next, base }),
-  }
-  match plan.named.get(id) {
-    Option::Some(all) => for item in all |near.family| |family|
-      with_due(family, Due { item, base }),
-    Option::None => near.family,
-  }
-}
-
-f with_due(family: Family, due: Due): Family {
-  let all = if family.count < family.due.length() {
-    family.due.set(family.count, due)
-  } else {
-    family.due.push(due)
-  }
-  Family { ...family, due: all, count: family.count + 1 }
-}
-
-// What the objects of the pack need, and isn't in it.
-f missing_from(made: Made, shallow: Map<Oid, boolean>): [Oid] {
+// What the objects `ids` of the pack need, and isn't in it.
+f missing_from(ids: [Oid], found: Found, shallow: Map<Oid, boolean>): [Oid] {
   let none: Map<Oid, boolean> = [:]
-  let links = for { key } in made.share.links where !made.places.has(key) |none| |all|
-    all.set(key, true)
-  let all = for { of, id } in made.share.parents where !made.places.has(id)
-    && !shallow.has(of) |links| |all| all.set(id, true)
+  let own = for id in ids |none| |own| own.set(id, true)
+  let links = for { key } in found.links where !own.has(key) |none| |all| all.set(key, true)
+  let all = for { of, id } in found.parents where !own.has(id) && !shallow.has(of) |links| |all|
+    all.set(id, true)
   all.keys()
 }
 
 // Moves the pack to where it'll stay, with an index. It gives the file that keeps it there.
-f placed(store: Store, entries: Entries, made: Made): Task<Result<string, GitError>> {
-  let hash = store.hash
-  let bases = for { key } in made.named where !made.places.has(key) { key }
-  let whole = if bases.length() == 0 {
-    let sum = entries.read(entries.size - (hash.width() as i64), hash.width() as i64).await?
-    { ids: made.ids, items: made.items, sum }
+f placed(store: Store, entries: Entries, all: Whole<Found>): Task<Result<string, GitError>> {
+  let whole = if all.bases.length() == 0 {
+    { rows: all.rows, sum: all.sum }
   } else {
-    completed(store, entries, made, bases).await?
+    completed(store, entries, all.rows, all.bases).await?
   }
   let to = "${store.folders[0]}/pack/pack-${whole.sum.to_hex()}"
-  let index = index_of(whole.ids, whole.items, whole.sum, hash)
+  let index = write_index::index_of(whole.rows, whole.sum, store.hash)
   let mode = file::default_mode("444").await
   let keep = match file::open(to + ".keep", OpenMode::New, permissions=mode).await {
     Result::Ok(made) => {
@@ -428,20 +151,14 @@ f placed(store: Store, entries: Entries, made: Made): Task<Result<string, GitErr
   keep
 }
 
-struct Whole { ids: [Oid], items: [Item], sum: bytes }
-
-// Adds the objects `bases` to the end of the pack.
+// Adds the objects `bases` to the end of the pack, whose others are `rows`.
 f completed(
   store: Store,
   entries: Entries,
-  made: Made,
+  rows: [Row],
   bases: [Oid],
-): Task<Result<Whole, GitError>> {
-  let start = {
-    at: entries.size - (store.hash.width() as i64),
-    ids: made.ids,
-    items: made.items,
-  }
+): Task<Result<{ rows: [Row], sum: bytes }, GitError>> {
+  let start = { at: entries.size - (store.hash.width() as i64), rows }
   with let to = io(file::open(entries.path, OpenMode::Update).await)? {
     let all = for id in bases |start| |s| {
       let object = store.read(id).await?
@@ -449,76 +166,22 @@ f completed(
       let head = entries::start_of(Option::Some(object.kind), Base::None, s.at, size)
       let entry = head + Zlib::compress(object.data)
       io(to.write_at(s.at as f64, entry).await)?
-      let end = s.at + (entry.length() as i64)
-      let item = Item {
-        at: s.at,
-        data: s.at + (head.length() as i64),
-        end,
-        size,
-        kind: Option::Some(object.kind),
-        crc: crc32(entry) as u32,
-      }
-      { at: end, ids: s.ids.push(id), items: s.items.push(item) }
+      let row = Row { id, at: s.at, crc: crc32(entry) as u32 }
+      { at: s.at + (entry.length() as i64), rows: s.rows.push(row) }
     }
-    io(to.write_at(8, (all.ids.length() as u32).to_be_bytes()).await)?
-    let sum = summed(entries, all.at).await?
+    io(to.write_at(8, (all.rows.length() as u32).to_be_bytes()).await)?
+    let sum = whole_pack::summed(entries, all.at).await?
     io(to.write_at(all.at as f64, sum).await)?
     io(to.sync_to_disk().await)?
-    Whole { ids: all.ids, items: all.items, sum }
+    { rows: all.rows, sum }
   }
 }
-
-// An index of version 2: see `pack.ds`, which reads it.
-f index_of(ids: [Oid], items: [Item], sum: bytes, hash: Hash): bytes {
-  let order = (for i in 0..ids.length() { i }).sort_by(f(at) = ids[at].raw)
-  let starts = for id in ids |for _ in 0..256 { 0u32 }| |counts| {
-    let first = ids_first(id)
-    counts.set(first, counts[first] + 1u32)
-  }
-  let none: [u32] = []
-  let upto = for count in starts |{ all: none, sum: 0u32 }| |s| {
-    all: s.all.push(s.sum + count),
-    sum: s.sum + count,
-  }
-  let far: [u64] = []
-  let places = for at in order |{ near: none, far }| |s| {
-    let place = items[at].at
-    if place < 2147483648i64 {
-      { ...s, near: s.near.push(place as u32) }
-    } else {
-      {
-        near: s.near.push(0x80000000u32 | (s.far.length() as u32)),
-        far: s.far.push(place as u64),
-      }
-    }
-  }
-  let names = for at in order |b"\xfftOc\x00\x00\x00\x02" + upto.all.to_be_bytes()| |out|
-    out + ids[at].raw
-  let all =
-    names
-      + (for at in order { items[at].crc }).to_be_bytes()
-      + places.near.to_be_bytes()
-      + places.far.to_be_bytes()
-      + sum
-  all + hash.of(all)
-}
-
-f ids_first(id: Oid): i32 = id.raw[0] as i32
 
 use root::src::fixture
 use root::src::fixture::{ Fixture }
 use root::src::store
 
 let none_shallow: Map<Oid, boolean> = [:]
-
-// What git packs for the revisions `revs`, one to a line.
-f packed_by(from: Fixture, revs: string, options: [string] = []) = os::run(
-  "git",
-  ["pack-objects", "--stdout", "--revs", "-q"] + options,
-  cwd=from.path,
-  env=fixture::ALWAYS,
-  input=revs.to_bytes(),
-)
 
 test "gives a pack the index git does" {
   for hash in [Hash::Sha1, Hash::Sha256] {
@@ -527,7 +190,7 @@ test "gives a pack the index git does" {
         let store = store::open(other.path + "/.git/objects", hash).await?
         // With each way that a delta can say what its base is.
         for option in ["--no-reuse-delta", "--delta-base-offset"] {
-          let pack = packed_by(made, "", options=["--all", option]).await?.stdout
+          let pack = fixture::packed_by(made, "", options=["--all", option]).await?.stdout
           let folder = other.path + "/.git/objects/pack"
           file::write_bytes(folder + "/tmp_pack_1", pack).await?
           let taken = take_in(store, folder + "/tmp_pack_1", none_shallow, 5).await?
@@ -554,8 +217,8 @@ test "gives a pack the index git does" {
 test "adds what a pack leaves out, or says that it's missing" {
   for hash in [Hash::Sha1, Hash::Sha256] {
     with let made = fixture::history(hash).await? {
-      let first = packed_by(made, "main~4\n").await?.stdout
-      let rest = packed_by(made, "main\n^main~4\n", options=["--thin"]).await?.stdout
+      let first = fixture::packed_by(made, "main~4\n").await?.stdout
+      let rest = fixture::packed_by(made, "main\n^main~4\n", options=["--thin"]).await?.stdout
       let tip = need(
         Oid::parse(made.git(["rev-parse", "main"]).await?.trim(), hash),
         GitError::Invalid { why: "" },
@@ -615,52 +278,6 @@ test "nothing's missing before where a shallow history stops" {
       assert(take_in(store, path, [tip: true], 1000).await?.missing == [])
       file::write_bytes(path, pack).await?
       assert(take_in(store, path, none_shallow, 1000).await?.missing.length() == 1)
-    }
-  }
-}
-
-test "a damaged pack is an error, or gives objects that aren't damaged" {
-  with let made = fixture::empty(Hash::Sha1).await? {
-    for i in 0..3 {
-      let lines = for n in 0..40 { "${n} is ${if n < i { "new" } else { "a line" }}\n" }
-      made.commit("Change ${i}", "file", lines.join("")).await?
-    }
-    let pack = packed_by(made, "", options=["--all"]).await?.stdout
-    let end = pack.length() - 20
-    with let other = fixture::empty(Hash::Sha1).await? {
-      let path = other.path + "/.git/objects/pack/tmp_pack_1"
-      let store = store::open(other.path + "/.git/objects", Hash::Sha1).await?
-      let read = f(data: bytes): Task<Result<Made, GitError>> {
-        io(file::write_bytes(path, data).await)?
-        made_of(store, entries::open(path, Hash::Sha1).await?, true).await?
-      }
-      let whole = read(pack).await?
-      assert(whole.ids.length() == 9)
-      for at in 0..pack.length() {
-        let bad =
-          pack.slice(0, at) + [pack[at] ^ (1u8 << ((at % 8) as u8))].to_bytes() + pack.slice(at + 1)
-        assert(read(bad).await is Result::Err)
-        // Again with a checksum that's right, so that the rest is looked at.
-        let bad = bad.slice(0, end)
-        match read(bad + Hash::Sha1.of(bad)).await {
-          Result::Ok(got) => for (i, id) in got.ids.enumerate() {
-            match got.share.objects.get(i) {
-              Option::Some(object) =>
-                assert(object::id_of(Hash::Sha1, object.kind, object.data) == id),
-              Option::None => assert(false),
-            }
-          },
-          Result::Err(_) => {},
-        }
-      }
-      for cut in 0..pack.length() {
-        assert(read(pack.slice(0, cut)).await is Result::Err)
-      }
-      // More after its last object, and fewer objects than it says.
-      let more = pack.slice(0, end) + b"\x30"
-      assert(read(more + Hash::Sha1.of(more)).await is Result::Err)
-      let fewer = pack.slice(0, 11) + b"\x7f" + pack.slice(12, end)
-      assert(read(fewer + Hash::Sha1.of(fewer)).await is Result::Err)
     }
   }
 }

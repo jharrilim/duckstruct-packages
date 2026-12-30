@@ -4,7 +4,6 @@ use error::{ GitError, fail, io, io_if_there }
 use file
 use file::{ OpenMode }
 use fs
-use fs::{ Lock }
 use head
 use object::{ Kind }
 use oid::{ Hash, Oid }
@@ -22,6 +21,7 @@ use remote::incoming::{ Need, News }
 use remote::link
 use remote::link::{ Link }
 use remote::protocol
+use repository
 use repository::{ Repo }
 use revision
 use store::index_pack
@@ -348,20 +348,9 @@ f sent_to(
     index_pack::release(taken).await
     fail(GitError::Unreachable { url: link.address, why: "it didn't send all of what we need" })?
   }
-  if got.shallow != repo.shallow { stop_at(repo, got.shallow).await? }
+  if got.shallow != repo.shallow { repository::stop_at(repo, got.shallow).await? }
   Sent { repo: next, taken: Option::Some(taken) }
 }
-
-// Notes where the repository's history stops.
-f stop_at(repo: Repo, shallow: Map<Oid, boolean>): Task<Result<boolean, GitError>> =
-  fs::locked(repo.folder + "/shallow", f(lock: Lock): Task<Result<boolean, GitError>> {
-    if shallow.length() == 0 {
-      lock.remove().await?
-    } else {
-      let lines = (for { key } in shallow { "${key}\n" }).sort()
-      lock.replace(lines.join("").to_bytes()).await?
-    }
-  }).await?
 
 // Which of the server's refs `git pull` would merge into the branch we're on.
 f merged_by(config: Config, on: string, order: Order): [string] {

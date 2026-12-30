@@ -347,10 +347,13 @@ f sent(
     link.send(f(to: f(bytes): Task<Result<boolean, GitError>>): Task<Result<boolean, GitError>> {
       to(head).await?
       match plan {
-        Option::Some(plan) => plan.write(to, f(count: i32, size: i64): boolean {
-          tell(News::Sent { count, of: plan.count, size })
+        Option::Some(plan) => {
+          plan.write(to, f(count: i32, size: i64): boolean {
+            tell(News::Sent { count, of: plan.count, size })
+            true
+          }).await?
           true
-        }).await?,
+        },
         Option::None => true,
       }
     }).await?

@@ -3,6 +3,7 @@ use file
 use file::{ TempFolder }
 use oid::{ Hash }
 use os
+use os::{ Output }
 use path
 
 pub struct Fixture { path: string, folder: TempFolder }
@@ -64,6 +65,26 @@ pub f empty(hash: Hash): Task<Result<Fixture, GitFailed | ProcessError | FileErr
   let made = Fixture { path: folder.path, folder }
   made.git(["init", "-q", "-b", "main", "--object-format=${hash.name()}"]).await?
   made
+}
+
+// What git packs for the revisions `revs`, one to a line.
+pub f packed_by(
+  from: Fixture,
+  revs: string,
+  options: [string] = [],
+): Task<Result<Output, ProcessError>> = os::run(
+  "git",
+  ["pack-objects", "--stdout", "--revs", "-q"] + options,
+  cwd=from.path,
+  env=ALWAYS,
+  input=revs.to_bytes(),
+)
+
+// Another one that's just like `made`, down to when its files were written.
+pub f copied(made: Fixture): Task<Result<Fixture, ProcessError | FileError>> {
+  let folder = file::temp_folder("git-").await?
+  os::run("cp", ["-a", made.path + "/.", folder.path]).await?
+  Fixture { path: folder.path, folder }
 }
 
 // One with some history: 24 commits on `main`, of which one merges `side`, and others on `topic`.

@@ -34,7 +34,7 @@ pub f open(folder: string, hash: Hash): Task<Result<Option<Several>, GitError>> 
   }
 }
 
-f read(path: string, size: i64, hash: Hash): Task<Result<Several, GitError>> {
+pub f read(path: string, size: i64, hash: Hash): Task<Result<Several, GitError>> {
   let head = table::read_at(path, 0i64, 12i64).await?
   if head.length() < 12 || head.slice(0, 4) != b"MIDX" {
     damaged(path, "it isn't an index of several packs")?
@@ -99,17 +99,20 @@ f read(path: string, size: i64, hash: Hash): Task<Result<Several, GitError>> {
 impl Several {
   // Where the object `id` is, if it's in one of them.
   f find(self, id: Oid): Task<Result<Option<At>, GitError>> = match self.table.find(id).await? {
-    Option::Some(about) => {
-      let pack = about.read_u32_be(0)
-      let near = about.read_u32_be(4)
-      if pack >= (self.packs.length() as u32) { damaged(self.path, "it hasn't all its packs")? }
-      let place = if near < 0x80000000u32 || self.far == 0i64 {
-        near as i64
-      } else {
-        table::far(self.path, self.far, near, self.table.size).await?
-      }
-      Option::Some(At { pack: pack as i32, place })
-    },
+    Option::Some(about) => Option::Some(self.at(about).await?),
     Option::None => Option::None,
+  }
+
+  // What a row of its table says.
+  f at(self, about: bytes): Task<Result<At, GitError>> {
+    let pack = about.read_u32_be(0)
+    let near = about.read_u32_be(4)
+    if pack >= (self.packs.length() as u32) { damaged(self.path, "it hasn't all its packs")? }
+    let place = if near < 0x80000000u32 || self.far == 0i64 {
+      near as i64
+    } else {
+      table::far(self.path, self.far, near, self.table.size).await?
+    }
+    At { pack: pack as i32, place }
   }
 }

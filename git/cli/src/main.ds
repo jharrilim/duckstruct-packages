@@ -11,6 +11,7 @@ use commands::commit_tree
 use commands::config
 use commands::diff
 use commands::fetch
+use commands::gc
 use commands::hash_object
 use commands::init
 use commands::log
@@ -21,11 +22,15 @@ use commands::merge
 use commands::merge_file
 use commands::merge_tree
 use commands::mv
+use commands::pack_refs
+use commands::prune
+use commands::prune_packed
 use commands::pull
 use commands::push
 use commands::rebase
 use commands::reflog
 use commands::remote
+use commands::repack
 use commands::reset
 use commands::restore
 use commands::rev_list
@@ -90,6 +95,11 @@ Usage: dgit [-C <folder>] [-c <name>=<value>] [--git-dir=<folder>] [--work-tree=
   rev-list      Lists the ids of commits
   log           Shows commits, the latest first
   reflog        Shows what a branch, or HEAD, has been
+  gc            Tidies up, and takes away what's not in use
+  repack        Puts objects together in a pack
+  prune         Takes away objects that aren't in use
+  prune-packed  Takes away files of objects that are in packs, too
+  pack-refs     Puts refs together in one file
   remote        Shows what the settings call other repositories, and changes that
 
 `dgit <command> --help` says what each takes."
@@ -149,6 +159,11 @@ f run(
     "diff" => diff::run(setup, rest).await?,
     "show" => show::run(setup, rest).await?,
     "write-tree" => write_tree::run(setup, rest).await?,
+    "gc" => gc::run(setup, rest).await?,
+    "repack" => repack::run(setup, rest).await?,
+    "prune" => prune::run(setup, rest).await?,
+    "prune-packed" => prune_packed::run(setup, rest).await?,
+    "pack-refs" => pack_refs::run(setup, rest).await?,
     _ => if first.starts_with("--git-dir=") {
       run(rest, Setup { ...setup, repository: first.slice(10) }).await?
     } else if first.starts_with("--work-tree=") {

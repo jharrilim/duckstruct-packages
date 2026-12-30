@@ -1,0 +1,129 @@
+// Tests of what tidies up, next to git: `gc`, `repack`, `prune`, `pack-refs` and `reflog expire`.
+use commands::gc
+use commands::pack_refs
+use commands::prune
+use commands::prune_packed
+use commands::reflog
+use commands::repack
+use args::{ Usage }
+use compared
+use flags::{ FlagError }
+use git::date
+use git::error::{ GitError }
+use git::fixture
+use git::fixture::{ Fixture, GitFailed }
+use git::oid::{ Hash }
+use os
+
+// Does a command of ours that's about how things are kept.
+f does(
+  made: Fixture,
+  args: [string],
+): Task<Result<i32, GitError | FlagError | ProcessError | Usage>> {
+  let setup = compared::as_git(made)
+  let rest = args.slice(1)
+  match args[0] {
+    "gc" => gc::run(setup, rest).await?,
+    "repack" => repack::run(setup, rest).await?,
+    "prune" => prune::run(setup, rest).await?,
+    "prune-packed" => prune_packed::run(setup, rest).await?,
+    "pack-refs" => pack_refs::run(setup, rest).await?,
+    _ => reflog::run(setup, rest).await?,
+  }
+}
+
+// What's done in both before: it leaves commits, files and trees that nothing leads to but logs, or nothing at all, some
+// new and some old. They're in packs, and in files of their own.
+let BEFORE = "set -e
+add() { git hash-object -w --stdin; }
+tree() { printf '100644 blob %s\\t%s\\n' \"$1\" \"$2\" | git mktree; }
+old() { find .git/objects -type f -newermt @1650000000 -exec touch -d \"@$1\" {} +; }
+git repack -q -d
+kept=$(echo 'old and packed' | add)
+tree=$(tree \"$kept\" a)
+lost=$(git commit-tree -m 'Lost and packed' -p HEAD \"$tree\")
+printf '%s\\n' \"$kept\" \"$tree\" \"$lost\" | git pack-objects -q .git/objects/pack/pack >/dev/null
+git prune-packed
+old 1600000000
+one=$(echo 'old, with something new that leads to it' | add)
+two=$(echo 'old' | add)
+three=$(tree \"$two\" b)
+old 1610000000
+new=$(tree \"$one\" c)
+git commit-tree -m 'New and lost' \"$new\" >/dev/null
+echo 'new and alone' | add >/dev/null
+echo staged >staged.txt
+git add staged.txt
+echo 'left over' >.git/objects/pack/tmp_pack_1
+echo 'left over' >.git/objects/tmp_obj_2
+touch -d @1600000000 .git/objects/pack/tmp_pack_1
+find .git/objects -type f -newermt @1650000000 -exec touch -d \"@$NEW\" {} +
+"
+
+f prepared(hash: Hash): Task<Result<Fixture, GitFailed | ProcessError | FileError>> {
+  let made = fixture::branched(hash).await?
+  let time = (date::now() - 3600i64) / 86400i64 * 86400i64
+  let env = fixture::ALWAYS.set("NEW", "${time}")
+  let done = os::run("sh", ["-c", BEFORE], cwd=made.path, env=env).await?
+  assert(done.ok(), done.stderr.to_text_lossy())
+  made
+}
+
+test "leaves what git does" {
+  // (Not from now, or it would depend on the clock.)
+  let since = "git config gc.pruneExpire 1605000000"
+  let keep =
+    "for p in .git/objects/pack/*.pack; do touch $(echo $p | sed s/pack$/keep/); break; done"
+  let cases = [
+    (since, "gc"),
+    ("", "gc --prune=now"),
+    (since, "gc --no-cruft"),
+    (since + "; git config gc.reflogExpire never", "gc --aggressive --keep-largest-pack"),
+    (since + "; git config gc.auto 1; git config gc.autoDetach false", "gc --auto"),
+    ("git gc -q --prune=never", "gc --prune=1605000000"),
+    ("", "repack"),
+    ("", "repack -d"),
+    ("", "repack -a -d -n"),
+    ("", "repack -A -d"),
+    ("", "repack -A -d --unpack-unreachable=1605000000"),
+    ("", "repack -a -d -k -f"),
+    ("git repack -q --cruft -d", "repack --cruft -d"),
+    (keep, "repack -a -d"),
+    (keep, "repack -a -d --pack-kept-objects"),
+    ("git multi-pack-index write", "repack -d"),
+    ("git multi-pack-index write", "repack -a -d"),
+    ("", "prune"),
+    ("", "prune --expire=1605000000"),
+    ("", "prune feat/one HEAD~1"),
+    ("git repack -q", "prune-packed"),
+    ("", "pack-refs --all"),
+    ("git pack-refs --all; git branch new; git branch -f feat/one HEAD~1", "pack-refs"),
+    ("", "reflog expire --all"),
+    ("", "reflog expire --expire=1701388800 --expire-unreachable=never --all"),
+    ("", "reflog expire --expire=never --expire-unreachable=now --rewrite --updateref main HEAD"),
+    ("git config gc.refs/heads/*.reflogExpire never", "reflog expire --all"),
+  ]
+  for (at, hash) in [Hash::Sha1, Hash::Sha256].enumerate() {
+    with let base = prepared(hash).await? {
+      for i in 0..cases.length() where i % 2 == at {
+        let (more, command) = cases[i]
+        with let ours = fixture::copied(base).await? {
+          with let theirs = fixture::copied(base).await? {
+            for made in [ours, theirs] {
+              if more != "" {
+                os::run("sh", ["-c", more], cwd=made.path, env=fixture::ALWAYS).await?
+              }
+            }
+            assert(does(ours, command.split(" ")).await? == 0, command)
+            theirs.git(command.split(" ")).await?
+            let same = f(own: string, other: string) =
+              assert(own == other, "${more}; ${command}: ${compared::unlike(own, other)}")
+            same(compared::kept(ours).await?, compared::kept(theirs).await?)
+            same(compared::state(ours).await?, compared::state(theirs).await?)
+            ours.git(["fsck", "--strict", "--full", "--no-dangling"]).await?
+          }
+        }
+      }
+    }
+  }
+}

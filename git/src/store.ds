@@ -43,12 +43,21 @@ let NONE_READ: Map<i32, Pack> = [:]
 let NONE_YET: Map<string, [Oid]> = [:]
 
 // The store in the folder `objects`.
-pub f open(objects: string, hash: Hash): Task<Result<Store, GitError>> = Store {
+pub f open(objects: string, hash: Hash): Task<Result<Store, GitError>> =
+  made_of(with_borrowed([objects], 0).await?, hash)
+
+f made_of(folders: [string], hash: Hash): Store = Store {
   hash,
-  folders: with_borrowed([objects], 0).await?,
+  folders,
   packs: shared(Packs { looked: false, all: [], sharing: [] }),
   alone: shared(NONE_YET),
   graph: shared(Drawn { looked: false, all: [] }),
+}
+
+f fresh(store: Store, folders: [string]): Store = Store {
+  ...made_of(folders, store.hash),
+  has_graph: store.has_graph,
+  has_several: store.has_several,
 }
 
 // `folders`, and those that the ones from `at` on borrow from, which may borrow from others.
@@ -76,6 +85,20 @@ pub struct Spot { pack: Pack, at: i64 }
 enum Place { Loose { folder: string }, Packed { pack: Pack, at: i64 } }
 
 impl Store {
+  // The same, with nothing known of it yet: for when packs were taken away.
+  f again(self): Store = fresh(self, self.folders)
+
+  // Only what it borrows, if it does.
+  f borrowed(self): Option<Store> = if self.folders.length() < 2 {
+    Option::None
+  } else {
+    Option::Some(fresh(self, self.folders.slice(1)))
+  }
+
+  // Whether the object `id` is in a pack.
+  f is_packed(self, id: Oid): Task<Result<boolean, GitError>> =
+    packed(packs_of(self, false).await?, id, self.hash).await? is Option::Some
+
   // The object `id`. It's an error if it isn't there, or if what's there doesn't hash to `id`.
   f read(self, id: Oid): Task<Result<Object, GitError>> =
     need(self.read_if_there(id).await?, missing(id))?
@@ -215,8 +238,9 @@ f graph_of(store: Store): Task<Result<[Graph], GitError>> {
 
 f read_once(store: Store, id: Oid): Task<Result<Option<Object>, GitError>> =
   match place_of(store, id).await? {
-    Option::Some(Place::Packed { pack, at }) =>
-      Option::Some(checked(store, id, pack.read(at).await?)?),
+    // (What's in a pack has a checksum of its own, which is looked at each time. That it's also what its id says took as
+    // long as all the rest of reading it, so that's only for `fsck` to see, as with git.)
+    Option::Some(Place::Packed { pack, at }) => Option::Some(pack.read(at).await?),
     Option::Some(Place::Loose { folder }) => match loose::read(folder, id).await? {
       Option::Some(object) => Option::Some(checked(store, id, object)?),
       Option::None => Option::None,

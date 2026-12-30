@@ -1,6 +1,7 @@
 use flags::{ FlagError, Flags }
 use git::date
 use git::error::{ GitError }
+use git::expire
 use git::refs
 use git::refs::{ Logged }
 use git::repository::{ Repo }
@@ -14,7 +15,9 @@ let HELP = "dgit reflog - Shows what a branch, or HEAD, has been, and what was d
 
 Usage: dgit reflog [show] [<flags of dgit log>] [<ref>]
        dgit reflog exists <ref>
-       dgit reflog delete [--rewrite] [--updateref] [--dry-run] <ref>@{<number>}..."
+       dgit reflog delete [--rewrite] [--updateref] [--dry-run] <ref>@{<number>}...
+       dgit reflog expire [--expire=<time>] [--expire-unreachable=<time>] [--rewrite]
+                          [--updateref] [--dry-run] [--verbose] [--all | <ref>...]"
 
 pub f run(
   setup: Setup,
@@ -26,7 +29,7 @@ pub f run(
     "-h" | "--help" => { print(HELP); 0 },
     "exists" => exists(setup, rest).await?,
     "delete" => delete(setup, rest).await?,
-    "expire" => Result::Err(GitError::Unsupported { what: "`reflog expire`" })?,
+    "expire" => expired(setup, rest).await?,
     _ => log::run(setup, asking(if first == "show" { rest } else { args })).await?,
   }
 }
@@ -45,6 +48,57 @@ f exists(setup: Setup, args: [string]): Task<Result<i32, GitError | FlagError | 
     Result::Err(GitError::Invalid { why: "invalid ref format: ${names[0]}" })?
   }
   if repo.refs.has_log(names[0]).await { 0 } else { 1 }
+}
+
+f expired(setup: Setup, args: [string]): Task<Result<i32, GitError | FlagError | Usage>> {
+  let given = Flags::new("dgit reflog expire", "Forgets what refs were long ago.")
+    .option("expire", "", "", "What's older than this goes: 90 days, or as `gc.reflogExpire` says")
+    .option("expire-unreachable", "", "", "The same for what isn't in the ref's history: 30 days")
+    .switch("rewrite", "", "Have each change that's left start from where the one before it ended")
+    .switch("updateref", "", "Have the ref be what the last change that's left made it")
+    .switch("dry-run", "n", "Change nothing")
+    .switch("verbose", "", "Say what goes, and what stays")
+    .switch("all", "", "For every ref that has a log")
+    .switch("single-worktree", "", "Only for this working tree")
+    .positional("ref", "What to do it for")
+    .parse(args)?
+  let repo = setup.open().await?
+  let now = date::now()
+  let limit = f(name: string): Result<Option<i64>, GitError> = match given.get(name) {
+    "" => Option::None,
+    _ => match date::expiry(given.get(name), now) {
+      Result::Ok(time) => Option::Some(time),
+      Result::Err(_) => Result::Err(GitError::Invalid {
+        why: "invalid timestamp '${given.get(name)}' given to '--${name}'",
+      })?,
+    },
+  }
+  let order = expire::Order {
+    all: limit("expire")?,
+    apart: limit("expire-unreachable")?,
+    mends: given.on("rewrite"),
+    puts: given.on("updateref"),
+    tries: given.on("dry-run"),
+  }
+  let every = if given.on("all") { expire::logged(repo).await? } else { [] }
+  let start = { names: every, status: 0 }
+  let asked = for name in given.rest() |start| |s| match revision::log_of(repo, name).await? {
+    Option::Some(ref) => { ...s, names: s.names.push(ref) },
+    Option::None => {
+      os::eprint("error: ${name} points nowhere!")
+      { ...s, status: 255 }
+    },
+  }
+  let done = expire::run(repo, asked.names, order, now).await?
+  if given.on("verbose") {
+    for { all } in done {
+      for (one, goes) in all {
+        let what = if !goes { "keep" } else if order.tries { "would prune" } else { "prune" }
+        print("${what} ${one.why.to_text_lossy()}")
+      }
+    }
+  }
+  asked.status
 }
 
 f delete(setup: Setup, args: [string]): Task<Result<i32, GitError | FlagError | Usage>> {

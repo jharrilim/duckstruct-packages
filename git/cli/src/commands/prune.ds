@@ -1,0 +1,47 @@
+use flags::{ FlagError, Flags }
+use git::date
+use git::error::{ GitError }
+use git::prune
+use git::prune::{ Order }
+use git::revision
+use os
+use root::src::args::{ Usage }
+use root::src::setup::{ Setup }
+
+pub f flags(): Flags =
+  Flags::new("dgit prune", "Takes away objects that aren't in use, and aren't in packs.")
+    .switch("dry-run", "n", "Only say what would go")
+    .switch("verbose", "v", "Say what goes")
+    .switch("progress", "", "It takes no longer than it has to")
+    .option("expire", "", "", "Only what's older than this")
+    .positional("commits", "What else is in use")
+
+pub f run(
+  setup: Setup,
+  args: [string],
+): Task<Result<i32, GitError | FlagError | ProcessError | Usage>> {
+  let given = flags().parse(args)?
+  let repo = setup.open().await?
+  let tries = given.on("dry-run")
+  let heads = for name in given.rest() {
+    match revision::find(repo, name).await? {
+      Option::Some(id) => id,
+      Option::None => Result::Err(GitError::Invalid { why: "unrecognized argument: ${name}" })?,
+    }
+  }
+  let usual = Order { heads, tries }
+  let order = match given.get("expire") {
+    "" => usual,
+    _ => Order { ...usual, before: date::expiry(given.get("expire"), date::now())? },
+  }
+  let gone = prune::run(repo, order).await?
+  if tries || given.on("verbose") {
+    for { id, kind } in gone.objects { print("${id} ${kind.name()}") }
+    if tries { for path in gone.doubles { print("rm -f ${repo.shown(path)}") } }
+    for path in gone.halves {
+      print("Removing stale temporary file ${repo.shown(path)}")
+    }
+    if tries { for id in gone.stops { print("Removing ${id} from .git/shallow") } }
+  }
+  0
+}

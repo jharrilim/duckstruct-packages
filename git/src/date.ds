@@ -257,6 +257,14 @@ pub f parse(text: string, now: i64): Result<i64, GitError> {
   }
 }
 
+// The time before which something is too old, as `gc.pruneExpire` has it: `2 weeks ago`, or `now` for whatever there is, or
+// `never`.
+pub f expiry(text: string, now: i64): Result<i64, GitError> = match text.to_lowercase().trim() {
+  "never" | "false" => 0i64,
+  "all" | "now" => 9223372036854775807i64,
+  _ => parse(text, now)?,
+}
+
 f dated(groups: [Option<string>], now: i64, wrong: GitError): Result<i64, GitError> {
   let part = f(at: i32) = match groups[at] { Option::Some(value) => value, Option::None => "" }
   let day = (for piece in part(0).split("-") { piece.pad_start(2, "0") }).join("-")

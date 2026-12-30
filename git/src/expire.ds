@@ -1,0 +1,156 @@
+// Forgetting what refs were long ago: old entries of their logs. An entry goes sooner if what's in it isn't in the
+// history of its ref any more, as after `commit --amend`.
+use config::{ Config }
+use date
+use error::{ GitError }
+use glob
+use object::{ Kind }
+use oid::{ Oid }
+use repository::{ Repo }
+use refs::{ Logged }
+use revision
+use uses
+use walk
+use walk::{ Point, Route }
+
+// Times in seconds. An entry before `all` goes, and so does one before `apart` that isn't in the ref's history. 0 is for
+// none. If there's none here, it's what the settings say.
+pub struct Order {
+  all: Option<i64> = Option::None,
+  apart: Option<i64> = Option::None,
+  mends: boolean = false, // whether each entry is to start from what the one before it ended with
+  puts: boolean = false, // whether the ref is to be what its last entry says
+  tries: boolean = false, // whether to change nothing
+}
+
+// What became of a log: each entry, the oldest first, with whether it goes.
+pub struct Done { name: string, all: [(Logged, boolean)] }
+
+struct Limits { all: i64, apart: i64 }
+
+// The names of all the refs that have a log.
+pub f logged(repo: Repo): Task<Result<[string], GitError>> =
+  uses::logged(repo.folder + "/logs", "").await?
+
+// Forgets old entries of the refs `names`, which are whole names, and gives what became of each log. `now` is what times that
+// settings have count from.
+pub f run(repo: Repo, names: [string], order: Order, now: i64): Task<Result<[Done], GitError>> {
+  let tips = for one in repo.refs.list().await?.refs { one.id }
+  for name in names {
+    let limits = limits_of(repo.config, name, order, now)?
+    let log = repo.refs.log(name).await?
+    // (`HEAD` goes from branch to branch, so for that it's in the history of any ref.)
+    let own = if name == "HEAD" {
+      tips
+    } else {
+      match repo.refs.resolve(name).await? { Option::Some(ref) => [ref.id], Option::None => [] }
+    }
+    let commits = commits_in(repo, own).await?
+    let old = for one in log where one.by.time < limits.apart && one.by.time >= limits.all { one }
+    let inside = if old.length() == 0 || limits.apart <= limits.all || commits.length() == 0 {
+      [:]
+    } else {
+      history_of(repo, commits, for one in old { one.to }).await?
+    }
+    let is_apart = f(id: Oid): Task<Result<boolean, GitError>> =
+      !id.is_zero() && !inside.has(id) && commits_in(repo, [id]).await?.length() > 0
+    let nothing: [boolean] = []
+    // (With `mends`, what counts is where an entry will say that it started.)
+    let judged = for one in log.reverse() |{ gone: nothing, last: repo.hash.zero() }| |s| {
+      let { time } = one.by
+      let goes = if time < limits.all {
+        true
+      } else if time >= limits.apart {
+        false
+      } else {
+        limits.apart <= limits.all
+          || name != "HEAD" && commits.length() == 0
+          || is_apart(if order.mends { s.last } else { one.from }).await?
+          || is_apart(one.to).await?
+      }
+      { gone: s.gone.push(goes), last: if goes { s.last } else { one.to } }
+    }
+    let gone = judged.gone.reverse()
+    if gone.contains(true) || order.mends || order.puts {
+      let none: Map<string, boolean> = [:]
+      let goes = for (at, one) in log.enumerate() where gone[at] |none| |all|
+        all.set(key(one), true)
+      repo.refs.forget(
+        name,
+        // (There may be more in it by now.)
+        f(one: Logged, _: i32): boolean = goes.has(key(one)),
+        mends=order.mends,
+        tries=order.tries,
+        puts=order.puts,
+      ).await?
+    }
+    let all = for (at, one) in log.enumerate() { (one, gone[at]) }
+    Done { name, all: all.reverse() }
+  }
+}
+
+// What says whether an entry goes.
+f key(one: Logged): string = "${one.from} ${one.to} ${one.by.time}"
+
+// Those of `ids` that are commits, or tags of one, as those commits.
+f commits_in(repo: Repo, ids: [Oid]): Task<Result<[Oid], GitError>> {
+  let found = for id in ids where !id.is_zero() && repo.store.has(id).await? {
+    match revision::peel(repo.store, id, Option::Some(Kind::Commit)).await? {
+      Option::Some(id) => [id],
+      Option::None => [],
+    }
+  }
+  found.flatten()
+}
+
+// All that `tips` lead to.
+f history_of(repo: Repo, tips: [Oid], sought: [Oid]): Task<Result<Map<Oid, boolean>, GitError>> {
+  let points = for id in tips { Point { id, wanted: true } }
+  let begun = walk::start(revision::source_of(repo), Route { points }).await?
+  let none: Map<Oid, boolean> = [:]
+  let left = sought.to_set()
+  // (Most often they're near its end.)
+  let start = { walk: begun, all: none, left, is_over: false }
+  let done = while !s.is_over && s.left.length() > 0 |start| |s| {
+    let part = walk::more(s.walk, if s.all.length() == 0 { 1000 } else { 2147483647 }).await?
+    {
+      walk: part.walk,
+      all: for step in part.steps |s.all| |all| all.set(step.id, true),
+      left: for step in part.steps |s.left| |left| left.remove(step.id),
+      is_over: part.steps.length() == 0,
+    }
+  }
+  done.all
+}
+
+// How old an entry of the log of `name` has to be to go. Settings can be for some refs only: the first of those counts.
+f limits_of(config: Config, name: string, order: Order, now: i64): Result<Limits, GitError> {
+  let setting = f(what: string, usual: i64): Result<i64, GitError> {
+    let own = for one in config.section("gc") where one.name.ends_with("." + what) {
+      let pattern = one.name.slice(0, one.name.length() - what.length() - 1)
+      if glob::matches(pattern, name) { [one.value] } else { [] }
+    }
+    let given = match own.flatten().first() {
+      Option::Some(value) => value,
+      Option::None => if name == "refs/stash" {
+        Option::Some("never")
+      } else {
+        config.get("gc." + what)
+      },
+    }
+    match given {
+      Option::Some(text) => date::expiry(text, now)?,
+      Option::None => now - usual * 86400i64,
+    }
+  }
+  Limits {
+    all: match order.all {
+      Option::Some(time) => time,
+      Option::None => setting("reflogexpire", 90i64)?,
+    },
+    apart: match order.apart {
+      Option::Some(time) => time,
+      Option::None => setting("reflogexpireunreachable", 30i64)?,
+    },
+  }
+}

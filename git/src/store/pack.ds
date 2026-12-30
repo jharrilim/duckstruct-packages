@@ -6,6 +6,7 @@
 //   and after them each one's checksum and place.
 //
 // Both end in hashes, which this doesn't check: `fsck` is for that.
+use compress::{ crc32 }
 use file
 use root::src::error::{ GitError, damaged, io, need }
 use root::src::object::{ Kind, Object }
@@ -72,7 +73,70 @@ f read_index(path: string, hash: Hash): Task<Result<PackIndex, GitError>> {
   PackIndex { version, table, far: end }
 }
 
+// Where each entry of a pack is, in order, and its checksum, if the index has those. The last one ends at `end`.
+pub struct Layout { places: [i64], sums: [u32], end: i64 }
+
+impl Layout {
+  // Which entry is at `place`: -1 if there's none.
+  f entry_at(self, place: i64): i32 {
+    let (at, _) = while low < high |(0i32, self.places.length())| |(low, high)| {
+      let middle = (low + high) / 2
+      if self.places[middle] < place { (middle + 1, high) } else { (low, middle) }
+    }
+    if at < self.places.length() && self.places[at] == place { at } else { -1 }
+  }
+
+  // Where the entry that's the `at`th ends.
+  f end_of(self, at: i32): i64 = if at + 1 < self.places.length() {
+    self.places[at + 1]
+  } else {
+    self.end
+  }
+}
+
 impl Pack {
+  f layout(self): Task<Result<Layout, GitError>> {
+    let { version, table } = self.index
+    let none: [{ place: i64, sum: u32 }] = []
+    let found = if version == 1 {
+      for row in table.all().await? { { place: place_in(self, row.about).await?, sum: 0u32 } }
+    } else {
+      let data = table.whole().await?
+      let count = table.count
+      let first = 1032 + count * table.width
+      let sums = data.read_u32s_be(first, count)
+      let near = data.read_u32s_be(first + count * 4, count)
+      for at in 0..count |none| |all| {
+        let place = if near[at] < 0x80000000u32 {
+          near[at] as i64
+        } else {
+          place_in(self, near[at].to_be_bytes()).await?
+        }
+        all.push({ place, sum: sums[at] })
+      }
+    }
+    let sorted = found.sort_by(f(one) = one.place)
+    Layout {
+      places: for one in sorted { one.place },
+      sums: if version == 1 { [] } else { for one in sorted { one.sum } },
+      end: self.entries.size - (self.hash.width() as i64),
+    }
+  }
+
+  // The entry that's the `at`th of `layout`, with what it holds as it's compressed there. It's only checked with the
+  // checksum that the index has for it.
+  f copied(self, layout: Layout, at: i32): Task<Result<Raw, GitError>> {
+    let (place, end) = (layout.places[at], layout.end_of(at))
+    let data = self.entries.raw(place, end).await?
+    let what = self.path + ".pack"
+    let entry = entries::entry_in(data, 0, place, self.hash, what)?
+    if data.length() != ((end - place) as i32)
+      || layout.sums.length() > 0 && layout.sums[at] != (crc32(data) as u32) {
+      damaged(what, "an object isn't as its index says")?
+    }
+    Raw { kind: entry.kind, size: entry.size, data: data.slice((entry.data - place) as i32) }
+  }
+
   f length(self): i32 = self.index.table.count
 
   // The ids of what's in it, in order.
@@ -146,6 +210,9 @@ impl Pack {
   }
 }
 
+// An entry as it's in a pack: `size` is what `data` has once it isn't compressed. There's no `kind` for a delta.
+pub struct Raw { kind: Option<Kind>, size: i64, data: bytes }
+
 struct Step { at: i64, delta: bytes }
 
 // Where the base of a delta is.
@@ -212,6 +279,29 @@ test "reads either version of an index, and places too far for 4 bytes" {
           pack.find(id).await? is Option::Some && pack.find(id).await? == usual.find(id).await?,
         )
       }
+      // Where each entry ends is known from where the next one starts.
+      let layout = pack.layout().await?
+      assert(layout.places.length() == pack.length())
+      assert(layout.entry_at(0i64) == -1 && layout.entry_at(layout.end) == -1)
+      for (at, place) in layout.places.enumerate() {
+        assert(layout.entry_at(place) == at)
+        let entry = pack.entries.entry(place).await?
+        let raw = pack.copied(layout, at).await?
+        assert(raw.data == pack.entries.packed(entry).await? && raw.size == entry.size)
+      }
+      // Something else in one is noticed, if the index has checksums.
+      let data = file::read_bytes(other + ".pack").await?
+      let middle = data.length() / 2
+      let changed = data.slice(0, middle) + [data[middle] ^ 1u8].to_bytes() + data.slice(middle + 1)
+      file::write_bytes(other + ".pack", changed).await?
+      let again = open(other, Hash::Sha1).await?
+      let damaged = for at in 0..layout.places.length() where again.copied(
+        layout,
+        at,
+      ).await is Result::Err {
+        at
+      }
+      assert(damaged.length() == (if version == "1" { 0 } else { 1 }))
     }
   }
 }

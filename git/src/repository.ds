@@ -6,6 +6,7 @@ use error::{ GitError, fail, io, io_if_there }
 use file
 use file::{ FileKind }
 use fs
+use fs::{ Lock }
 use oid::{ Hash, Oid }
 use os
 use path
@@ -28,6 +29,18 @@ pub struct Repo {
 }
 
 impl Repo {
+  // The path of something in its folder, as seen from the top of the working tree.
+  f shown(self, path: string): string {
+    let (top, start) = match self.work_tree {
+      Option::Some(top) => (top, ""),
+      Option::None => (self.folder, "./"),
+    }
+    match path.strip_prefix(top + "/") {
+      Option::Some(rest) => start + rest,
+      Option::None => path,
+    }
+  }
+
   // How many digits to show ids with, at least.
   f digits(self): Task<Result<i32, GitError>> = digits_in(self.config, self.store).await?
 
@@ -292,6 +305,32 @@ f shallow_in(folder: string, hash: Hash): Task<Result<Map<Oid, boolean>, GitErro
     Option::None =>
       Result::Err(GitError::Damaged { what: folder + "/shallow", why: "a line isn't an id" })?,
   }
+}
+
+// The same, read again, for when objects or refs were moved.
+pub f again(repo: Repo): Task<Result<Repo, GitError>> {
+  let shallow = shallow_in(repo.folder, repo.hash).await?
+  Repo { ...repo, store: repo.store.again(), refs: refs::open(repo.folder, repo.hash), shallow }
+}
+
+// Notes where the repository's history stops: at the commits `shallow`.
+pub f stop_at(repo: Repo, shallow: Map<Oid, boolean>): Task<Result<boolean, GitError>> =
+  fs::locked(repo.folder + "/shallow", f(lock: Lock): Task<Result<boolean, GitError>> {
+    if shallow.length() == 0 {
+      lock.remove().await?
+    } else {
+      let lines = (for { key } in shallow { "${key}\n" }).sort()
+      lock.replace(lines.join("").to_bytes()).await?
+    }
+  }).await?
+
+// Forgets commits that history stopped at and that aren't there any more. It gives those.
+pub f trim_shallow(repo: Repo, tries: boolean = false): Task<Result<[Oid], GitError>> {
+  let gone = for { key } in repo.shallow where !repo.store.has(key).await? { key }
+  if gone.length() > 0 && !tries {
+    stop_at(repo, for id in gone |repo.shallow| |all| all.remove(id)).await?
+  }
+  gone
 }
 
 // Makes a repository in the folder `path`, which it makes too if it isn't there: `false` if there was

@@ -1,0 +1,90 @@
+use flags::{ FlagError, Flags }
+use git::date
+use git::error::{ GitError, fail }
+use git::gc
+use git::repack
+use git::repack::{ Lost, Order }
+use git::store::write_pack::{ Search }
+use root::src::args::{ Usage }
+use root::src::setup::{ Setup }
+use root::src::tidying
+
+pub f flags(): Flags = Flags::new("dgit repack", "Puts objects together in a pack.")
+  .switch("all", "a", "All that's in use, and not only what's in files of its own")
+  .switch("loosen", "A", "The same, and with -d, what's not in use goes in files of its own")
+  .switch("delete", "d", "Take away packs and files that aren't needed after that")
+  .switch("cruft", "", "Like -a, and what's not in use goes in a pack of its own")
+  .option("cruft-expiration", "", "", "With --cruft, leave out what's older than this")
+  .option("unpack-unreachable", "", "", "With -A, leave out what's older than this")
+  .switch("keep-unreachable", "k", "With -a and -d, have what's not in use in the new pack, too")
+  .switch("force-delta", "f", "Find all deltas anew")
+  .switch("force-object", "F", "The same")
+  .switch("local", "l", "Leave out what another repository has that this one borrows from")
+  .switch("no-server-info", "n", "Don't write what servers need that only hand out files")
+  .switch("quiet", "q", "Don't say what it does")
+  .switch("pack-kept-objects", "", "Have what's in packs with a `.keep` file in the new one, too")
+  .many("keep-pack", "", "A pack that stays as it is")
+  .option("window", "", "", "How many objects one is compared with to find a delta: 10")
+  .option("depth", "", "", "How many deltas can come one after another: 50")
+  .option("threads", "", "", "It's as many as there are processors")
+
+pub f run(
+  setup: Setup,
+  args: [string],
+): Task<Result<i32, GitError | FlagError | ProcessError | Usage>> {
+  let given = flags().parse(args)?
+  if given.rest().length() > 0 { Result::Err(Usage { why: "it takes no names" })? }
+  let repo = setup.open().await?
+  let (loosens, together, keeps) =
+    (given.on("loosen"), given.on("cruft"), given.on("keep-unreachable"))
+  let clash = f(one: string, other: string) =
+    fail(GitError::Invalid { why: "options '${one}' and '${other}' cannot be used together" })?
+  let limit = f(name: string): Result<Option<i64>, GitError> = match given.get(name) {
+    "" => Option::None,
+    _ => Option::Some(date::expiry(given.get(name), date::now())?),
+  }
+  let old = limit("unpack-unreachable")?
+  if keeps && (loosens || old is Option::Some) { clash("--keep-unreachable", "-A")? }
+  if together && (loosens || old is Option::Some) { clash("--cruft", "-A")? }
+  if together && keeps { clash("--cruft", "-k")? }
+  let removes = given.on("delete")
+  let lost = if together {
+    Lost::Together(match limit("cruft-expiration")? { Option::Some(time) => time, _ => -1i64 })
+  } else if removes && (loosens || old is Option::Some) {
+    Lost::Alone(match old { Option::Some(time) => time, Option::None => -1i64 })
+  } else if removes && keeps {
+    Lost::Kept
+  } else {
+    Lost::Gone
+  }
+  let usual = gc::search_of(repo.config)
+  let number = f(name: string, usual: i32): Result<i32, GitError> = match given.get(name) {
+    "" => usual,
+    _ => match given.get(name).to_number() {
+      Option::Some(value) => value as i32,
+      Option::None =>
+        Result::Err(GitError::Invalid { why: "option `${name}' expects a numerical value" })?,
+    },
+  }
+  let order = Order {
+    whole: given.on("all") || loosens || together,
+    removes,
+    lost,
+    local: given.on("local"),
+    search: Search {
+      anew: given.on("force-delta") || given.on("force-object"),
+      window: number("window", usual.window)?,
+      depth: number("depth", usual.depth)?,
+    },
+    kept: for name in given.all("keep-pack") {
+      match name.strip_suffix(".pack") { Option::Some(name) => name, Option::None => name }
+    },
+    repeats: given.on("pack-kept-objects") || repo.config.is_on("repack.packkeptobjects", false),
+    informs: !given.on("no-server-info") && repo.config.is_on("repack.updateserverinfo", true),
+  }
+  let quiet = given.on("quiet")
+  if repack::run(repo, order, tidying::heard(quiet)).await? is Option::None && !quiet {
+    print("Nothing new to pack.")
+  }
+  0
+}

@@ -46,8 +46,9 @@ let LONGEST = 5
 
 pub f open(folder: string, hash: Hash): Refs = Refs { folder, hash, packed: shared(NOT_READ) }
 
-// What `Refs.list` gives: `broken` has the names of those that don't hold an id or a name.
-pub struct Listed { refs: [Ref], broken: [string] }
+// What `Refs.list` gives: `broken` has the names of those that don't hold an id or a name, and `empty` of those that lead
+// to a ref that isn't there.
+pub struct Listed { refs: [Ref], broken: [string], empty: [string] = [] }
 
 impl Refs {
   // What the ref `name` holds. `name` is all of it, such as `refs/heads/main`.
@@ -77,12 +78,12 @@ impl Refs {
       name,
     ).await {
       Result::Ok(Option::Some(one)) => Listed { ...all, refs: all.refs.push(one) },
-      Result::Ok(Option::None) => all,
+      Result::Ok(Option::None) => Listed { ...all, empty: all.empty.push(name) },
       // (One that leads round in a circle leads to nothing.)
       Result::Err(GitError::Damaged) => if self.read(name).await is Result::Err {
         Listed { ...all, broken: all.broken.push(name) }
       } else {
-        all
+        Listed { ...all, empty: all.empty.push(name) }
       },
       Result::Err(error) => Result::Err(error)?,
     }
@@ -198,7 +199,9 @@ impl Refs {
     puts: boolean = false,
   ): Task<Result<boolean, GitError>> {
     let path = "${self.folder}/logs/${name}"
-    fs::locked("${self.folder}/${name}", f(ref: Lock): Task<Result<boolean, GitError>> {
+    // (One in `packed-refs` may have no folder.)
+    io(file::make_folder(path::parent("${self.folder}/${name}")).await)?
+    let done = fs::locked("${self.folder}/${name}", f(ref: Lock): Task<Result<boolean, GitError>> {
       let lines = match io_if_there(file::read_bytes(path).await)? {
         Option::Some(data) => text::lines(data),
         Option::None => [],
@@ -236,7 +239,9 @@ impl Refs {
         }
       }
       true
-    }).await?
+    }).await
+    without_empty(self, name, logs=false).await
+    done?
   }
 
   // Makes `name` hold `to`, if it still holds `from`: with `None`, if there's no such ref yet.
@@ -374,16 +379,82 @@ impl Refs {
   // Puts `refs` in `packed-refs`, in a repository that has none yet.
   f pack(self, refs: [Ref]): Task<Result<boolean, GitError>> =
     fs::locked(self.folder + "/packed-refs", f(lock: Lock): Task<Result<boolean, GitError>> {
-      let start = b"# pack-refs with: peeled fully-peeled sorted \n"
-      let all = for one in refs.sort_by(f(one) = one.name) |start| |out| {
-        let line = out + "${one.id} ${one.name}\n".to_bytes()
-        match one.peeled {
-          Option::Some(id) => line + "^${id}\n".to_bytes(),
-          Option::None => line,
-        }
-      }
-      lock.replace(all).await?
+      lock.replace(packed_as(refs)).await?
     }).await?
+
+  // Puts the refs that have files of their own in `packed-refs`: only tags, or all of them with `all`. Their files go, unless `keeps`. `peeled` gives what an id leads to in the end if it's a tag's, that id
+  // itself if it isn't, and nothing if it isn't there: then the ref stays as it is. It gives the names of those.
+  f pack_all(
+    self,
+    all: boolean,
+    keeps: boolean,
+    peeled: f(Oid): Task<Result<Option<Oid>, GitError>>,
+  ): Task<Result<[string], GitError>> {
+    // (Only what `packed-refs` has once it's locked counts.)
+    let done = fs::locked(
+      self.folder + "/packed-refs",
+      f(lock: Lock): Task<Result<{ moved: [Ref], bad: [string] }, GitError>> {
+        let before = packed_of(self).await?
+        let names = for name in files_in(self, "refs", 0).await? where !is_own_to_tree(name)
+          && (all || name.starts_with("refs/tags/")) { name }
+        let (moved, bad): ([Ref], [string]) = ([], [])
+        let found = for name in names |{ moved, bad }| |s| match read_file(self, name).await? {
+          Option::Some(Target::Id(id)) => match peeled(id).await? {
+            Option::Some(end) => {
+              let own = if end == id { Option::None } else { Option::Some(end) }
+              { ...s, moved: s.moved.push(Ref { name, id, peeled: own }) }
+            },
+            Option::None => { ...s, bad: s.bad.push(name) },
+          },
+          _ => s,
+        }
+        let gone = (for one in found.moved { one.name }).to_set()
+        // (What a tag is of may not be known in a file that an older git made.)
+        let rest = for one in before.refs where !gone.has(one.name) {
+          match if one.peeled is Option::None { peeled(one.id).await? } else { one.peeled } {
+            Option::Some(end) => if end == one.id {
+              one
+            } else {
+              Ref { ...one, peeled: Option::Some(end) }
+            },
+            Option::None => one,
+          }
+        }
+        lock.replace(packed_as(rest + found.moved)).await?
+        found
+      },
+    ).await?
+    if !keeps {
+      for one in done.moved {
+        let own = "${self.folder}/${one.name}"
+        fs::locked(own, f(lock: Lock): Task<Result<boolean, GitError>> {
+          // (Someone may have changed it since. Then what was packed is older, and the file counts.)
+          if read_file(self, one.name).await? == Option::Some(Target::Id(one.id)) {
+            lock.remove().await?
+          } else {
+            false
+          }
+        }).await?
+        without_empty(self, one.name, logs=false).await
+      }
+    }
+    done.bad
+  }
+}
+
+// Whether each working tree has a ref of this name for itself. Those are never packed.
+f is_own_to_tree(name: string): boolean =
+  ["refs/bisect/", "refs/worktree/", "refs/rewritten/"].any(f(start) = name.starts_with(start))
+
+f packed_as(refs: [Ref]): bytes {
+  let start = b"# pack-refs with: peeled fully-peeled sorted \n"
+  for one in refs.sort_by(f(one) = one.name) |start| |out| {
+    let line = out + "${one.id} ${one.name}\n".to_bytes()
+    match one.peeled {
+      Option::Some(id) => line + "^${id}\n".to_bytes(),
+      Option::None => line,
+    }
+  }
 }
 
 // What `packed-refs` holds, without the refs `names`. (The rest stays as it is, and its first line, which says how
@@ -399,13 +470,13 @@ f without_packed(data: bytes, names: Set<string>, hash: Hash): bytes {
 }
 
 // Takes away the folders that `name` was in, and its log, if there's nothing else in them.
-f without_empty(refs: Refs, name: string): Task<boolean> {
+f without_empty(refs: Refs, name: string, logs: boolean = true): Task<boolean> {
   let parts = name.split("/")
   // (`refs/heads` stays, or this wouldn't be a repository.)
   for end in 3..parts.length() {
     let folder = parts.slice(0, parts.length() + 2 - end).join("/")
     let _ = file::remove("${refs.folder}/${folder}").await
-    let _ = file::remove("${refs.folder}/logs/${folder}").await
+    if logs { let _ = file::remove("${refs.folder}/logs/${folder}").await }
   }
   true
 }

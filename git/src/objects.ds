@@ -1,9 +1,10 @@
 // Every object some commits need: what `git rev-list --objects` lists, and what a pack is made of.
 use error::{ GitError }
 use object
-use object::{ Kind }
-use oid::{ Oid }
+use object::{ Kind, TreeEntry }
+use oid::{ Hash, Oid }
 use store::{ Store }
+use text
 use walk::{ Step }
 
 // An object, and where it was found: its path in the tree, or the name it was asked for by.
@@ -12,7 +13,16 @@ pub struct Listed { id: Oid, path: bytes }
 // An object asked for by itself, not as a commit.
 pub struct Asked { id: Oid, name: bytes, wanted: boolean }
 
-struct Listing { seen: Map<Oid, boolean>, all: [Listed] }
+struct Listing {
+  seen: Map<Oid, boolean>,
+  all: [Listed],
+  last: Map<bytes, Folder> = [:], // the tree that was looked in last, for each path
+}
+
+// A tree, and where its entries start: after the last one, too.
+struct Folder { data: bytes, starts: [i32] }
+
+let EMPTY = Folder { data: b"", starts: [0] }
 
 // The trees and files of `steps`, then of `asked`, apart from what the commits in `edge` have. (What
 // others before those have is nearly always in them too, so looking at more isn't worth it.)
@@ -79,8 +89,9 @@ f with_tree(
 ): Task<Result<Listing, GitError>> = if s.seen.has(id) {
   s
 } else {
-  let entries = object::read_tree(store.read_kind(id, Kind::Tree).await?, store.hash)?
-  for entry in entries where entry.mode != object::SUBMODULE |with(s, id, name)| |s| {
+  let data = store.read_kind(id, Kind::Tree).await?
+  let (entries, folder) = new_in(s.last.get_or(path, EMPTY), data, store.hash)?
+  let done = for entry in entries where entry.mode != object::SUBMODULE |with(s, id, name)| |s| {
     let own = path + entry.name
     if entry.is_folder() {
       with_tree(store, s, entry.id, own, own + b"/").await?
@@ -88,4 +99,104 @@ f with_tree(
       with(s, entry.id, own)
     }
   }
+  Listing { ...done, last: done.last.set(path, folder) }
+}
+
+// Those of the entries of the tree `data` that `old` hasn't, or nearly only those: what's the same at the start and at the
+// end is left out. From one commit to the next, that's most of it.
+f new_in(old: Folder, data: bytes, hash: Hash): Result<([TreeEntry], Folder), GitError> {
+  let starts = old.starts
+  let (size, new_size) = (old.data.length(), data.length())
+  let start = same_start(old.data, data)
+  // How many whole entries that is.
+  let (before, _) = while low < high |(0i32, starts.length() - 1)| |(low, high)| {
+    let middle = (low + high + 1) / 2
+    if starts[middle] <= start { (middle, high) } else { (low, middle - 1) }
+  }
+  let from = starts[before]
+  let most = if size < new_size { size - from } else { new_size - from }
+  let end = same_end(old.data, data, most)
+  let (after, _) = while low < high |(before, starts.length() - 1)| |(low, high)| {
+    let middle = (low + high) / 2
+    if size - starts[middle] <= end { (low, middle) } else { (middle + 1, high) }
+  }
+  let more = new_size - size
+  let entries = object::read_tree(data.slice(from, starts[after] + more), hash)?
+  // (Each ends as many bytes after its first zero as an id has. Its mode may start with a zero, in old trees.)
+  let middle = for _ in entries |starts.slice(0, before + 1)| |all| {
+    all.push(text::find(data, 0u8, all[all.length() - 1]) + 1 + hash.width())
+  }
+  let all = for at in after + 1..starts.length() |middle| |all| all.push(starts[at] + more)
+  (entries, Folder { data, starts: all })
+}
+
+// How many bytes are the same at the start of both.
+f same_start(one: bytes, other: bytes): i32 {
+  let most = if one.length() < other.length() { one.length() } else { other.length() }
+  steps(most, f(at: i32, to: i32): boolean = one.slice(at, to) == other.slice(at, to))
+}
+
+// How many are at the end, but no more than `most`.
+f same_end(one: bytes, other: bytes, most: i32): i32 {
+  let (a, b) = (one.length(), other.length())
+  steps(
+    most,
+    f(at: i32, to: i32): boolean = one.slice(a - to, a - at) == other.slice(b - to, b - at),
+  )
+}
+
+// How far one can go, up to `most`, if `is_same` tells it of any part. It takes large steps first, and then smaller ones.
+f steps(most: i32, is_same: f(i32, i32): boolean): i32 = (while s.step > 0 |{
+  at: 0i32,
+  step: 4096i32,
+}| |s| if s.at + s.step <= most && is_same(s.at, s.at + s.step) {
+  { ...s, at: s.at + s.step }
+} else {
+  { ...s, step: s.step / 4 }
+}).at
+
+use fixture::{ Dice }
+
+test "finds what's new in a tree" {
+  let hash = Hash::Sha1
+  let entry = f(name: i32, id: i32): TreeEntry = TreeEntry {
+    mode: if name % 5 == 0 { object::FOLDER } else { object::FILE },
+    name: "file${name}".to_bytes(),
+    id: Oid { raw: hash.of("${id}".to_bytes()) },
+  }
+  let shown = f(entries: [TreeEntry]): [string] =
+    for entry in entries { "${object::octal(entry.mode)} ${entry.name.to_hex()} ${entry.id}" }
+  let none: [TreeEntry] = []
+  for turn in 0..400 |{ dice: Dice { seed: 7i64 }, entries: none, folder: EMPTY }| |s| {
+    // A few entries go, change or come each time, or none.
+    let (count, dice) = s.dice.throw(4)
+    let changed = for _ in 0..count |{ dice, entries: s.entries }| |s| {
+      let (name, dice) = s.dice.throw(30)
+      let (id, dice) = dice.throw(3)
+      let own = entry(name, id)
+      let others = for one in s.entries where one.name != own.name { one }
+      { dice, entries: if id == 0 { others } else { others.push(own) } }
+    }
+    let data = object::write_tree(changed.entries)
+    let all = object::read_tree(data, hash)?
+    let (new, folder) = new_in(s.folder, data, hash)?
+    let old = shown(s.entries).to_set()
+    for text in shown(all) {
+      assert(old.has(text) || shown(new).contains(text), "${turn}: ${text}")
+    }
+    assert(count > 0 || new.length() == 0)
+    let ends = for one in all |[0i32]| |ends| {
+      let size = object::write_tree([one]).length()
+      ends.push(ends[ends.length() - 1] + size)
+    }
+    assert(folder.data == data && folder.starts == ends)
+    { dice: changed.dice, entries: changed.entries, folder }
+  }
+  // Git once wrote modes with a zero before them.
+  let id = hash.of(b"")
+  let old = b"040000 a\0" + id + b"100644 b\0" + id
+  let (_, folder) = new_in(EMPTY, old, hash)?
+  assert(folder.starts == [0, 29, 58])
+  let (new, _) = new_in(folder, old + b"100644 c\0" + id, hash)?
+  assert(new.length() == 1 && new[0].name == b"c")
 }

@@ -1,0 +1,167 @@
+// What's in use: every object that something in the repository leads to. All others can go, once they're old enough.
+use error::{ GitError, io_if_there }
+use file
+use file::{ FileKind }
+use index
+use index::{ Index }
+use needed
+use object
+use object::{ Kind }
+use objects::{ Listed }
+use oid::{ Hash, Oid }
+use refs
+use repository::{ Repo }
+use store::{ Store }
+use store::loose
+use store::pack
+use store::packs
+use text
+
+// Files with an id in them that a merge or a rebase under way will go back to. Nothing else leads to what's in them: most
+// of all, not to the changes that `--autostash` put aside.
+let SET_ASIDE = [
+  "MERGE_HEAD",
+  "MERGE_AUTOSTASH",
+  "CHERRY_PICK_HEAD",
+  "REVERT_HEAD",
+  "rebase-merge/autostash",
+  "rebase-merge/orig-head",
+  "rebase-merge/onto",
+  "rebase-apply/autostash",
+  "rebase-apply/orig-head",
+]
+
+// The objects that everything starts from: what refs and `HEAD` lead to, all that they've been as their logs have it, and
+// what's in the index. The same goes for each other working tree that the repository has. What isn't there any more is left
+// out, as logs can name what's gone long since.
+pub f roots(repo: Repo): Task<Result<[Oid], GitError>> {
+  let listed = repo.refs.list().await?
+  if listed.broken.length() > 0 {
+    // (Whatever it was, taking away what it led to would make it worse.)
+    Result::Err(GitError::Damaged { what: "the ref ${listed.broken[0]}", why: "it isn't an id" })?
+  }
+  let own = for one in listed.refs { one.id }
+  let trees = repo.folder + "/worktrees"
+  let others = match io_if_there(file::list(trees).await)? {
+    Option::Some(names) => for name in names { "${trees}/${name}" },
+    Option::None => [],
+  }
+  let found = for folder in [repo.folder] + others { roots_in(repo, folder).await? }
+  let all = (own + found.flatten()).distinct()
+  for id in all where !id.is_zero() && repo.store.has(id).await? { id }
+}
+
+// Those of one working tree, whose `HEAD` and index are in `folder`.
+f roots_in(repo: Repo, folder: string): Task<Result<[Oid], GitError>> {
+  let { hash } = repo
+  let refs = refs::open(folder, hash)
+  let own = if folder == repo.folder { [] } else { refs.list().await?.refs }
+  let head = match refs.read("HEAD").await? {
+    Option::Some(refs::Target::Id(id)) => [id],
+    _ => [],
+  }
+  let aside = for name in SET_ASIDE {
+    match io_if_there(file::read_bytes("${folder}/${name}").await)? {
+      Option::Some(data) => ids_in(data, hash),
+      Option::None => [],
+    }
+  }
+  let logs = for name in logged(folder + "/logs", "").await? {
+    (for one in refs.log(name).await? { [one.from, one.to] }).flatten()
+  }
+  let index = index::open(folder + "/index", hash).await?
+  head + (for one in own { one.id }) + aside.flatten() + logs.flatten() + ids_of(index, hash)
+}
+
+// The ids that lines of `data` start with.
+f ids_in(data: bytes, hash: Hash): [Oid] = (for line in text::lines(data) {
+  match Oid::read(line.slice(0, 2 * hash.width()), hash) {
+    Option::Some(id) => [id],
+    Option::None => [],
+  }
+}).flatten()
+
+// The files of the index, on all sides, the trees it knows, and what was in conflicts that have been resolved.
+pub f ids_of(index: Index, hash: Hash): [Oid] =
+  (for entry in index.entries where entry.mode != object::SUBMODULE { entry.id })
+    + (for { value } in index.known(hash) { value.id })
+    + (for entry in index.settled(hash) where entry.mode != object::SUBMODULE { entry.id })
+
+// The names of the refs that have a log in `folder`, or in a folder in it: all of them start with `start`.
+pub f logged(folder: string, start: string): Task<Result<[string], GitError>> =
+  match io_if_there(file::list(folder).await)? {
+    Option::Some(names) => (for name in names.sort() {
+      let path = "${folder}/${name}"
+      match io_if_there(file::info(path, follow_links=false).await)? {
+        Option::Some(info) => match info.kind {
+          FileKind::Folder => logged(path, "${start}${name}/").await?,
+          FileKind::File => if refs::is_valid(start + name) { [start + name] } else { [] },
+          _ => [],
+        },
+        Option::None => [],
+      }
+    }).flatten(),
+    Option::None => [],
+  }
+
+// Everything that `ids` lead to, with themselves.
+pub f all(repo: Repo, ids: [Oid]): Task<Result<[Listed], GitError>> =
+  needed::between(repo, ids, []).await?.objects
+
+// What `ids` lead to, with themselves, as far as it's there, and apart from what's in `known`.
+pub f nearby(
+  store: Store,
+  ids: [Oid],
+  known: Map<Oid, boolean>,
+): Task<Result<Map<Oid, boolean>, GitError>> {
+  let none: Map<Oid, boolean> = [:]
+  let start = { all: none, due: ids }
+  (while s.due.length() > 0 |start| |s| {
+    let next: [Oid] = []
+    for id in s.due |{ all: s.all, due: next }| |s| if s.all.has(id) || known.has(id) {
+      s
+    } else {
+      match store.about(id).await? {
+        Option::None => s,
+        Option::Some(about) => {
+          { all: s.all.set(id, true), due: s.due + links_of(store, id, about.kind).await? }
+        },
+      }
+    }
+  }).all
+}
+
+f links_of(store: Store, id: Oid, kind: Kind): Task<Result<[Oid], GitError>> = match kind {
+  Kind::Blob => [],
+  Kind::Tree => for entry in object::read_tree(
+    store.read_kind(id, kind).await?,
+    store.hash,
+  )? where entry.mode != object::SUBMODULE { entry.id },
+  Kind::Commit => {
+    let links = store.links(id).await?
+    [links.tree] + links.parents
+  },
+  Kind::Tag => [object::read_tag(store.read_kind(id, kind).await?, store.hash)?.target],
+}
+
+// When each object of this repository was last written that isn't in `known`, in seconds: what it borrows isn't among them.
+pub f ages(store: Store, known: Map<Oid, boolean>): Task<Result<Map<Oid, i64>, GitError>> {
+  let none: Map<Oid, i64> = [:]
+  let folder = store.folders[0]
+  let ids = for id in loose::matching(folder, "", store.hash).await? where !known.has(id) { id }
+  let infos = file::infos(for id in ids { loose::path_of(folder, id) }).await
+  let later = f(all: Map<Oid, i64>, id: Oid, time: i64): Map<Oid, i64> =
+    if time > all.get_or(id, -1i64) { all.set(id, time) } else { all }
+  let alone = for (i, id) in ids.enumerate() |none| |all| match io_if_there(infos[i])? {
+    Option::Some(info) => later(all, id, info.modified_ns / 1000000000i64),
+    Option::None => all, // it's gone since
+  }
+  for one in packs::here(store).await? |alone| |all| {
+    let pack = pack::open(one.path, store.hash).await?
+    let times = one.times(pack.length(), store.hash).await?
+    let ids = pack.ids().await?
+    for i in 0..ids.length() where !known.has(ids[i]) |all| |all| {
+      later(all, ids[i], if times.length() == 0 { one.time } else { times[i] as i64 })
+    }
+  }
+}

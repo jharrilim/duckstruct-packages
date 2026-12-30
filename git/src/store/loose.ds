@@ -23,7 +23,7 @@ pub f read(objects: string, id: Oid): Task<Result<Option<Object>, GitError>> =
     Option::None => Option::None,
   }
 
-f unpacked(packed: bytes, id: Oid): Result<Object, GitError> {
+pub f unpacked(packed: bytes, id: Oid): Result<Object, GitError> {
   let what = "the object ${id}"
   let all = match Zlib::decompress(packed) {
     Result::Ok(value) => value,

@@ -170,6 +170,10 @@ impl Index {
   f with_known(self, known: Map<bytes, Known>): Index =
     Index { ...self, trees: Trees { of: self.entries, data: written_trees(known) } }
 
+  // The sides that conflicts had which have been resolved since.
+  f settled(self, hash: Hash): [Entry] =
+    (for { value } in known(self.resolved, hash.width()) { value }).flatten()
+
   // The paths that have conflicts.
   f conflicts(self): [bytes] {
     let none: [bytes] = []

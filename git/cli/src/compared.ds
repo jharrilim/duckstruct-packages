@@ -43,6 +43,39 @@ pub f state(made: Fixture): Task<Result<string, GitFailed | ProcessError>> {
   refs + settings + logs(made).await? + index + status
 }
 
+// Where a repository keeps its objects: those in files of their own, and in each pack, with how old it says that they are.
+// The names of packs are left out, as it depends on their order.
+pub f kept(made: Fixture): Task<Result<string, GitFailed | ProcessError | FileError>> {
+  let folder = made.path + "/.git/objects"
+  let digits = made.git(["rev-parse", "HEAD"]).await?.trim().length()
+  let alone = for name in file::list(folder).await?.sort() where name.length() == 2 {
+    for rest in file::list("${folder}/${name}").await?.sort() { "${name}${rest}\n" }
+  }
+  let names = file::list(folder + "/pack").await?
+  let packs = for name in names where name.ends_with(".idx") {
+    let start = "${folder}/pack/${name.slice(0, name.length() - 4)}"
+    let ids = for line in made.git(["verify-pack", "-v", start + ".idx"]).await?.lines() {
+      let first = line.split(" ")[0]
+      if first.length() == digits { [first] } else { [] }
+    }
+    let is_lost = names.contains(name.slice(0, name.length() - 4) + ".mtimes")
+    let ages = if is_lost {
+      let data = file::read_bytes(start + ".mtimes").await?
+      data.slice(0, data.length() - digits).to_hex()
+    } else {
+      ""
+    }
+    "a pack ${ages}\n${ids.flatten().sort().join("\n")}\n"
+  }
+  let info = for name in ["info/refs", "objects/info/commit-graph", "packed-refs", "shallow"] {
+    match file::read_bytes("${made.path}/.git/${name}").await {
+      Result::Ok(data) => "${name}: ${data.to_hex()}\n",
+      Result::Err(_) => "no ${name}\n",
+    }
+  }
+  alone.flatten().join("") + packs.sort().join("") + info.join("")
+}
+
 // What each ref has been, without the ids of tags, as they have times in them.
 f logs(made: Fixture): Task<Result<string, GitFailed | ProcessError>> {
   let names = made.git(["for-each-ref", "--format=%(refname)"]).await?.lines()
@@ -52,7 +85,9 @@ f logs(made: Fixture): Task<Result<string, GitFailed | ProcessError>> {
   ) {
     Result::Ok(Option::Some(data)) => {
       let lines = for line in data.to_text_lossy().lines() {
-        let why = line.slice(line.index_of("\t") + 1)
+        // (One without a message gets a tab, too, once git has written the log again.)
+        let end = line.index_of("\t")
+        let why = if end < 0 { "" } else { line.slice(end + 1) }
         if name.starts_with("refs/tags/") { why } else { line.slice(0, 82) + why }
       }
       all + [name] + lines

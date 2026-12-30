@@ -18,11 +18,19 @@ pub struct Entries {
   windows: Shared<Windows>,
 }
 
-// The part at `n` starts `n * WINDOW` bytes into the file.
-struct Windows { parts: Map<i64, bytes> }
+// The part at `n` starts `n * WINDOW` bytes into the file. Once there are `MOST_WINDOWS`, they're `older`, and those that
+// are still used come back from there. The others go when it's that many again.
+struct Windows { parts: Map<i64, bytes>, older: Map<i64, bytes> }
 
 let WINDOW = 1048576i64
 let MOST_WINDOWS = 64
+
+f with_part(windows: Windows, at: i64, data: bytes): Windows = if windows.parts.length()
+  >= MOST_WINDOWS {
+  Windows { parts: [at: data], older: windows.parts }
+} else {
+  Windows { ...windows, parts: windows.parts.set(at, data) }
+}
 
 // Where the first entry is.
 pub let FIRST = 12i64
@@ -38,7 +46,7 @@ pub f open(path: string, hash: Hash): Task<Result<Entries, GitError>> {
     hash,
     count: start.read_u32_be(8) as i64,
     size,
-    windows: shared(Windows { parts: [:] }),
+    windows: shared(Windows { parts: [:], older: [:] }),
   }
 }
 
@@ -199,6 +207,12 @@ impl Entries {
     }
   }
 
+  // The bytes from `at` up to `end`, where the next entry starts.
+  f raw(self, at: i64, end: i64): Task<Result<bytes, GitError>> {
+    let (data, start) = self.part(at, end - at).await?
+    data.slice(start, start + ((end - at) as i32))
+  }
+
   // What the entry holds.
   f data(self, entry: Entry): Task<Result<bytes, GitError>> = self.held(entry).await?.read.data
 
@@ -221,12 +235,11 @@ impl Entries {
       match self.windows.read(f(windows) = windows.parts.get(window)) {
         Option::Some(data) => (data, start),
         Option::None => {
-          let data = self.read(window * WINDOW, WINDOW).await?
-          self.windows.change(f(windows) = if windows.parts.length() >= MOST_WINDOWS {
-            (Windows { parts: [window: data] }, true)
-          } else {
-            (Windows { parts: windows.parts.set(window, data) }, true)
-          })
+          let data = match self.windows.read(f(windows) = windows.older.get(window)) {
+            Option::Some(data) => data,
+            Option::None => self.read(window * WINDOW, WINDOW).await?,
+          }
+          self.windows.change(f(windows) = (with_part(windows, window, data), true))
           (data, start)
         },
       }

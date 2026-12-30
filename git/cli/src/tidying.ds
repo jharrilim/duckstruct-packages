@@ -1,0 +1,25 @@
+// What repack and gc have in common: showing how far they've got.
+use git::repack::{ News }
+use os
+use thread::{ shared }
+
+// Shows how far it's got on a terminal, unless it's to be `quiet`.
+pub f heard(quiet: boolean): f(News) {
+  let shows = !quiet && os::stderr().is_tty()
+  let last = shared(-1i32)
+  f(news: News) = if shows {
+    let text = match news {
+      News::Counted(count) => "Counting: ${count} objects, done.\n",
+      News::Written { count, of } => {
+        let percent = if of == 0 { 100 } else { ((count as i64) * 100i64 / (of as i64)) as i32 }
+        // (Not more often than it changes.)
+        if last.change(f(before) = (percent, before == percent)) && count != of {
+          ""
+        } else {
+          "Writing: ${percent}% (${count} of ${of})${if count == of { ", done.\n" } else { "\r" }}"
+        }
+      },
+    }
+    if text != "" { let _ = os::stderr().write(text) }
+  }
+}

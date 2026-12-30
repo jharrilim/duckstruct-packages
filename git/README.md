@@ -175,9 +175,13 @@ That makes `git/cli/output/llvm/dgit`. It takes git's own flags, and prints what
 | `config` | All that git 2.43 has |
 | `remote` | All of its commands |
 | `log` | The same choice of commits, `--author`, `--grep`, `--format`, `--date`, `--decorate`, `--color`, `-g`, notes, mailmaps, and what `diff` has |
-| `reflog` | `show`, `exists` and `delete` |
+| `reflog` | `show`, `exists`, `delete` and `expire` |
 | `show` | The same, for commits, tags, trees and files |
 | `diff` | Between commits, the index and the working tree: `-p`, `--stat`, `--numstat`, `--shortstat`, `--summary`, `--raw`, `--name-only`, `--name-status`, `-M`, `-R`, `-S`, `-G`, `--diff-filter`, `--relative`, and what counts as the same (`-w`, `-b`, `--ignore-blank-lines` and the like) |
+| `gc` | `--auto`, `--prune`, `--no-prune`, `--[no-]cruft`, `--aggressive`, `--keep-largest-pack`, `--force`, `-q` |
+| `repack` | What it's to pack and what becomes of the rest: see `--help` |
+| `prune`, `prune-packed` | `-n`, `-v`, `--expire` and what else is in use, and `-n`, `-q` |
+| `pack-refs` | `--all`, `--[no-]prune` |
 
 `dgit <command> --help` lists them.
 
@@ -208,7 +212,7 @@ Each of these is an error that says so. None is ignored.
   are run.) Nor does it know rerere, which remembers how conflicts were solved.
 - **Rebasing** with a list to edit (`-i`, `--autosquash`, `--exec`, `--edit-todo`), with merges in it (`--rebase-merges`),
   with other branches (`--update-refs`), or with `--apply`.
-- **Hooks** `reference-transaction` and `post-index-change`, `reflog expire`, `--grep-reflog` and `notes.rewriteRef`.
+- **Hooks** `reference-transaction` and `post-index-change`, `--grep-reflog` and `notes.rewriteRef`.
 - **Listing branches and tags** with `--column`, some of what `--format` can have, such as `%(describe)`, and
   `versionsort.suffix`.
 - **What a push would do**, in `remote show`, when `remote.<name>.push` says what to push.
@@ -229,6 +233,9 @@ Each of these is an error that says so. None is ignored.
 - **Large working trees:** sparse checkouts, and an index in more than one file or with folders in it.
 - **Status:** in its long form, during `git am` or a rebase with `--apply`. `core.ignoreCase` only counts for ignored files.
 - **New repositories** from a template.
+- **Tidying up** what other working trees left, or conflicts that rerere remembers. Nor does it write bitmaps, the files
+  that say where each object of a pack is (`.rev`), or an index for several packs. (It reads the last of these, and takes
+  it away when it has made one pack of them.) Programs that say what else is in use (`gc.recentObjectsHook`) are an error.
 - **Repositories:** linked worktrees, partial clones, reftable, and objects replaced by `git replace`.
 
 It differs from git in a few cases, all rare. In these, git goes on and loses something, and `dgit` does nothing
@@ -271,7 +278,11 @@ And in these:
 - `push` with the same thing twice (`push origin v1 v1`) is always an error, and in git only if the server has something.
 - `push -v` doesn't say what it's asking for. How far a push or a fetch has got is in other words.
 - `pull <address>` leaves a password in the address out of the logs. Git's keeps it.
-- `fetch` never tidies up the repository after (`gc`), as there's no such command yet.
+- Nothing tidies up the repository by itself, as git does after `fetch`, `commit` and others. `gc --auto` does if it's needed,
+  and is done when it ends: it never goes on in the background.
+- `gc` and `repack` keep what a merge or rebase that isn't done yet put aside. Git can lose it if it's old. A commit graph
+  that they write has nothing on which paths each commit changed, even if the old one did.
+- `reflog expire` leaves a log alone if all of it stays, and takes `-n`, as newer versions of git do.
 - `add . ':!build'` is fine if `build` is ignored. Git 2.43 complains that it is.
 - `add ':(icase)a'` adds both `a` and `A`, and git only the first of them.
 - `checkout` goes on when a file is staged where the last commit had a folder. Git takes it for one that isn't in

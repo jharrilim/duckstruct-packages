@@ -1,0 +1,102 @@
+// Taking away objects that nothing leads to any more, and that are in files of their own. Those in packs are for `repack`.
+use error::{ GitError, io_if_there }
+use file
+use file::{ FileKind }
+use fs
+use object::{ Kind }
+use oid::{ Oid }
+use repository
+use repository::{ Repo }
+use store::{ Store }
+use store::loose
+use store::packs
+use uses
+
+pub struct Order {
+  heads: [Oid] = [], // what's in use besides what the repository says
+  before: i64 = 9223372036854775807i64, // only what's as old as this, in seconds, or older
+  tries: boolean = false, // whether to only say what would go
+}
+
+// What went, or would.
+pub struct Gone {
+  objects: [{ id: Oid, kind: Kind }],
+  doubles: [string], // files of objects that are in packs, too
+  halves: [string], // files that were being written when something went wrong
+  stops: [Oid], // commits that aren't there and that history stopped at
+}
+
+pub f run(repo: Repo, order: Order): Task<Result<Gone, GitError>> {
+  let { store } = repo
+  let folder = store.folders[0]
+  let is_old = f(time: i64): boolean = time <= order.before
+  let ids = loose::matching(folder, "", store.hash).await?
+  let infos = file::infos(for id in ids { loose::path_of(folder, id) }).await
+  // (The file counts, as the same object can be in a pack that's newer.)
+  let old = (for (i, id) in ids.enumerate() {
+    match io_if_there(infos[i])? {
+      Option::Some(info) => if is_old(info.modified_ns / 1000000000i64) { [id] } else { [] },
+      Option::None => [],
+    }
+  }).flatten()
+  // (Finding out what's in use takes long, and there's no need if nothing could go.)
+  let gone = if old.length() == 0 { [] } else { unused(repo, order, old, is_old).await? }
+  let objects = for id in gone {
+    { id, kind: store.read(id).await?.kind }
+  }
+  if !order.tries {
+    fs::each(objects, f({ id }: { id: Oid, kind: Kind }): Task<Result<boolean, GitError>> {
+      io_if_there(file::remove(loose::path_of(folder, id)).await)?
+      true
+    }).await?
+  }
+  let doubles = for id in packs::without_doubles(store.again(), order.tries).await? {
+    loose::path_of(folder, id)
+  }
+  let halves =
+    halves_in(folder, order.before).await? + halves_in(folder + "/pack", order.before).await?
+  if !order.tries {
+    for path in halves { io_if_there(file::remove(path).await)? }
+    packs::without_empty(store).await
+  }
+  // (With a trial, those would be there still.)
+  let stops =
+    repository::trim_shallow(Repo { ...repo, store: store.again() }, tries=order.tries).await?
+  Gone { objects, doubles, halves, stops }
+}
+
+// Those of `old` that nothing leads to: neither what's in use, nor what isn't but isn't old enough to go.
+f unused(
+  repo: Repo,
+  order: Order,
+  old: [Oid],
+  is_old: f(i64): boolean,
+): Task<Result<[Oid], GitError>> {
+  let { store } = repo
+  let none: Map<Oid, boolean> = [:]
+  let used = uses::all(repo, uses::roots(repo).await? + order.heads).await?
+  let known = for one in used |none| |all| all.set(one.id, true)
+  let lost = uses::ages(store, known).await?
+  let recent = for { key, value } in lost where !is_old(value) { key }
+  let near = uses::nearby(store, recent, known).await?
+  for id in old where !known.has(id) && !near.has(id) { id }
+}
+
+f halves_in(folder: string, before: i64): Task<Result<[string], GitError>> {
+  let names = match io_if_there(file::list(folder).await)? {
+    Option::Some(names) => for name in names where name.starts_with("tmp_") { "${folder}/${name}" },
+    Option::None => [],
+  }
+  let found = for path in names {
+    match io_if_there(file::info(path, follow_links=false).await)? {
+      Option::Some(info) => if info.kind is FileKind::File
+        && info.modified_ns / 1000000000i64 <= before {
+        [path]
+      } else {
+        []
+      },
+      Option::None => [],
+    }
+  }
+  found.flatten()
+}

@@ -364,8 +364,10 @@ f section_at(data: bytes, s: Reading, path: string): Result<Reading, GitError> {
 f setting_at(data: bytes, s: Reading, path: string): Result<Reading, GitError> {
   let length = data.length()
   let end = while i < length && is_name(data[i]) |s.at| |i| i + 1
-  if s.section == "" || !is_letter(data[s.at]) { wrong(data, s.at, path)? }
-  let name = "${s.section}.${data.slice(s.at, end).to_text_lossy().to_lowercase()}"
+  if !is_letter(data[s.at]) { wrong(data, s.at, path)? }
+  let key = data.slice(s.at, end).to_text_lossy().to_lowercase()
+  // (One before any section has no use, but isn't wrong.)
+  let name = if s.section == "" { key } else { "${s.section}.${key}" }
   let next = while i < length && (data[i] == 32u8 || data[i] == 9u8 || data[i] == 13u8) |end| |i|
     i + 1
   if next >= length || data[next] == text::NEWLINE || data[next] == 35u8 || data[next] == 59u8 {
@@ -469,7 +471,6 @@ test "a file can include others" {
 test "says which line is wrong" {
   for text in [
     "[a]\n\n= 1",
-    "x = 1",
     "[a\nb = 1",
     "[a \"b]\nc = 1",
     "[a]\nb = \"c",
@@ -478,6 +479,7 @@ test "says which line is wrong" {
   ] {
     assert(parse(text.to_bytes(), "config") is Result::Err)
   }
+  assert(in_data(b"x = 1\n[a]\nx = 2\n", "config", "local")?.get("a.x") == Option::Some("2"))
   assert(match parse(b"[a]\n\n= 1", "it") {
     Result::Err(error) => error.message() == "bad config line 3 in file it",
     Result::Ok(_) => false,
