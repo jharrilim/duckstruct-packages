@@ -64,6 +64,7 @@ f look(repo: Repo, new: [Oid], ours: [Oid]): Task<Result<boolean, GitError>> {
   true
 }
 
+use config
 use fixture
 use oid::{ Hash }
 
