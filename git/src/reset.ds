@@ -42,10 +42,27 @@ pub f to_tree(
   }
   let nothing: Map<bytes, Entry> = [:]
   let new = for entry in theirs |nothing| |all| all.set(entry.path, entry)
+  // (A path can't be both a file and a folder: the tree's counts.)
+  let empty: Map<bytes, boolean> = [:]
+  let folders = if intends {
+    for entry in theirs |empty| |all| for folder in index::folders_of(entry.path) |all| |all|
+      all.set(folder, true)
+  } else {
+    empty
+  }
+  let is_free = f(path: bytes): boolean =
+    !folders.has(path) && !index::folders_of(path).any(f(folder) = new.has(folder))
+  // What's promised leads to that, so it has to be there.
+  let empty_file = if intends {
+    repo.store.write(object::Kind::Blob, b"").await?
+  } else {
+    repo.hash.zero()
+  }
   let none: Map<bytes, [Entry]> = [:]
   let gone = for entry in index.entries where !new.has(entry.path)
-    && status::matches(paths, entry.path, entry.mode) |none| |all| all.set(entry.path, if intends {
-    let id = object::id_of(repo.hash, object::Kind::Blob, b"")
+    && status::matches(paths, entry.path, entry.mode) |none| |all| all.set(entry.path, if intends
+    && is_free(entry.path) {
+    let id = empty_file
     [Entry { path: entry.path, mode: object::FILE, id, intended: true, skipped: entry.skipped }]
   } else {
     []
@@ -195,4 +212,34 @@ pub f can_do(repo: Repo, how: How): Task<Result<boolean, GitError>> {
     fail(GitError::Invalid { why: "Cannot do a ${name} reset in the middle of a merge." })?
   }
   true
+}
+
+use config
+use error::{ need }
+use fixture
+use oid::{ Hash }
+use repository
+
+test "a path is a file or a folder, even if it's only promised" {
+  with let made = fixture::empty(Hash::Sha1).await? {
+    made.commit("One", "b", "1\n").await?
+    made.commit("Two", "c", "1\n").await?
+    let repo = repository::find(made.path, config::NONE).await?
+    let tree = checkout::tree_of(
+      repo,
+      need(head::find(repo).await?.commit, GitError::NotFound { what: "HEAD" })?,
+    ).await?
+    file::remove(made.path + "/b").await?
+    file::make_folder(made.path + "/b").await?
+    file::write(made.path + "/b/in", "2\n").await?
+    file::write(made.path + "/d", "2\n").await?
+    made.git(["add", "-A"]).await?
+    let before = index::open(repo.index, repo.hash).await?
+    let after = to_tree(repo, before, Option::Some(tree), intends=true).await?
+    let entries = for entry in after.entries { (entry.path, entry.intended) }
+    assert(entries == [(b"b", false), (b"c", false), (b"d", true)])
+    for entry in after.entries where entry.intended {
+      assert(repo.store.read(entry.id).await?.data == b"")
+    }
+  }
 }

@@ -166,7 +166,7 @@ pub f sorted(repo: Repo, given: Parsed): Task<Result<Sorted, GitError | Usage>> 
           if !is_pattern(word) && !is_there(repo, word).await? {
             Result::Err(GitError::Invalid {
               why: if is_first {
-                "ambiguous argument '${word}': unknown revision or path not in the working tree.\n${HOW}"
+                unknown(repo, word).await?
               } else {
                 "${word}: no such path in the working tree.\nUse 'git <command> -- <path>...' to specify paths that do not exist locally."
               },
@@ -181,7 +181,15 @@ pub f sorted(repo: Repo, given: Parsed): Task<Result<Sorted, GitError | Usage>> 
 }
 
 // Whether `word` is about files that needn't be there.
-f is_pattern(word: string): boolean = glob::is_pattern(word) || word.starts_with(":(")
+pub f is_pattern(word: string): boolean = glob::is_pattern(word) || word.starts_with(":(")
+
+// Why `word` can't be used, if it's neither a revision nor a path.
+pub f unknown(repo: Repo, word: string): Task<Result<string, GitError>> =
+  match revision::why_none(repo, word).await? {
+    Option::Some(why) => why,
+    Option::None =>
+      "ambiguous argument '${word}': unknown revision or path not in the working tree.\n${HOW}",
+  }
 
 // (Outside a working tree, there are no files it could be.)
 pub f is_there(repo: Repo, word: string): Task<Result<boolean, GitError>> {

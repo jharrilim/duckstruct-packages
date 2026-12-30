@@ -100,8 +100,8 @@ pub f done(
         if words[0].starts_with("-") {
           bad("option '${words[0]}' must come before non-option arguments")?
         }
-        if !glob::is_pattern(words[0]) && !asked::is_there(repo, words[0]).await? {
-          bad("ambiguous argument '${words[0]}': unknown revision or path not in the working tree.\n${asked::HOW}")?
+        if !asked::is_pattern(words[0]) && !asked::is_there(repo, words[0]).await? {
+          bad(asked::unknown(repo, words[0]).await?)?
         }
         ("HEAD", words)
       }
@@ -134,6 +134,13 @@ pub f done(
         let after = reset::to_tree(repo, index, tree, paths=wanted, intends=intends).await?
         if refreshes { reset::refreshed(repo, top, after).await? } else { (after, []) }
       }).await?
+    // (It's never quiet about conflicts.)
+    let clashes = if quiet && refreshes {
+      for one in changed where one.letter == "U" { one.path }
+    } else {
+      []
+    }
+    let out = for path in clashes |out| |out| out.put(path + b": needs merge\n")?
     (0, if quiet { out } else { told(out, changed)? })
   } else {
     let to = if is_new {
@@ -193,7 +200,10 @@ pub f done(
         (
           0,
           if kind is How::Hard && !quiet {
-            out.put(b"HEAD is now at " + going::brief(repo, id).await? + b"\n")?
+            // (With no subject, there's no space after the id either. `checkout` leaves one.)
+            let said = going::brief(repo, id).await?
+            let said = if said.ends_with(b" ") { said.slice(0, said.length() - 1) } else { said }
+            out.put(b"HEAD is now at " + said + b"\n")?
           } else {
             out
           },

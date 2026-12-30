@@ -288,6 +288,10 @@ pub f end(repo: Repo): Task<Result<[string], GitError>> {
     ("CHERRY_PICK_HEAD", "cherry picking"),
     ("REVERT_HEAD", "revert"),
   ] where file::exists(path(name)).await { io(file::remove(path(name)).await)?; what }
+  // (They have logs, too, if everything has.)
+  for name in ["CHERRY_PICK_HEAD", "REVERT_HEAD"] {
+    io_if_there(file::remove(path("logs/" + name)).await)?
+  }
   if ended.length() > 0 {
     // (There may be more commits to do after that one.)
     match io_if_there(file::read_bytes(path("sequencer/todo")).await)? {

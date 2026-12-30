@@ -158,10 +158,13 @@ f one(
   let known = walk.index.stages(path)
   // (There may be a folder now where it has a file. We don't look in a submodule.)
   let is_known = known.length() > 0 && (!is_folder || known[0].mode == object::SUBMODULE)
-  let is_out = above_is_out || match ignore::verdict(look.rules, path, is_folder) {
-    Option::Some(is_out) => is_out,
-    Option::None => ignore::is_out(rules, path, is_folder),
-  }
+  // (Most files are known, so their rules aren't looked at.)
+  let is_out = !is_known && (
+    above_is_out || match ignore::verdict(look.rules, path, is_folder) {
+      Option::Some(is_out) => is_out,
+      Option::None => ignore::is_out(rules, path, is_folder),
+    }
+  )
   if is_known || !look.paths.may_have(path) {
     s
   } else if is_out && look.ignored is Ignored::Hidden {

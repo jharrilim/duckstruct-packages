@@ -1,10 +1,11 @@
 // `dgit show`: commits with what they changed, tags, trees and files.
 use flags::{ FlagError, Flags }
 use git::date
+use git::diff
 use git::error::{ GitError }
 use git::format::{ Format }
 use git::history
-use git::history::{ Choice, History }
+use git::history::{ History }
 use git::object
 use git::object::{ Kind, Person }
 use git::oid::{ Oid }
@@ -12,7 +13,7 @@ use git::pathspec
 use git::repository::{ Repo }
 use git::revision
 use git::walk
-use git::walk::{ Source, Step }
+use git::walk::{ Route, Source, Step }
 use root::src::args
 use root::src::args::{ Usage }
 use root::src::asked
@@ -72,9 +73,19 @@ pub f shown(
     let steps = history::all(History { walk, choice: request.choice }).await?
     for step in steps |start| |shown| commits::write(shown, showing, step).await?
   } else {
+    // (A commit that changed none of the paths isn't shown.)
+    let route = Route {
+      points: [],
+      first_parent: given.on("first-parent"),
+      narrow: diff::narrow(repo.store, paths),
+    }
+    let source = revision::source_of(repo)
+    let is_meant = f(step: Step): Task<Result<boolean, GitError>> =
+      (paths.is_all() || !walk::narrowed_at(source, route, step.id).await?.same)
+        && history::fits(step, choice).await?
     for word in words |start| |shown| {
       let id = revision::resolve(repo, word).await?
-      one(shown, showing, choice, id, word).await?
+      one(shown, showing, is_meant, id, word).await?
     }
   }
 }
@@ -82,7 +93,7 @@ pub f shown(
 f one(
   shown: Shown,
   showing: Showing,
-  choice: Choice,
+  is_meant: f(Step): Task<Result<boolean, GitError>>,
   id: Oid,
   name: string,
 ): Task<Result<Shown, GitError | ProcessError>> {
@@ -97,7 +108,7 @@ f one(
   match object.kind {
     Kind::Commit => {
       let step = Step { id, links: object::read_links(object.data, repo.hash)?, data: object.data }
-      if history::fits(step, choice).await? {
+      if is_meant(step).await? {
         commits::write(shown, showing, step).await?
       } else {
         shown
@@ -127,7 +138,7 @@ f one(
       one(
         Shown { ...shown, out, is_first: false },
         showing,
-        choice,
+        is_meant,
         tag.target,
         tag.target.hex(),
       ).await?
@@ -184,6 +195,8 @@ test "shows what git does, and so does log" {
         ["v1", "-s", "--pretty=fuller"],
         ["HEAD:", "HEAD~:same"],
         ["main..HEAD", "--first-parent", "--shortstat"],
+        ["HEAD", "HEAD~", "HEAD~2", "--oneline", "--", "changed"],
+        ["HEAD", "v1", "--", "nothing"],
       ] {
         let ours = shown(setup, args).await?.out.held.to_text_lossy()
         assert(ours == compared::its(made, [], ["show"] + args).await?, args.join(" "))

@@ -89,7 +89,9 @@ f moves(repo: Repo, name: string): Task<Result<Option<Moves>, GitError>> {
   }
   if at < log.length() {
     let is_dated = number is Option::None
-    Option::Some(Moves { name: own, log, at, is_dated, is_numbered: !is_dated && open >= 0 })
+    // (`@{-1}` is a branch, and not a number of changes.)
+    let is_numbered = !is_dated && open >= 0 && !name.starts_with("@{-")
+    Option::Some(Moves { name: own, log, at, is_dated, is_numbered })
   } else {
     Option::None
   }

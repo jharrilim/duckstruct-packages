@@ -355,7 +355,9 @@ test "lists tags, makes them, and takes them away, as git does" {
           ["new", "x", "y"],
           ["-m", "One", "-m", "two\n# three\n\n", "first"],
           ["-a", "written", "feat/one"],
-          ["-a", "-f", "first"],
+          // (The id that a tag with a message had isn't the same in both, as it has the time in it.)
+          ["again"],
+          ["-a", "-f", "again"],
           ["-m", "x", "--cleanup=verbatim", "of-tag", "first"],
           ["bad name"],
           ["other", "nothing"],

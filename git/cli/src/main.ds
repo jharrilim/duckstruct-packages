@@ -155,6 +155,8 @@ os::exit(match started().await {
     FlagError::Help { text } => { print(text); 0 },
     FlagError => { os::eprint("error: ${error.message()}"); 129 },
     Usage => { os::eprint("error: ${error.message()}"); 129 },
+    // Whoever read what we print has had enough, as `head` does. (It's what a signal for that would give.)
+    ProcessError::Closed { program } where program == "stdout" => 141,
     _ => { os::eprint("fatal: ${error.message()}"); 128 },
   },
 })

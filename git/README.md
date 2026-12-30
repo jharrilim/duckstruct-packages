@@ -223,6 +223,12 @@ And in these:
 - How much of a moved file is the same counts its last line even if that doesn't end, as in git since 2.44.
 - A merge's diff with no context (`-U0`) says that a file that's gone has 18446744073709551615 lines, in git. `dgit`
   says 0. With `-w`, the two may also pair lines that a merge lost with others.
+- `branch -D x x` and `tag -d x x` take `x` away, and don't mind that it's there twice.
+- `reset` puts an empty file in the index in place of one that was only promised (`add -N`). Git leaves the promise. And
+  `reset -N` leaves out a promised file in a folder, if the commit has a file of the folder's name. Git leaves out that.
+- `reset --merge` and `--keep` look at what's in a file that seems changed by its time, and go on if it's the same. Git can
+  stop.
+- `switch --track=inherit` doesn't warn if there's nothing to inherit.
 - `diff --exit-code` is 1 when all there is are conflicts.
 - `commit <path>` is fine if the path was a file and is a folder now.
 - What the `pre-commit` hook adds counts, when `commit` looks whether there's anything to commit.
@@ -233,7 +239,10 @@ And in these:
 - `remote set-branches` works for a remote that has no branches set, and `remote add` refuses a branch whose name can't be
   one.
 - There are no warnings that a name is both a branch's and a tag's.
-- With more than one reason not to do something, it may give others than git does.
+- With more than one reason not to do something, it may give others than git does, or name more of the files. If it
+  can't, it ends with 128 where git may end with 1 or 255.
+- `%(if)` without its `%(end)` is always an error in `--format`, and in git only if there's something to list.
+- With `--author=<name>`, git can tell the editor that the branch is ahead by 0 commits. `dgit` gives the right number.
 - With commits whose clocks are wrong, which ones git lists can depend on how the ends are written: `main~2`,
   or its id. `dgit` lists the same for both.
 - With `--topo-order` and `--first-parent` from several starts, and with `--objects` in either of those

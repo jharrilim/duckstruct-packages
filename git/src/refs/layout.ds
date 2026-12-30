@@ -713,7 +713,15 @@ pub f sorted(
         if keys[at].down { -own } else { own }
       }
     }
-    if order != 0 { order < 0 } else { one.item.one.name < other.item.one.name }
+    // (They come by name.)
+    let small = f(item: Item) = item.one.name.to_lowercase()
+    if order != 0 {
+      order < 0
+    } else if any_case && small(one.item) != small(other.item) {
+      small(one.item) < small(other.item)
+    } else {
+      one.item.one.name < other.item.one.name
+    }
   }
   for one in in_order(all, comes_first) { one.item }
 }

@@ -2,6 +2,7 @@
 // start of an id, and ranges such as `main..topic`.
 use date
 use error::{ GitError, fail }
+use file
 use index
 use object
 use object::{ Kind, Person }
@@ -102,6 +103,63 @@ f in_index(repo: Repo, text: string): Task<Result<Option<Oid>, GitError>> {
   match index.stages(path).find(f(entry) = entry.stage == stage) {
     Option::Some(entry) => Option::Some(entry.id),
     Option::None => Option::None,
+  }
+}
+
+// Why there's nothing that `text` names, if that's for the path in it: `HEAD:path` or `:path`.
+pub f why_none(repo: Repo, text: string): Task<Result<Option<string>, GitError>> {
+  let colon = colon_in(text)
+  // (`:/words` looks for a commit, and `:!path` and `:(icase)path` are only about files.)
+  let is_other = [":/", ":.", ":!", ":^", ":("].any(f(start) = text.starts_with(start))
+  if colon < 0 || is_other {
+    Option::None
+  } else {
+    // (With no working tree, no file is there.)
+    let is_there = f(path: string): Task<boolean> = match repo.work_tree {
+      Option::Some(top) => file::info("${top}/${path}", follow_links=false).await is Result::Ok,
+      Option::None => false,
+    }
+    let own = repo.prefix
+    if colon == 0 {
+      let has_stage = [":0:", ":1:", ":2:", ":3:"].any(f(start) = text.starts_with(start))
+      let stage = if has_stage { text.slice(1, 2) } else { "0" }
+      let path = path_from(repo, text.slice(if has_stage { 3 } else { 1 }))?
+      let index = index::open(repo.index, repo.hash).await?
+      let sides = index.stages(path.to_bytes())
+      let from_here = index.stages((own + path).to_bytes())
+      Option::Some(if sides.length() > 0 {
+        "path '${path}' is in the index, but not at stage ${stage}
+hint: Did you mean ':${sides[0].stage}:${path}'?"
+      } else if own != "" && from_here.length() > 0 {
+        "path '${own}${path}' is in the index, but not '${path}'
+hint: Did you mean ':${from_here[0].stage}:${own}${path}' aka ':${from_here[0].stage}:./${path}'?"
+      } else if is_there(path).await {
+        "path '${path}' exists on disk, but not in the index"
+      } else {
+        "path '${path}' does not exist (neither on disk nor in the index)"
+      })
+    } else {
+      let name = text.slice(0, colon)
+      let id = match find_simple(repo, name, Want::Tree).await? {
+        Option::Some(id) => peel(repo.store, id, Option::Some(Kind::Tree)).await?,
+        Option::None => Option::None,
+      }
+      match id {
+        Option::Some(id) => {
+          let path = path_from(repo, text.slice(colon + 1))?
+          Option::Some(if is_there(path).await {
+            "path '${path}' exists on disk, but not in '${name}'"
+          } else if own != ""
+            && tree::at(repo.store, id, (own + path).to_bytes()).await? is Option::Some {
+            "path '${own}${path}' exists, but not '${path}'
+hint: Did you mean '${name}:${own}${path}' aka '${name}:./${path}'?"
+          } else {
+            "path '${path}' does not exist in '${name}'"
+          })
+        },
+        Option::None => Option::Some("invalid object name '${name}'."),
+      }
+    }
   }
 }
 
@@ -919,5 +977,32 @@ test "ranges are what git takes them for" {
       points(repo, "^main~8^@").await?
         == for point in parents { Point { ...point, wanted: false } },
     )
+  }
+}
+
+test "a name with a path says what's wrong with it" {
+  with let made = fixture::empty(Hash::Sha1).await? {
+    file::make_folder(made.path + "/in").await?
+    made.commit("One", "in/a", "1\n").await?
+    made.commit("Two", "b", "1\n").await?
+    file::write(made.path + "/new", "1\n").await?
+    let repo = repository::find(made.path + "/in", config::NONE).await?
+    for (name, start) in [
+      ("HEAD:b", "path 'b' exists on disk, but not in 'HEAD'"), // (It's only asked if there's nothing.)
+      ("HEAD:new", "path 'new' exists on disk, but not in 'HEAD'"),
+      ("HEAD:./new", "path 'in/new' does not exist in 'HEAD'"),
+      ("HEAD:a", "path 'in/a' exists, but not 'a'\nhint: Did you mean 'HEAD:in/a' aka 'HEAD:./a'?"),
+      ("nope:a", "invalid object name 'nope'."),
+      (":new", "path 'new' exists on disk, but not in the index"),
+      (":x", "path 'x' does not exist (neither on disk nor in the index)"),
+      (
+        ":a",
+        "path 'in/a' is in the index, but not 'a'\nhint: Did you mean ':0:in/a' aka ':0:./a'?",
+      ),
+      (":2:b", "path 'b' is in the index, but not at stage 2\nhint: Did you mean ':0:b'?"),
+    ] { assert(why_none(repo, name).await? == Option::Some(start), name) }
+    for name in ["nope", ":/nope", ":!a", ":(icase)a", "HEAD^{/a:b}"] {
+      assert(why_none(repo, name).await? is Option::None, name)
+    }
   }
 }

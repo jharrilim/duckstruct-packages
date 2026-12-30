@@ -327,6 +327,10 @@ impl Refs {
       io(file::make_folder(path::parent(path)).await)?
       io(file::write_bytes(path, own + line_for(id, id, note)).await)?
     }
+    // (One that's copied onto itself may be what `HEAD` is on.)
+    if copies && new == old && self.read("HEAD").await? == Option::Some(Target::Name(new)) {
+      keep(self, "HEAD", id, id, note).await?
+    }
     true
   }
 

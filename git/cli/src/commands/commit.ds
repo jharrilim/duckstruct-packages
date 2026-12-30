@@ -83,6 +83,7 @@ pub f flags(): Flags =
     .switch("status", "", "Show what's changed below the message, in your editor")
     .switch("no-status", "", "Don't")
     .switch("verbose", "v", "Show the diff there too. Twice, also of what's not in the index")
+    .switch("no-verbose", "", "Don't, whatever commit.verbose says")
     .switch("quiet", "q", "Say nothing after it")
     .switch("dry-run", "", "Only show what it'd commit")
     .switch("short", "", "The same, with a line for each file")
@@ -142,7 +143,15 @@ pub f run(
   let who = said_author(setup, given).await?
   let head = head::find(repo).await?
   let under = head::under(repo).await
-  let order = order_of(repo, top, given, head, under, args::is_last(args, "no-edit", "edit", "e"))?
+  let order = order_of(
+    repo,
+    top,
+    given,
+    head,
+    under,
+    args::is_last(args, "no-edit", "edit", "e"),
+    verbose_of(repo, given, args)?,
+  )?
   let named = given.rest()
   if !order.all && named.length() == 0 {
     let (clashes, _) = worktree::change(repo, top, f(index: Index) {
@@ -210,6 +219,29 @@ f refuse(clashes: [bytes]): Result<boolean, GitError | ProcessError> {
   true
 }
 
+// How much of a diff to show: 1 is for what's staged, and more for the rest too.
+f verbose_of(repo: Repo, given: Parsed, args: [string]): Result<i32, GitError> {
+  let asked = given.count("verbose") as i32
+  let known = ["", "true", "false", "yes", "no", "on", "off"]
+  let usual = match repo.config.get("commit.verbose") {
+    Option::Some(text) => match (known.contains(text.to_lowercase()), text.to_number()) {
+      (false, Option::Some(number)) => if number < 0 { 0 } else { number as i32 },
+      (false, Option::None) => Result::Err(GitError::Invalid {
+        why: "bad boolean config value '${text}' for 'commit.verbose'",
+      })?,
+      _ => if repo.config.is_on("commit.verbose", false) { 1 } else { 0 },
+    },
+    Option::None => 0,
+  }
+  if given.on("no-verbose") {
+    if asked == 0 || args::is_last(args, "no-verbose", "verbose", "v") { 0 } else { 1 }
+  } else if asked > 0 {
+    asked
+  } else {
+    usual
+  }
+}
+
 f order_of(
   repo: Repo,
   top: string,
@@ -217,6 +249,7 @@ f order_of(
   head: Head,
   under: Under,
   is_not_edited: boolean,
+  verbose: i32,
 ): Result<Order, GitError> {
   let wrong = f(why: string) = fail(GitError::Invalid { why })
   let both = f(names: [(string, boolean)]) {
@@ -294,13 +327,7 @@ f order_of(
       + (if given.on("long") { ["--long"] } else { [] })
   Order {
     quiet: given.on("quiet"),
-    verbose: if given.count("verbose") > 0 {
-      given.count("verbose") as i32
-    } else if repo.config.is_on("commit.verbose", false) {
-      1
-    } else {
-      0
-    },
+    verbose,
     amends,
     all,
     adds: given.on("include"),
@@ -333,7 +360,7 @@ f order_of(
         + (if form.length() == 0 && !zero { ["--long"] } else { form })
         + (if given.on("branch") { ["--branch"] } else { [] })
         + (if zero { ["-z"] } else { [] })
-        + (for _ in 0..given.count("verbose") { "-v" })
+        + (for _ in 0..verbose { "-v" })
     } else {
       []
     },
@@ -366,6 +393,9 @@ f make(
     Option::Some(before) => before != tree,
     Option::None => tree != nothing,
   }
+  let nobody: Option<Commit> = Option::None
+  let other =
+    if order.from == "" { nobody } else { Option::Some(commit_of(repo, order.from).await?) }
   if order.shows.length() > 0 {
     // (Conflicts aren't something to commit.)
     let index = index::open(file, repo.hash).await?
@@ -386,9 +416,6 @@ f make(
     if is_ready { 0 } else { 1 }
   } else {
     head::can_end(repo).await?
-    let nobody: Option<Commit> = Option::None
-    let other =
-      if order.from == "" { nobody } else { Option::Some(commit_of(repo, order.from).await?) }
     let author = author_of(repo, order, given, other, under, who).await?
     let env = setup.env()?.set("GIT_INDEX_FILE", file)
     let env = if order.is_edited { env } else { env.set("GIT_EDITOR", ":") }
@@ -499,8 +526,7 @@ f make(
               if !order.quiet {
                 let is_dated =
                   given.get("date") != ""
-                    || order.from != "" && !order.is_new
-                    || under is Under::Pick
+                    || (order.from != "" || under is Under::Pick) && !order.is_new
                 let first = head.commit is Option::None
                 out::NOTHING.put(summary(repo, id, is_dated, first).await?)?.flush()?
               }
@@ -765,7 +791,7 @@ f below(
   let is_other = author.name != committer.name || author.email != committer.email
   let shown = f(one: Person) = "${one.name.to_text_lossy()} <${one.email.to_text_lossy()}>"
   let is_dated =
-    given.get("date") != "" || order.from != "" && !order.is_new || under is Under::Pick
+    given.get("date") != "" || (order.from != "" || under is Under::Pick) && !order.is_new
   let people = (if is_other { "Author:    ${shown(author)}\n" } else { "" })
     + (if is_dated {
       "Date:      ${date::shown(author, date::Look { style: date::Style::Normal }, date::now())?}\n"
@@ -1086,6 +1112,14 @@ test "commits only the files it's given" {
     assert(made.git(["log", "-1", "--format=%B"]).await? == said)
     assert(made.git(["status", "--porcelain"]).await? == "UU b\n")
     made.git(["checkout", "-q", "-f", "HEAD"]).await?
+
+    // One that's gone, from the index too:
+    write("c", "1\n").await?
+    made.git(["add", "c"]).await?
+    assert(commit(["-m", "More"]).await? == 0)
+    made.git(["rm", "-q", "c"]).await?
+    assert(commit(["-m", "Less", "c"]).await? == 0)
+    assert(made.git(["log", "-1", "--name-status", "--format="]).await? == "D\tc\n")
 
     // A file that's a folder now:
     file::remove(made.path + "/a").await?

@@ -145,7 +145,11 @@ pub f only(
       },
       Result::Err(_) => all,
     }
-    let after = find(repo, top, index.with(back), Look { paths, others: false }).await?.index
+    let after = find(repo, top, index.with(back), Look {
+      paths,
+      others: false,
+      any: true, // some may be gone from both
+    }).await?.index
     let now = for entry in after.entries where is_meant(entry) { entry }
     let rest = for entry in old where !is_meant(entry) {
       // (What's known of the file is, too, so that nobody has to read it again.)

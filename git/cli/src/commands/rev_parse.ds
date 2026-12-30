@@ -238,15 +238,12 @@ f file_named(repo: Repo, mode: Mode, arg: string): Task<Result<Mode, GitError | 
   if mode.rest == Rest::All || !(mode.others && mode.plain) || file::exists(arg).await {
     on
   } else {
-    let what = if mode.rest == Rest::Files {
-      "no such path in the working tree.\nUse 'git <command> -- <path>...' to specify paths that do not exist locally."
+    let why = if mode.rest == Rest::Files {
+      "${arg}: no such path in the working tree.\nUse 'git <command> -- <path>...' to specify paths that do not exist locally."
     } else {
-      "unknown revision or path not in the working tree.\n" + asked::HOW
+      asked::unknown(repo, arg).await?
     }
-    stopped(on, GitError::Invalid {
-      why: (if mode.rest == Rest::Files { "${arg}: " } else { "ambiguous argument '${arg}': " })
-        + what,
-    })?
+    stopped(on, GitError::Invalid { why })?
   }
 }
 

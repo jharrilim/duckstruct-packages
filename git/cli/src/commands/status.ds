@@ -15,6 +15,7 @@ use git::revision
 use git::status
 use git::status::{ Change, Look, Row, Status, Untracked, Version }
 use git::text
+use git::tree
 use git::untracked::{ Ignored }
 use git::walk
 use git::walk::{ Point, Route }
@@ -227,7 +228,13 @@ pub f shown(
       let hints = telling.hints && repo.config.is_on("advice.statushints", true)
       let verbose = given.count("verbose")
       let is_ready = all.rows.any(f(row) = row.staged is Option::Some)
-      let base = if telling.before == "HEAD" { [] } else { [telling.before] }
+      let base = if telling.before == "HEAD" {
+        []
+      } else if telling.is_first {
+        [tree::write(repo.store, []).await?.hex()] // the first commit has nothing before it
+      } else {
+        [telling.before]
+      }
       let differs = f(flags: [string]) = text_of(setup, flags + base).await?
       let say = f(text: string): bytes =
         (painted(show.colors.header, show.colors.none, text) + "\n").to_bytes()
@@ -1001,5 +1008,18 @@ test "a program that changes the index has it to itself" {
     }
     assert(is_written && !file::exists(index + ".lock").await)
     made.git(["fsck", "--strict"]).await?
+  }
+}
+
+test "the first commit is made again from nothing" {
+  with let made = fixture::empty(Hash::Sha1).await? {
+    made.commit("One", "a", "1\n").await?
+    let setup = Setup { repository: made.path + "/.git", work_tree: made.path }
+    for args in [["-v"], ["-v", "-v"]] {
+      let telling = Telling { for_commit: true, before: "HEAD^1", is_first: true, out: out::KEPT }
+      let ours = shown(setup, args, telling).await?.held.to_text_lossy()
+      let theirs = made.git(["commit", "--amend", "--dry-run"] + args).await?
+      assert(ours == theirs, "${ours}\n---\n${theirs}")
+    }
   }
 }

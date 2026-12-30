@@ -298,6 +298,32 @@ Branches and tags, committing, reflogs, hooks, and diffs with Myers' algorithm a
   `log -p`, `reflog`, `config`, `remote`
 - **Done when:** a day's work on this repository can be done with `dgit`, apart from merging and pushing.
   Our patches apply with `git apply`, and are the same as git's in all but a listed few cases.
+- **Done.** A day of 71 commands, on two copies of this repository, printed the same with both programs and left the same
+  refs, index, logs and settings. The patches of all the commits of this repository (SHA-256) and of the last 41 of
+  Duckstruct's (SHA-1) are git's, byte for byte, and give the commit's tree with `git apply`. The rest was compared by
+  doing the same random things with both programs in copies of made-up repositories, with conflicts, hooks, editors, odd
+  settings, and a clock that's set, and looking at what was printed, what an editor was given, and what was there
+  afterwards. In the last run, 37 of 10,763 commands differed. Two of those were bugs, which are mended. The others are of
+  the kinds that the README lists.
+- Hooks and the editor get what git gives them. A commit's hooks can change what's in it.
+
+These are for a repository of 90,000 commits and 18,000 files.
+
+| Time, in seconds | git 2.43 | `dgit` |
+|---|---|---|
+| `status` | 0.02 | 0.33 |
+| `commit -a`, 3 changed files | 0.02 | 0.18 |
+| `switch`, to a branch from 2,000 commits before | 0.12 | 0.59 |
+| `reset --hard HEAD~` | 0.05 | 0.20 |
+| `restore .` | 0.04 | 0.11 |
+| `branch --contains HEAD~2000` | 0.01 | 0.12 |
+| `diff HEAD~50` | 0.03 | 0.20 |
+| `log -p -200` | 0.02 | 0.10 |
+| `branch`, `tag`, `reflog`, `remote -v` | 0.003 | 0.02 |
+
+All of these take more than milestone 7 allows, though none takes long. A few causes are known. The ones that only show
+something spend their time starting up. `status` asks for what's in each folder one after another, and `commit`
+reads the index three times, as a hook may have changed it.
 
 ### 5. Push, and SSH
 
@@ -320,7 +346,8 @@ Merging with renames, conflicts in the index and in files, and what's built on i
 - Reading commit graphs and packs' shared index (multi-pack-index). (Packs that arrive are taken in on several threads
   already.)
 - **Done when:** on a repository with over 100,000 commits, each everyday command takes at most 3 times
-  as long as git's.
+  as long as git's. The table above has where that stands. To begin with: starting up, asking for more than one folder's
+  files at a time, and reading the index once.
 
 ## Testing
 

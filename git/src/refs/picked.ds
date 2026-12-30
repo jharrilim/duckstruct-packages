@@ -63,11 +63,12 @@ pub f picked(repo: Repo, refs: [Ref], pick: Pick): Task<Result<[Ref], GitError>>
 
 f is_tag_of(repo: Repo, id: Oid, ids: [Oid]): Task<Result<boolean, GitError>> =
   match repo.store.about(id).await? {
-    Option::Some(about) =>
-      about.kind == Kind::Tag
-        && ids.contains(
-          object::read_tag(repo.store.read_kind(id, Kind::Tag).await?, repo.hash)?.target,
-        ),
+    Option::Some(about) => if about.kind == Kind::Tag {
+      let target = object::read_tag(repo.store.read_kind(id, Kind::Tag).await?, repo.hash)?.target
+      ids.contains(target) || is_tag_of(repo, target, ids).await?
+    } else {
+      false
+    },
     Option::None => false,
   }
 
