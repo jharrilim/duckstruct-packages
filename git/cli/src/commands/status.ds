@@ -587,7 +587,74 @@ f two_branch(show: Show): Result<Out, GitError | ProcessError> {
 }
 
 // What git is in the middle of, as the files it leaves for itself say.
-struct Doing { merge: boolean, pick: string, revert: string, bisect: string }
+struct Doing {
+  merge: boolean,
+  pick: string,
+  revert: string,
+  bisect: string,
+  rebase: Option<Rebasing>,
+}
+
+// A rebase that's under way. `done` and `next` are its commands, if it has a list of them.
+struct Rebasing {
+  branch: string, // or "" if it isn't of a branch
+  onto: string,
+  is_listed: boolean,
+  done: [string],
+  next: [string],
+  is_missing: boolean, // whether the list of what's next isn't there
+  has_message: boolean, // whether there's one for the commit it's at, which isn't made yet
+}
+
+f rebasing(repo: Repo): Task<Result<Option<Rebasing>, GitError>> {
+  let read = f(name: string): Task<Result<Option<bytes>, GitError>> =
+    io_if_there(file::read_bytes("${repo.folder}/${name}").await)?
+  let short = f(id: string): Task<Result<string, GitError>> = match Oid::parse(id, repo.hash) {
+    Option::Some(id) => repo.store.short(id, repo.digits).await?,
+    Option::None => id,
+  }
+  if file::exists(repo.folder + "/rebase-apply").await {
+    fail(GitError::Unsupported {
+      what: "a long status during `git am`, or a rebase with `--apply` (`--short` is)",
+    })?
+  }
+  if !file::exists(repo.folder + "/rebase-merge").await {
+    Option::None
+  } else {
+    let name = f(file: string): Task<Result<string, GitError>> {
+      let text = match read("rebase-merge/" + file).await? {
+        Option::Some(data) => text::trimmed(data).to_text_lossy(),
+        Option::None => "",
+      }
+      match text.strip_prefix("refs/heads/") {
+        Option::Some(branch) => branch,
+        Option::None => if text == "detached HEAD" { "" } else { short(text).await? },
+      }
+    }
+    // (Commits are shown by short ids, whatever's to be done with them.)
+    let commands = f(data: Option<bytes>): Task<Result<[string], GitError>> {
+      let lines = match data { Option::Some(data) => text::lines(data), Option::None => [] }
+      for line in lines where text::trimmed(line).length() > 0 && !line.starts_with(b"#") {
+        let words = line.to_text_lossy().trim().split(" ")
+        if words.length() < 2 || ["exec", "x", "label", "l"].contains(words[0]) {
+          words.join(" ")
+        } else {
+          words.set(1, short(words[1]).await?).join(" ")
+        }
+      }
+    }
+    let todo = read("rebase-merge/git-rebase-todo").await?
+    Option::Some(Rebasing {
+      branch: name("head-name").await?,
+      onto: name("onto").await?,
+      is_listed: file::exists(repo.folder + "/rebase-merge/interactive").await,
+      done: commands(read("rebase-merge/done").await?).await?,
+      next: commands(todo).await?,
+      is_missing: todo is Option::None,
+      has_message: file::exists(repo.folder + "/MERGE_MSG").await,
+    })
+  }
+}
 
 f doing(repo: Repo): Task<Result<Doing, GitError>> {
   let whole = f(name: string): Task<Result<string, GitError>> =
@@ -596,12 +663,7 @@ f doing(repo: Repo): Task<Result<Doing, GitError>> {
       Option::None => "",
     }
   let merge = whole("MERGE_HEAD").await? != ""
-  if file::exists(repo.folder + "/rebase-merge").await
-    || file::exists(repo.folder + "/rebase-apply").await {
-    fail(GitError::Unsupported {
-      what: "a long status during a rebase or `git am` (`--short` is)",
-    })?
-  }
+  let rebase = rebasing(repo).await?
   let short = f(id: string): Task<Result<string, GitError>> = match Oid::parse(id, repo.hash) {
     Option::Some(id) => repo.store.short(id, repo.digits).await?,
     Option::None => "",
@@ -613,6 +675,7 @@ f doing(repo: Repo): Task<Result<Doing, GitError>> {
   let bisect = whole("BISECT_START").await?
   Doing {
     merge,
+    rebase,
     pick: if pick != "" && !merge {
       short(pick).await?
     } else if todo.starts_with("pick ") {
@@ -655,8 +718,13 @@ f long(
   let has_hints = show.repo.config.is_on("advice.statushints", true)
   let help = f(out: Out, text: string) = if has_hints { say(out, "  (${text})")? } else { out }
 
-  let on = match (name, head) {
-    ("", Option::Some(head)) => {
+  let doing = doing(show.repo).await?
+  let on = match (name, head, doing.rebase) {
+    ("", Option::Some(_), Option::Some(rebase)) => {
+      let how = if rebase.is_listed { "interactive rebase" } else { "rebase" }
+      paint(colors.nobranch, "${how} in progress; onto ") + paint(colors.branch, rebase.onto)
+    },
+    ("", Option::Some(head), _) => {
       let was = head::was_at(show.repo, head.id).await?
       if was.name == "" {
         paint(colors.nobranch, "Not currently on any branch.")
@@ -675,7 +743,6 @@ f long(
   }
 
   let clashes = for row in all.rows where row.stages.length() > 0 { row }
-  let doing = doing(show.repo).await?
   let start = in_progress(start, say, hint, doing, clashes.length() > 0)?
   let start = if is_first {
     let what = if telling.for_commit { "Initial commit" } else { "No commits yet" }
@@ -862,6 +929,85 @@ f changed_line(show: Show, color: string, row: Row, change: Option<Change>, extr
     + b"\n"
 }
 
+let SHOWN = 2i32
+
+// The last commands of a rebase that were done, and the next ones.
+f commands_of(
+  out: Out,
+  say: f(Out, string): Result<Out, ProcessError>,
+  hint: f(Out, string): Result<Out, ProcessError>,
+  rebase: Rebasing,
+): Result<Out, ProcessError> = if !rebase.is_listed {
+  out
+} else {
+  let { done, next } = rebase
+  let several = f(count: i32, one: string, more: string) = if count == 1 { one } else { more }
+  let list = f(out: Out, all: [string]) = for one in all |out| |out| say(out, "   " + one)?
+  let out = if rebase.is_missing { say(out, "git-rebase-todo is missing.")? } else { out }
+  let count = done.length()
+  let out = if count == 0 {
+    say(out, "No commands done.")?
+  } else {
+    let head = say(
+      out,
+      "Last ${several(count, "command", "commands")} done (${count} ${several(count, "command", "commands")} done):",
+    )?
+    let own = list(head, done.slice(if count > SHOWN { count - SHOWN } else { 0 }))?
+    if count > SHOWN { hint(own, "see more in file .git/rebase-merge/done")? } else { own }
+  }
+  let left = next.length()
+  if left == 0 {
+    say(out, "No commands remaining.")?
+  } else {
+    let head = say(
+      out,
+      "Next ${several(left, "command", "commands")} to do (${left} remaining ${several(left, "command", "commands")}):",
+    )?
+    hint(
+      list(head, next.slice(0, if left > SHOWN { SHOWN } else { left }))?,
+      "use \"git rebase --edit-todo\" to view and edit",
+    )?
+  }
+}
+
+f in_rebase(
+  out: Out,
+  say: f(Out, string): Result<Out, ProcessError>,
+  hint: f(Out, string): Result<Out, ProcessError>,
+  rebase: Rebasing,
+  has_clashes: boolean,
+): Result<Out, ProcessError> {
+  let out = commands_of(out, say, hint, rebase)?
+  let { branch, onto } = rebase
+  let what = if branch == "" { "." } else { " branch '${branch}' on '${onto}'." }
+  let done = if has_clashes {
+    let head = hint(
+      say(out, "You are currently rebasing${what}")?,
+      "fix conflicts and then run \"git rebase --continue\"",
+    )?
+    hint(
+      hint(head, "use \"git rebase --skip\" to skip this patch")?,
+      "use \"git rebase --abort\" to check out the original branch",
+    )?
+  } else if rebase.has_message || !rebase.is_listed {
+    hint(
+      say(out, "You are currently rebasing${what}")?,
+      "all conflicts fixed: run \"git rebase --continue\"",
+    )?
+  } else {
+    let head = say(out, if branch == "" {
+      "You are currently editing a commit during a rebase."
+    } else {
+      "You are currently editing a commit while rebasing${what}"
+    })?
+    hint(
+      hint(head, "use \"git commit --amend\" to amend the current commit")?,
+      "use \"git rebase --continue\" once you are satisfied with your changes",
+    )?
+  }
+  say(done, "")?
+}
+
 f in_progress(
   out: Out,
   say: f(Out, string): Result<Out, ProcessError>,
@@ -885,18 +1031,24 @@ f in_progress(
     let head = hint(hint(head, next)?, "use \"git ${command} --skip\" to skip this patch")?
     say(hint(head, "use \"git ${command} --abort\" to cancel the ${command} operation")?, "")?
   }
+  let out = match (doing.merge, doing.rebase) {
+    (true, Option::Some(rebase)) => say(commands_of(out, say, hint, rebase)?, "")?,
+    _ => out,
+  }
   let first = if doing.merge && has_clashes {
     let head = hint(say(out, "You have unmerged paths.")?, "fix conflicts and run \"git commit\"")?
     say(hint(head, "use \"git merge --abort\" to abort the merge")?, "")?
   } else if doing.merge {
     let head = say(out, "All conflicts fixed but you are still merging.")?
     say(hint(head, "use \"git commit\" to conclude merge")?, "")?
-  } else if doing.pick != "" {
-    picked(out, doing.pick, "cherry-pick", "Cherry-pick")?
-  } else if doing.revert != "" {
-    picked(out, doing.revert, "revert", "Revert")?
   } else {
-    out
+    match doing.rebase {
+      Option::Some(rebase) => in_rebase(out, say, hint, rebase, has_clashes)?,
+      Option::None =>
+        if doing.pick != "" { picked(out, doing.pick, "cherry-pick", "Cherry-pick")? }
+        else if doing.revert != "" { picked(out, doing.revert, "revert", "Revert")? }
+        else { out },
+    }
   }
   if doing.bisect == "" {
     first

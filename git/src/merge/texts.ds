@@ -304,20 +304,15 @@ f ended(lines: [bytes], end: bytes): [bytes] {
   if last < 0 || lines[last].ends_with(b"\n") { lines } else { lines.set(last, lines[last] + end) }
 }
 
-// How the lines around a conflict end: `\r\n` only if they all do that can tell.
+// How the lines around a conflict end: `\r\n` if what both were made from begins with one that does, unless either side
+// says otherwise.
 f line_end(sides: Sides, part: Part): bytes {
   let near = f(line: i32): i32 = if line > 0 { line - 1 } else { 0 }
-  let ends = [
-    has_return(sides.ours, near(part.ours)),
-    has_return(sides.theirs, near(part.theirs)),
-    has_return(sides.base, 0),
-  ]
-  // (The first two that can't tell leave it to the next, but one that says no is enough.)
-  if ends[0] == 0 || ends[1] == 0 || ends[2] == 0 || ends.all(f(end) = end < 0) {
-    b"\n"
-  } else {
-    b"\r\n"
-  }
+  let is_crlf =
+    has_return(sides.ours, near(part.ours)) != 0
+      && has_return(sides.theirs, near(part.theirs)) != 0
+      && has_return(sides.base, 0) == 1
+  if is_crlf { b"\r\n" } else { b"\n" }
 }
 
 // Whether the line `i` ends in `\r\n`: 1 if so, 0 if not, and -1 if there's no telling, as it's the only one and has

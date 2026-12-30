@@ -66,6 +66,28 @@ pub f content(new: New): bytes {
     + (if new.encoding == "" { text::as_utf8(new.message) } else { new.message })
 }
 
+let SIGNATURES = ["PGP SIGNATURE", "PGP MESSAGE", "SIGNED MESSAGE", "SSH SIGNATURE"]
+
+// Where a signature starts, or the end if there's none.
+pub f signature_at(text: bytes): i32 {
+  let is_start = f(at: i32): boolean =
+    SIGNATURES.any(f(one) = text.slice(at).starts_with("-----BEGIN ${one}-----\n".to_bytes()))
+  let end = while at < text.length() && !is_start(at) |0i32| |at| text::line_end(text, at) + 1
+  if end > text.length() { text.length() } else { end }
+}
+
+// A signed tag that was merged is kept in the commit: the headers for those of `ids` that are one.
+pub f kept_tags(store: Store, ids: [Oid]): Task<Result<[Header], GitError>> = (for id in ids {
+  let object = store.read(id).await?
+  if object.kind is Kind::Tag && signature_at(object.data) < object.data.length() {
+    let data = object.data
+    let end = if data.ends_with(b"\n") { data.length() - 1 } else { data.length() }
+    [Header { name: b"mergetag", value: data.slice(0, end) }]
+  } else {
+    []
+  }
+}).flatten()
+
 use error::{ need }
 use fixture
 use oid::{ Hash }

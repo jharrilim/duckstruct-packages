@@ -1,0 +1,175 @@
+// Doing what a commit did once more, on another one, or undoing it. It's a merge of trees either way: the commit and its
+// parent are what it goes from and to.
+use checkout
+use date
+use error::{ GitError, io, io_if_there }
+use file
+use merge::texts
+use merge::trees
+use merge::trees::{ Look, Merged }
+use message
+use object
+use object::{ Commit, Kind }
+use oid::{ Oid }
+use repository::{ Repo }
+use text
+
+pub enum Action { Pick, Revert }
+
+impl Action {
+  // As it's in the list of what's still to do.
+  f word(self): string = match self { Action::Pick => "pick", Action::Revert => "revert" }
+
+  f command(self): string = match self { Action::Pick => "cherry-pick", Action::Revert => "revert" }
+
+  // The file that has the commit's id for as long as it isn't done.
+  f note(self): string =
+    match self { Action::Pick => "CHERRY_PICK_HEAD", Action::Revert => "REVERT_HEAD" }
+}
+
+// The first line of its message that has anything, as it is.
+pub f title_of(commit: Commit): bytes {
+  let own = begun(commit.message)
+  own.slice(0, text::line_end(own, 0))
+}
+
+// Without the empty lines before that.
+f begun(message: bytes): bytes {
+  let is_blank = f(at: i32): boolean =
+    text::trimmed(message.slice(at, text::line_end(message, at))).length() == 0
+  message.slice(
+    while at < message.length() && is_blank(at) |0i32| |at| text::line_end(message, at) + 1,
+  )
+}
+
+pub struct Picked {
+  id: Oid,
+  commit: Commit,
+  from: Option<Oid>, // the parent that it's compared with, if it has any
+  is_merge: boolean,
+  short: string,
+}
+
+impl Picked {
+  f title(self): bytes = title_of(self.commit)
+
+  // `4c91135 (Feed them)`
+  f label(self): bytes = self.short.to_bytes() + b" (" + self.title() + b")"
+}
+
+// The commit `id`, next to its parent number `which`. That's 0 if none was asked for, which a merge can't do without.
+pub f picked(repo: Repo, id: Oid, which: i32 = 0): Task<Result<Picked, GitError>> {
+  let commit = object::read_commit(repo.store.read_kind(id, Kind::Commit).await?, repo.hash)?
+  let parents = if repo.shallow.has(id) { [] } else { commit.parents }
+  let count = parents.length()
+  if count > 1 && which == 0 {
+    Result::Err(GitError::Invalid { why: "commit ${id} is a merge but no -m option was given." })?
+  }
+  if which > 1 && count > 0 && which > count {
+    Result::Err(GitError::Invalid { why: "commit ${id} does not have parent ${which}" })?
+  }
+  Picked {
+    id,
+    commit,
+    from: if count == 0 {
+      Option::None
+    } else {
+      Option::Some(parents[if which == 0 { 0 } else { which - 1 }])
+    },
+    is_merge: count > 1,
+    short: repo.store.short(id, repo.digits).await?,
+  }
+}
+
+// Whether it changed nothing.
+pub f is_empty(repo: Repo, one: Picked): Task<Result<boolean, GitError>> =
+  before(repo, one).await? == one.commit.tree
+
+f before(repo: Repo, one: Picked): Task<Result<Oid, GitError>> = match one.from {
+  Option::Some(id) => checkout::tree_of(repo, id).await?,
+  Option::None => repo.hash.zero(),
+}
+
+// What comes of it on the tree `now`. How to merge is in `look`, all but the names.
+pub f merged(
+  repo: Repo,
+  top: string,
+  action: Action,
+  one: Picked,
+  now: Oid,
+  look: Look,
+): Task<Result<Merged, GitError>> {
+  let (old, new) = (before(repo, one).await?, one.commit.tree)
+  let label = one.label()
+  let parent = if one.from is Option::None { b"(empty tree)" } else { b"parent of " + label }
+  let named = f(base: bytes, theirs: bytes) =
+    Look { ...look, names: texts::Names { ...look.names, ours: b"HEAD", base, theirs } }
+  match action {
+    Action::Pick => trees::merge(repo, top, [old, now, new], named(parent, label)).await?,
+    Action::Revert => trees::merge(repo, top, [new, now, old], named(label, parent)).await?,
+  }
+}
+
+// What the message is to have besides the commit's own.
+pub struct Words {
+  is_marked: boolean = false, // where a pick is from
+  is_short: boolean = false, // for a revert, the commit as others refer to it, for a title to be written
+  signer: Option<bytes> = Option::None, // who signs it, if anyone does
+}
+
+let ASKS = b"# *** SAY WHY WE ARE REVERTING ON THE TITLE LINE ***"
+
+pub f words_of(
+  repo: Repo,
+  action: Action,
+  one: Picked,
+  words: Words,
+): Task<Result<bytes, GitError>> {
+  let own = match action {
+    Action::Pick => picking(one, words),
+    Action::Revert => reverting(repo, one, words).await?,
+  }
+  match words.signer { Option::Some(who) => message::signed(own, who), Option::None => own }
+}
+
+f picking(one: Picked, words: Words): bytes {
+  let own = begun(one.commit.message)
+  if words.is_marked { message::with_origin(own, one.id) } else { own }
+}
+
+let AGAIN = b"Revert \""
+
+f reverting(repo: Repo, one: Picked, words: Words): Task<Result<bytes, GitError>> {
+  let title = one.title()
+  // (A revert that's reverted is there again. `Revert "Revert "x""` is what it was called before that.)
+  let again = title.starts_with(AGAIN) && !title.starts_with(AGAIN + AGAIN)
+  let first =
+    if words.is_short { ASKS }
+    else if again { b"Reapply \"" + title.slice(AGAIN.length()) }
+    else { AGAIN + title + b"\"" }
+  let name = f(id: Oid): Task<Result<bytes, GitError>> = if words.is_short {
+    let commit = object::read_commit(repo.store.read_kind(id, Kind::Commit).await?, repo.hash)?
+    let short = repo.store.short(id, repo.digits).await?
+    let day = date::shown(commit.author, date::Look { style: date::Style::Short }, 0i64)?
+    "${short} (".to_bytes() + commit.subject() + ", ${day})".to_bytes()
+  } else {
+    id.hex().to_bytes()
+  }
+  let from = match (one.is_merge, one.from) {
+    (true, Option::Some(parent)) => b", reversing\nchanges made to " + name(parent).await?,
+    _ => b"",
+  }
+  first + b"\n\nThis reverts commit " + name(one.id).await? + from + b".\n"
+}
+
+// Which commit it was that isn't done yet.
+pub f waiting(repo: Repo, action: Action): Task<Result<Option<Oid>, GitError>> =
+  match io_if_there(file::read_bytes("${repo.folder}/${action.note()}").await)? {
+    Option::Some(data) => Oid::read(text::trimmed(data), repo.hash),
+    Option::None => Option::None,
+  }
+
+pub f wait_for(repo: Repo, action: Action, id: Oid): Task<Result<boolean, GitError>> {
+  io(file::write("${repo.folder}/${action.note()}", "${id}\n").await)?
+  true
+}

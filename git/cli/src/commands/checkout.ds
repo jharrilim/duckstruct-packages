@@ -430,8 +430,8 @@ test "ends a merge, and leaves alone a branch that's checked out elsewhere" {
     assert(run(setup, ["-q", "main"]).await? == 0 && !file::exists(path("sequencer")).await)
 
     file::write(path("MERGE_AUTOSTASH"), head).await?
-    assert(run(setup, ["-q", "side"]).await is Result::Err)
-    file::remove(path("MERGE_AUTOSTASH")).await?
+    assert(run(setup, ["-q", "side"]).await? == 0 && !file::exists(path("MERGE_AUTOSTASH")).await)
+    assert(made.git(["rev-parse", "stash"]).await? == head)
     made.git(["worktree", "add", "-q", made.path + "/other", "side"]).await?
     assert(run(setup, ["-q", "side"]).await is Result::Err)
     assert(run(setup, ["-q", "--detach", "side"]).await? == 0)

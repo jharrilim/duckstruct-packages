@@ -1,0 +1,299 @@
+// Doing commits once more on top of another one, and having the branch go there. What's kept of that while it's under way
+// is in the folder `rebase-merge`, as git has it.
+use date
+use error::{ GitError, fail, io, io_if_there }
+use file
+use history
+use history::{ Choice, History }
+use merge
+use object
+use object::{ Commit, Kind, Person }
+use oid::{ Oid }
+use patches
+use refs
+use repository::{ Repo }
+use revision
+use text
+use walk
+use walk::{ Point, Route }
+
+pub struct Order {
+  branch: string, // the whole name of the branch it's for, or "" if it's for no branch
+  from: Oid, // where that was
+  onto: Oid,
+  quiet: boolean = false,
+  verbose: boolean = false,
+  signs: boolean = false,
+  keeps_dates: boolean = false, // whether the committer's date is to be the author's
+  renews_dates: boolean = false, // or the author's date is to be now
+  drops: boolean = true, // whether a commit that has nothing left to change goes
+  keeps_all: boolean = false, // or is made all the same. If neither, it stops there
+  strategy: string = "",
+  options: [string] = [], // for that
+  empty: Option<Oid> = Option::None, // the commit that stands for nothing, if the first one is to have no parent
+}
+
+// A line of the list of what's to be done.
+pub struct Step { word: string, name: string, line: bytes }
+
+pub f folder_of(repo: Repo): string = repo.folder + "/rebase-merge"
+
+pub f is_there(repo: Repo): Task<boolean> = file::exists(folder_of(repo)).await
+
+pub f write(repo: Repo, name: string, data: bytes): Task<Result<boolean, GitError>> {
+  io(file::write_bytes("${folder_of(repo)}/${name}", data).await)?
+  true
+}
+
+pub f read(repo: Repo, name: string): Task<Result<Option<bytes>, GitError>> =
+  io_if_there(file::read_bytes("${folder_of(repo)}/${name}").await)?
+
+f line_in(repo: Repo, name: string): Task<Result<string, GitError>> = match read(
+  repo,
+  name,
+).await? {
+  Option::Some(data) => text::trimmed(data).to_text_lossy(),
+  Option::None => "",
+}
+
+pub f remove(repo: Repo, name: string): Task<Result<boolean, GitError>> =
+  io_if_there(file::remove("${folder_of(repo)}/${name}").await)? is Option::Some
+
+// The commits to do, the first one first, and those that were left out, as `upstream` has the same already.
+pub struct Chosen { ids: [Oid], had: [Oid] }
+
+// The commits that lead to `from` and not to `upstream`, nor to `below`. Merges aren't among them. With `takes_all`, it
+// doesn't matter what `upstream` has.
+pub f chosen(
+  repo: Repo,
+  top: string,
+  from: Oid,
+  upstream: Oid,
+  below: Option<Oid>,
+  takes_all: boolean,
+): Task<Result<Chosen, GitError>> {
+  let listed = f(wanted: Oid, others: [Oid]): Task<Result<[Oid], GitError>> {
+    let points =
+      [Point { id: wanted, wanted: true }] + for id in others { Point { id, wanted: false } }
+    let begun = History {
+      walk: walk::start(
+        revision::source_of(repo),
+        Route { points, order: walk::Order::Topological },
+      ).await?,
+      choice: Choice { reverse: true, most_parents: 1 },
+    }
+    for step in history::all(begun).await? { step.id }
+  }
+  let ids = listed(from, match below { Option::Some(id) => [upstream, id], _ => [upstream] }).await?
+  let had = if takes_all || ids.length() == 0 {
+    []
+  } else {
+    patches::done_by(repo, top, ids, listed(upstream, [from]).await?).await?
+  }
+  Chosen { ids: for id in ids where !had.contains(id) { id }, had }
+}
+
+// Whether `from` is on `onto` already, with nothing but one commit after another in between.
+pub f is_on(
+  repo: Repo,
+  from: Oid,
+  onto: Oid,
+  upstream: Oid,
+  below: Option<Oid>,
+): Task<Result<boolean, GitError>> {
+  let is_base = f(id: Oid): Task<Result<boolean, GitError>> =
+    merge::bases(repo, [id], from).await? == [onto]
+  let is_below = match below { Option::Some(id) => id == onto, Option::None => true }
+  if !is_below || !is_base(onto).await? || !is_base(upstream).await? {
+    false
+  } else {
+    (while s.is_line && s.at != onto |{ at: from, is_line: true }| |s| {
+      let links = object::read_links(repo.store.read_kind(s.at, Kind::Commit).await?, repo.hash)?
+      if links.parents.length() == 1 {
+        { ...s, at: links.parents[0] }
+      } else {
+        { ...s, is_line: false }
+      }
+    }).is_line
+  }
+}
+
+// Where `from` left the branch `name`, even if that isn't on what led there any more: it's looked for in all that it ever
+// was at.
+pub f left_at(repo: Repo, name: string, from: Oid): Task<Result<Option<Oid>, GitError>> {
+  let log = repo.refs.log(name).await?
+  let now = match repo.refs.resolve(name).await? { Option::Some(found) => [found.id], _ => [] }
+  let all = (for one in log { [one.from, one.to] }).flatten() + now
+  let ids = for id in all.distinct() where id != repo.hash.zero() && repo.store.has(id).await? {
+    match revision::peel(repo.store, id, Option::Some(Kind::Commit)).await? {
+      Option::Some(id) => [id],
+      Option::None => [],
+    }
+  }
+  let ids = ids.flatten()
+  if ids.length() == 0 {
+    Option::None
+  } else {
+    let bases = walk::merge_bases(revision::source_of(repo), from, ids).await?
+    if bases.length() == 1 && ids.contains(bases[0]) {
+      Option::Some(bases[0])
+    } else {
+      Option::None
+    }
+  }
+}
+
+pub f step_for(commit: Commit, id: Oid, is_empty: boolean): Step {
+  let end = if is_empty { b" # empty" } else { b"" }
+  let line = "pick ${id} ".to_bytes() + commit.subject() + end
+  Step { word: "pick", name: id.hex(), line }
+}
+
+pub let NOTHING = Step { word: "noop", name: "", line: b"noop" }
+
+pub f begin(repo: Repo, order: Order, steps: [Step]): Task<Result<boolean, GitError>> {
+  io(file::make_folder(folder_of(repo)).await)?
+  let branch = if order.branch == "" { "detached HEAD" } else { order.branch }
+  write(repo, "head-name", "${branch}\n".to_bytes()).await?
+  write(repo, "onto", "${order.onto}\n".to_bytes()).await?
+  write(repo, "orig-head", "${order.from}\n".to_bytes()).await?
+  let say = f(name: string, is_so: boolean, data: string): Task<Result<boolean, GitError>> =
+    if is_so { write(repo, name, data.to_bytes()).await? } else { false }
+  let on = f(name: string, is_on: boolean): Task<Result<boolean, GitError>> =
+    say(name, is_on, "").await?
+  on("interactive", true).await?
+  on("quiet", order.quiet).await?
+  on("verbose", order.verbose).await?
+  say("signoff", order.signs, "--signoff\n").await?
+  on("cdate_is_adate", order.keeps_dates).await?
+  on("ignore_date", order.renews_dates).await?
+  on("drop_redundant_commits", order.drops).await?
+  on("keep_redundant_commits", order.keeps_all).await?
+  say("strategy", order.strategy != "", order.strategy + "\n").await?
+  let options = (for option in order.options { " --" + quoted(option) }).join("")
+  say("strategy_opts", options != "", options).await?
+  on("no-reschedule-failed-exec", true).await?
+  match order.empty {
+    Option::Some(id) => write(repo, "squash-onto", id.hex().to_bytes()).await?,
+    Option::None => true,
+  }
+  keep(repo, steps).await?
+  write(repo, "git-rebase-todo.backup", listed(steps)).await?
+  write(repo, "end", "${steps.length()}\n".to_bytes()).await?
+}
+
+// `text` as the shell would have it, for one that reads it so.
+f quoted(text: string): string = "'${text.replace("'", "'\\''")}'"
+
+f unquoted(text: string): string {
+  let all = text.split("'")
+  // (What's between quotes is as it is, and `\'` outside of them is one.)
+  (for i in 0..all.length() {
+    if i % 2 == 1 { all[i] } else { all[i].replace("\\", "'") }
+  }).join("")
+}
+
+pub f order(repo: Repo): Task<Result<Order, GitError>> {
+  let id = f(name: string): Task<Result<Oid, GitError>> =
+    match Oid::parse(line_in(repo, name).await?, repo.hash) {
+      Option::Some(id) => id,
+      Option::None => Result::Err(GitError::Damaged {
+        what: "rebase-merge/${name}",
+        why: "it has no id",
+      })?,
+    }
+  let on = f(name: string): Task<boolean> = file::exists("${folder_of(repo)}/${name}").await
+  let branch = line_in(repo, "head-name").await?
+  let options = line_in(repo, "strategy_opts").await?
+  let drops = on("drop_redundant_commits").await
+  Order {
+    branch: if branch.starts_with("refs/") { branch } else { "" },
+    from: id("orig-head").await?,
+    onto: id("onto").await?,
+    quiet: on("quiet").await,
+    verbose: on("verbose").await,
+    signs: on("signoff").await,
+    keeps_dates: on("cdate_is_adate").await,
+    renews_dates: on("ignore_date").await,
+    drops,
+    keeps_all: on("keep_redundant_commits").await,
+    strategy: line_in(repo, "strategy").await?,
+    options: for part in options.split(" --") where part.trim() != "" { unquoted(part) },
+    empty: Oid::parse(line_in(repo, "squash-onto").await?, repo.hash),
+  }
+}
+
+f listed(steps: [Step]): bytes = for step in steps |b""| |all| all + step.line + b"\n"
+
+pub f keep(repo: Repo, steps: [Step]): Task<Result<boolean, GitError>> =
+  write(repo, "git-rebase-todo", listed(steps)).await?
+
+pub f steps(repo: Repo, file: string = "git-rebase-todo"): Task<Result<[Step], GitError>> {
+  let data = match read(repo, file).await? { Option::Some(data) => data, Option::None => b"" }
+  for line in text::lines(data) where text::trimmed(line).length() > 0 && !line.starts_with(b"#") {
+    let words = line.to_text_lossy().trim().split(" ")
+    Step {
+      word: if words[0] == "p" { "pick" } else { words[0] },
+      name: if words.length() > 1 { words[1] } else { "" },
+      line,
+    }
+  }
+}
+
+// Notes that `step` is being done, the `count`th.
+pub f note(repo: Repo, step: Step, count: i32): Task<Result<boolean, GitError>> {
+  let before = match read(repo, "done").await? { Option::Some(data) => data, Option::None => b"" }
+  write(repo, "done", before + step.line + b"\n").await?
+  write(repo, "msgnum", "${count}\n".to_bytes()).await?
+}
+
+// Notes that the commit `old` is `new` now.
+pub f note_new(repo: Repo, old: Oid, new: Oid): Task<Result<boolean, GitError>> {
+  let before = match read(repo, "rewritten-list").await? {
+    Option::Some(data) => data,
+    Option::None => b"",
+  }
+  write(repo, "rewritten-list", before + "${old} ${new}\n".to_bytes()).await?
+}
+
+// Who made the commit that's being done, for whoever finishes it.
+pub f keep_author(repo: Repo, author: Person): Task<Result<boolean, GitError>> {
+  let line = f(name: string, value: bytes) =
+    "GIT_AUTHOR_${name}=".to_bytes() + quoted(value.to_text_lossy()).to_bytes() + b"\n"
+  let when = "@${author.time} ".to_bytes() + author.zone
+  let all = line("NAME", author.name) + line("EMAIL", author.email) + line("DATE", when)
+  write(repo, "author-script", all).await?
+}
+
+pub f author(repo: Repo): Task<Result<Option<Person>, GitError>> = match read(
+  repo,
+  "author-script",
+).await? {
+  Option::None => Option::None,
+  Option::Some(data) => {
+    let value = f(name: string): string = match text::lines(data).find(
+      f(line) = line.starts_with("GIT_AUTHOR_${name}=".to_bytes()),
+    ) {
+      Option::Some(line) => unquoted(line.slice(12 + name.length()).to_text_lossy()),
+      Option::None => "",
+    }
+    match date::exact(value("DATE")) {
+      Option::Some((time, offset)) => Option::Some(Person {
+        name: value("NAME").to_bytes(),
+        email: value("EMAIL").to_bytes(),
+        time,
+        offset,
+        zone: date::zone(offset).to_bytes(),
+      }),
+      Option::None => {
+        fail(GitError::Damaged { what: "rebase-merge/author-script", why: "it has no date" })?
+        Option::None
+      },
+    }
+  },
+}
+
+pub f forget(repo: Repo): Task<Result<boolean, GitError>> {
+  if is_there(repo).await { io(file::remove_all(folder_of(repo)).await)? }
+  true
+}

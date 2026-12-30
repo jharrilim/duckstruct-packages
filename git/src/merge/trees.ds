@@ -42,6 +42,7 @@ pub struct Merged {
   is_clean: boolean,
   conflicts: [Entry], // the sides of each, as an index has them
   said: [Said], // by path
+  submodules: [bytes], // those that have to be merged by hand
   over: i32 = 0, // if it's more than 0, moved files weren't looked for, as there were too many: see renames.ds
 }
 
@@ -50,6 +51,7 @@ struct Work {
   said: Map<bytes, [Said]>,
   is_clean: boolean,
   conflicts: [bytes], // those that are left
+  submodules: [bytes], // those of them that are submodules
   folders: Map<bytes, [TreeEntry]>, // what's to be in each
 }
 
@@ -92,7 +94,7 @@ pub f merge(
   let gathered = sides::gather(repo.store, trees).await?
   let manner = Manner {
     config: repo.config,
-    attributes: attributes_of(repo, top, gathered).await?,
+    attributes: attributes_of(repo, top, gathered, look.renormalizes).await?,
     hash: repo.hash,
     top,
     look: texts::Look {
@@ -104,7 +106,14 @@ pub f merge(
     renormalizes: look.renormalizes,
   }
   let around = Around { repo, manner, look, depth }
-  let start = Work { paths: gathered.paths, said: [:], is_clean: true, conflicts: [], folders: [:] }
+  let start = Work {
+    paths: gathered.paths,
+    said: [:],
+    is_clean: true,
+    conflicts: [],
+    submodules: [],
+    folders: [:],
+  }
   let found = moved(around, start, gathered).await?
   let done = entries(around, renamed(around, found.s, found.moved).await?).await?
   let of_all = match done.folders.get(b"") { Option::Some(all) => all, Option::None => [] }
@@ -124,27 +133,27 @@ pub f merge(
     said: (for path in done.said.keys().sort() {
       match done.said.get(path) { Option::Some(said) => said, Option::None => [] }
     }).flatten(),
+    submodules: done.submodules.distinct().sort(),
     over: found.over,
   }
 }
 
-// The working tree's `.gitattributes` count, and for the one at the top, if there's none, what the merge has.
+// The working tree's `.gitattributes` count. What the merge has for the one at the top only does if files are to be changed
+// as if they'd been checked out.
 f attributes_of(
   repo: Repo,
   top: string,
   all: Gathered,
+  renormalizes: boolean,
 ): Task<Result<attributes::Attributes, GitError>> {
   let name = b".gitattributes"
   let nothing: [Entry] = []
-  let own = match all.paths.get(name) {
+  let own = match if renormalizes { all.paths.get(name) } else { Option::None } {
     Option::Some(item) => {
-      let version = if item.is_done {
-        item.result
-      } else if item.sides[1].mode != 0 {
-        item.sides[1]
-      } else {
-        item.sides[2]
-      }
+      let version =
+        if item.is_done { item.result }
+        else if item.sides[1].mode != 0 { item.sides[1] }
+        else { item.sides[2] }
       if version.mode & 0xf000 == 0x8000 {
         [Entry { path: name, mode: version.mode, id: version.id }]
       } else {
@@ -161,6 +170,16 @@ f attributes_of(
     if folder == b"" { all } else { all.set(folder + b"/", true) }
   }
   attributes::read(repo, top, index::Index { ...index::EMPTY, entries: own }, folders.keys()).await?
+}
+
+// What someone is told of the submodules that they have to merge. It's empty if there are none.
+pub f by_hand(submodules: [bytes]): bytes = if submodules.length() == 0 {
+  b""
+} else {
+  let names = for path in submodules |b""| |all| all + b" " + path
+  b"Recursive merging with submodules currently only supports trivial cases.\nPlease manually handle the merging of each conflicted submodule.\nThis can be accomplished with the following steps:\n - come back to superproject and run:\n\n      git add"
+    + names
+    + b"\n\n   to record the above merge or update\n - resolve any other conflicts in the superproject\n - commit the resulting index in the superproject\n"
 }
 
 f is_file(mode: i32): boolean = mode & 0xf000 == 0x8000
@@ -248,7 +267,7 @@ f gone_to(
       let said = say(
         Work { ...all.s, is_clean: false },
         around,
-        "CONFLICT (directory rename unclear split)",
+        "CONFLICT(directory rename unclear split)",
         [key],
         "CONFLICT (directory rename split): Unclear where to rename % to; it was renamed to multiple other directories, with no destination getting a majority of the files.",
         [key],
@@ -655,7 +674,7 @@ f content(
       [names[0]],
     )
     Content {
-      s,
+      s: if around.depth > 0 { s } else { Work { ...s, submodules: s.submodules.push(names[0]) } },
       result: if around.depth > 0 { base } else { Version { mode, id: ours.id } },
       is_clean: false,
     }

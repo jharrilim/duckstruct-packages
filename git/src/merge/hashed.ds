@@ -1,0 +1,35 @@
+// The order in which git goes through what it keeps in a table: by a hash of each name. Where two files are equally
+// likely to be what a third one was, or two folders to be where another went, that decides which one git takes.
+
+let START = 0x811c9dc5u64
+let PRIME = 0x01000193u64
+let ALL = 0xffffffffu64
+
+f hash(name: bytes): u64 = for byte in name |START| |sum| ((sum * PRIME) & ALL) ^ (byte as u64)
+
+// How many places the table begins with, and how much it grows by once it's 80% full.
+let FIRST = 64
+let GROWS = 4
+
+// `names`, which are in the order they were put in, as git goes through them.
+pub f in_order(names: [bytes]): [bytes] {
+  let hashes = for name in names { hash(name) }
+  let nothing: [i32] = []
+  let empty = f(size: i32) = for _ in 0..size { nothing }
+  let put = f(table: [[i32]], i: i32): [[i32]] {
+    let place = (hashes[i] & ((table.length() - 1) as u64)) as i32
+    table.update(place, f(own) = own.push(i))
+  }
+  // (What was put in last comes first in each place, and that's turned round each time the table grows.)
+  let table = for i in 0..names.length() |empty(FIRST)| |table| {
+    let table = put(table, i)
+    if i + 1 > table.length() * 80 / 100 {
+      for place in table |empty(
+        table.length() * GROWS,
+      )| |larger| for i in place.reverse() |larger| |larger| put(larger, i)
+    } else {
+      table
+    }
+  }
+  (for place in table { for i in place.reverse() { names[i] } }).flatten()
+}

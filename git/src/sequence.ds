@@ -1,0 +1,184 @@
+// Several commits to pick or revert, one after another. What's still to be done is kept in the folder `sequencer`, as any of
+// them may have conflicts to solve first, and then it goes on from there.
+use config
+use config::{ Config }
+use error::{ GitError, fail, io, io_if_there }
+use file
+use head
+use oid::{ Oid }
+use pick::{ Action }
+use repository::{ Repo }
+use revision
+use text
+
+// How they're to be done.
+pub struct Order {
+  action: Action,
+  commits: boolean = true, // or only change the index and the files
+  edits: Option<boolean> = Option::None, // whether the messages are to be edited, if that was said
+  may_be_empty: boolean = false, // whether a commit that changed nothing is fine
+  may_say_nothing: boolean = false,
+  keeps_all: boolean = false, // whether one that has nothing left to change is, too
+  signs: boolean = false,
+  is_marked: boolean = false, // whether the message is to say where it's from
+  goes_on: boolean = false, // whether the branch can go on to the commit itself where that's the same
+  which: i32 = 0, // the parent of a merge to compare it with, or 0 if it's not to be a merge
+  strategy: string = "",
+  options: [string] = [], // for that
+  cleanup: string = "", // what's done to the messages
+  is_told: boolean = false, // whether that was asked for, and isn't only what's usual
+  is_short: boolean = false, // see `pick::Words`: this isn't kept
+}
+
+// One that's to be done. `name` and `words` are as they're written.
+pub struct Step { action: Action, name: string, words: bytes }
+
+f place(repo: Repo): string = repo.folder + "/sequencer"
+
+// What's being done, if anything is.
+pub f under(repo: Repo): Task<Result<Option<Action>, GitError>> =
+  match io_if_there(file::read_bytes(place(repo) + "/todo").await)? {
+    Option::Some(todo) =>
+      if todo.starts_with(b"pick ") || todo.starts_with(b"p ") { Option::Some(Action::Pick) }
+      else if todo.starts_with(b"revert ") { Option::Some(Action::Revert) }
+      else { Option::None },
+    Option::None => Option::None,
+  }
+
+pub f is_there(repo: Repo): Task<boolean> = file::exists(place(repo)).await
+
+// Begins it, at `from`, the commit we're on.
+pub f begin(repo: Repo, order: Order, from: Option<Oid>): Task<Result<boolean, GitError>> {
+  io(file::make_folder(place(repo)).await)?
+  let id = match from { Option::Some(id) => id, Option::None => repo.hash.zero() }
+  io(file::write(place(repo) + "/head", "${id}\n").await)?
+  let text = settings_of(order)
+  if text != "" { io(file::write(place(repo) + "/opts", text).await)? }
+  note_place(repo, from).await?
+}
+
+// Notes the commit that we're on now. If it's another one when it's to be taken back, someone has done more since.
+pub f note_place(repo: Repo, now: Option<Oid>): Task<Result<boolean, GitError>> {
+  if is_there(repo).await {
+    let text = match now { Option::Some(id) => "${id}\n", Option::None => "" }
+    io(file::write(place(repo) + "/abort-safety", text).await)?
+  }
+  true
+}
+
+f settings_of(order: Order): string {
+  let on = f(name: string, is_on: boolean) = if is_on { [(name, "true")] } else { [] }
+  let given = f(name: string, value: string) = if value == "" { [] } else { [(name, value)] }
+  let all = on("no-commit", !order.commits)
+    + (match order.edits {
+      Option::Some(edits) => given("edit", if edits { "true" } else { "false" }),
+      Option::None => [],
+    })
+    + on("allow-empty", order.may_be_empty)
+    + on("allow-empty-message", order.may_say_nothing)
+    + on("keep-redundant-commits", order.keeps_all)
+    + on("signoff", order.signs)
+    + on("record-origin", order.is_marked)
+    + on("allow-ff", order.goes_on)
+    + given("mainline", if order.which == 0 { "" } else { "${order.which}" })
+    + given("strategy", order.strategy)
+    + (for option in order.options { ("strategy-option", option) })
+    + given("default-msg-cleanup", order.cleanup)
+  if all.length() == 0 { "" } else { config::section_text("options", "", all) }
+}
+
+// How they were to be done.
+pub f order(repo: Repo, action: Action): Task<Result<Order, GitError>> {
+  let path = place(repo) + "/opts"
+  let kept = if file::exists(path).await {
+    config::in_file(path).await?
+  } else {
+    Config { all: [] }
+  }
+  let is_on = f(name: string) = kept.is_on("options.${name}", false)
+  let text = f(name: string) =
+    match kept.get("options.${name}") { Option::Some(value) => value, Option::None => "" }
+  Order {
+    action,
+    commits: !is_on("no-commit"),
+    edits: if text("edit") == "" { Option::None } else { Option::Some(is_on("edit")) },
+    may_be_empty: is_on("allow-empty"),
+    may_say_nothing: is_on("allow-empty-message"),
+    keeps_all: is_on("keep-redundant-commits"),
+    signs: is_on("signoff"),
+    is_marked: is_on("record-origin"),
+    goes_on: is_on("allow-ff"),
+    which: match config::number_in(text("mainline")) {
+      Option::Some(which) => which as i32,
+      Option::None => 0,
+    },
+    strategy: text("strategy"),
+    options: for one in kept.all where one.name == "options.strategy-option" {
+      match one.value { Option::Some(value) => value, Option::None => "" }
+    },
+    cleanup: text("default-msg-cleanup"),
+    is_told: text("default-msg-cleanup") != "",
+  }
+}
+
+// What's left to do. The first is the one that's being done.
+pub f keep(repo: Repo, steps: [Step]): Task<Result<boolean, GitError>> {
+  let lines = for step in steps |b""| |all|
+    all + "${step.action.word()} ${step.name} ".to_bytes() + step.words + b"\n"
+  io(file::write_bytes(place(repo) + "/todo", lines).await)?
+  true
+}
+
+pub f left(repo: Repo): Task<Result<[Step], GitError>> {
+  let todo = io(file::read_bytes(place(repo) + "/todo").await)?
+  let is_line = f(line: bytes) = text::trimmed(line).length() > 0 && !line.starts_with(b"#")
+  for line in text::lines(todo) where is_line(line) {
+    let space = text::find(line, 32u8, 0)
+    let rest = line.slice(if space < 0 { line.length() } else { space + 1 })
+    let end = text::find(rest, 32u8, 0)
+    let end = if end < 0 { rest.length() } else { end }
+    Step {
+      action: match line.slice(0, if space < 0 { line.length() } else { space }).to_text_lossy() {
+        "pick" | "p" => Action::Pick,
+        "revert" => Action::Revert,
+        _ => Result::Err(GitError::Damaged {
+          what: "sequencer/todo",
+          why: "a line isn't one it knows: ${line.to_text_lossy()}",
+        })?,
+      },
+      name: rest.slice(0, end).to_text_lossy(),
+      words: rest.slice(if end < rest.length() { end + 1 } else { end }),
+    }
+  }
+}
+
+pub f commit_of(repo: Repo, step: Step): Task<Result<Oid, GitError>> =
+  revision::resolve_commit(repo, step.name).await?
+
+// Where it all began, or `None` if there wasn't a commit yet.
+pub f start(repo: Repo): Task<Result<Option<Oid>, GitError>> {
+  let data = io(file::read_bytes(place(repo) + "/head").await)?
+  match Oid::read(text::trimmed(data), repo.hash) {
+    Option::Some(id) => if id == repo.hash.zero() { Option::None } else { Option::Some(id) },
+    Option::None => {
+      fail(GitError::Invalid {
+        why: "stored pre-cherry-pick HEAD file '${place(repo)}/head' is corrupt",
+      })?
+      Option::None
+    },
+  }
+}
+
+// Whether we're still on the commit that it got to.
+pub f is_in_place(repo: Repo): Task<Result<boolean, GitError>> {
+  let safe = match io_if_there(file::read_bytes(place(repo) + "/abort-safety").await)? {
+    Option::Some(data) => Oid::read(text::trimmed(data), repo.hash),
+    Option::None => Option::None,
+  }
+  head::find(repo).await?.commit == safe
+}
+
+pub f forget(repo: Repo): Task<Result<boolean, GitError>> {
+  if is_there(repo).await { io(file::remove_all(place(repo)).await)? }
+  true
+}

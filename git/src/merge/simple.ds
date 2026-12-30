@@ -1,0 +1,256 @@
+// Merging more than two branches at once, one after another. It's done as git does: moved files aren't looked for, and
+// only the last one may have conflicts.
+use root::src::checkout
+use root::src::diff
+use root::src::error::{ GitError }
+use root::src::index
+use root::src::index::{ Entry }
+use root::src::merge
+use root::src::merge::texts
+use root::src::merge::texts::{ Names }
+use root::src::merge::trees::{ Merged }
+use root::src::object
+use root::src::object::{ Kind }
+use root::src::oid::{ Oid }
+use root::src::repository::{ Repo }
+use root::src::tree
+
+// A commit to merge, and what it's called.
+pub struct Part { commit: Oid, name: string }
+
+pub struct Line { text: string, is_error: boolean = false }
+
+// `merged` is `None` if it can't be done.
+pub struct Done { merged: Option<Merged>, lines: [Line] }
+
+struct State {
+  tree: Oid,
+  commits: [Oid], // that are merged so far
+  is_on: boolean, // whether it only went on until now
+  failed: boolean, // whether the last one had conflicts
+  stopped: boolean,
+  conflicts: [Entry],
+  lines: [Line],
+}
+
+pub f several(repo: Repo, head: Oid, parts: [Part]): Task<Result<Done, GitError>> {
+  let start = State {
+    tree: checkout::tree_of(repo, head).await?,
+    commits: [head],
+    is_on: true,
+    failed: false,
+    stopped: false,
+    conflicts: [],
+    lines: [],
+  }
+  let end = for { commit, name } in parts where !end.stopped |start| |end| {
+    let say = f(text: string): [Line] = end.lines.push(Line { text })
+    let bases = merge::bases(repo, end.commits, commit).await?
+    if end.failed {
+      let lines = say("Automated merge did not work.")
+      State {
+        ...end,
+        stopped: true,
+        lines: lines.push(Line { text: "Should not be doing an octopus." }),
+      }
+    } else if bases.length() == 0 {
+      let line = Line { text: "Unable to find common commit with ${name}", is_error: true }
+      State { ...end, stopped: true, lines: end.lines.push(line) }
+    } else if bases.contains(commit) {
+      State { ...end, lines: say("Already up to date with ${name}") }
+    } else if end.is_on && bases == end.commits {
+      State {
+        ...end,
+        tree: checkout::tree_of(repo, commit).await?,
+        commits: [commit],
+        lines: say("Fast-forwarding to: ${name}"),
+      }
+    } else {
+      let from = for id in bases.reverse() { checkout::tree_of(repo, id).await? }
+      let theirs = checkout::tree_of(repo, commit).await?
+      let next = step(repo, from, end.tree, theirs).await?
+      State {
+        ...end,
+        tree: next.tree,
+        commits: end.commits.push(commit),
+        is_on: false,
+        failed: next.conflicts.length() > 0,
+        stopped: next.is_odd,
+        conflicts: next.conflicts,
+        lines: say("Trying simple merge with ${name}") + next.lines,
+      }
+    }
+  }
+  Done {
+    merged: if end.stopped {
+      Option::None
+    } else {
+      Option::Some(Merged {
+        tree: end.tree,
+        is_clean: !end.failed,
+        conflicts: end.conflicts,
+        said: [],
+        submodules: [],
+      })
+    },
+    lines: end.lines,
+  }
+}
+
+// `is_odd` is for what has a file where there's a folder.
+struct Step { tree: Oid, conflicts: [Entry], lines: [Line], is_odd: boolean }
+
+f step(repo: Repo, bases: [Oid], ours: Oid, theirs: Oid): Task<Result<Step, GitError>> {
+  let nothing: Option<Entry> = Option::None
+  let version = f(tree: Oid, path: bytes): Task<Result<Option<Entry>, GitError>> =
+    match tree::at(repo.store, tree, path).await? {
+      Option::Some(found) => if found.is_folder() {
+        nothing
+      } else {
+        Option::Some(Entry { path, mode: found.mode, id: found.id })
+      },
+      Option::None => nothing,
+    }
+  let is_same = f(one: Option<Entry>, other: Option<Entry>): boolean = match (one, other) {
+    (Option::Some(one), Option::Some(other)) => one.mode == other.mode && one.id == other.id,
+    (Option::None, Option::None) => true,
+    _ => false,
+  }
+  let none: Map<bytes, [Entry]> = [:]
+  let start = { changes: none, conflicts: [], lines: [], tries: false, failed: false }
+  let done = for pair in diff::trees(
+    repo.store,
+    Option::Some(ours),
+    Option::Some(theirs),
+  ).await? |start| |s| {
+    let path = if pair.new.path.length() > 0 { pair.new.path } else { pair.old.path }
+    let (own, other) = (version(ours, path).await?, version(theirs, path).await?)
+    let before = for base in bases { version(base, path).await? }
+    let as_ours = before.any(f(one) = is_same(one, own))
+    let as_theirs = before.any(f(one) = is_same(one, other))
+    let all = f(one: Option<Entry>): [Entry] =
+      match one { Option::Some(entry) => [entry], Option::None => [] }
+    if as_ours && !as_theirs || other is Option::None && as_ours || is_same(own, other) {
+      { ...s, changes: s.changes.set(path, all(other)) }
+    } else if as_theirs {
+      // (If it's gone here, and was there before, it stays gone.)
+      s
+    } else {
+      let base = match before.find(f(one) = one is Option::Some) {
+        Option::Some(found) => found,
+        Option::None => nothing,
+      }
+      let one = file(repo, path, base, own, other).await?
+      let sides = [(base, 1), (own, 2), (other, 3)]
+      let stages = (for (side, stage) in sides {
+        for entry in all(side) { Entry { ...entry, stage } }
+      }).flatten()
+      {
+        changes: s.changes.set(path, all(one.entry)),
+        conflicts: if one.is_clean { s.conflicts } else { s.conflicts + stages },
+        lines: s.lines + one.lines,
+        tries: true,
+        failed: s.failed || !one.is_clean,
+      }
+    }
+  }
+  let before = tree::entries(repo.store, ours).await?
+  let after = (index::Index { ...index::EMPTY, entries: before }).with(done.changes)
+  let kept = for entry in before where !done.changes.has(entry.path) { entry.path }
+  let first = if done.tries {
+    [Line { text: "Simple merge did not work, trying automatic merge." }]
+  } else {
+    []
+  }
+  let last =
+    if done.failed { [Line { text: "fatal: merge program failed", is_error: true }] } else { [] }
+  Step {
+    tree: tree::write(repo.store, after.entries).await?,
+    conflicts: done.conflicts,
+    lines: first + done.lines + last,
+    is_odd: kept.any(f(path) = after.get(path) is Option::None),
+  }
+}
+
+struct File { entry: Option<Entry>, is_clean: boolean, lines: [Line] }
+
+// One that both sides changed, or that one did and the other took away.
+f file(
+  repo: Repo,
+  path: bytes,
+  base: Option<Entry>,
+  ours: Option<Entry>,
+  theirs: Option<Entry>,
+): Task<Result<File, GitError>> {
+  let name = path.to_text_lossy()
+  let error = f(why: string) = Line { text: "ERROR: ${why}", is_error: true }
+  match (ours, theirs) {
+    (Option::Some(own), Option::Some(other)) => {
+      let either = f(mode: i32): boolean = own.mode == mode || other.mode == mode
+      let odd = if either(object::LINK) {
+        "Not merging symbolic link changes."
+      } else if either(object::SUBMODULE) {
+        "Not merging conflicting submodule changes."
+      } else {
+        ""
+      }
+      if odd != "" {
+        File { entry: ours, is_clean: false, lines: [error("${name}: ${odd}")] }
+      } else {
+        let first = match base {
+          Option::Some(_) => "Auto-merging ${name}",
+          Option::None => "Added ${name} in both, but differently.",
+        }
+        let read = f(entry: Entry): Task<Result<bytes, GitError>> =
+          repo.store.read_kind(entry.id, Kind::Blob).await?
+        let old = match base { Option::Some(entry) => read(entry).await?, Option::None => b"" }
+        let (one, two) = (read(own).await?, read(other).await?)
+        let is_binary = [old, one, two].any(texts::is_binary)
+        let look = texts::Look {
+          style: texts::style_of(repo.config)?,
+          names: Names { ours: b"ours", base: b"base", theirs: b"theirs" },
+          joins_empty: true,
+        }
+        let merged = if is_binary {
+          texts::Merged { text: one, conflicts: 1 }
+        } else {
+          texts::merge(old, one, two, look)
+        }
+        let is_clash = merged.conflicts > 0 || base is Option::None
+        let modes = f(entry: Entry) = object::octal(entry.mode)
+        let before = match base { Option::Some(entry) => modes(entry), Option::None => "" }
+        let why = (if is_clash { ["content conflict"] } else { [] }) + (if own.mode != other.mode {
+          ["permissions conflict: ${before}->${modes(own)},${modes(other)}"]
+        } else {
+          []
+        })
+        let id = repo.store.write(Kind::Blob, merged.text).await?
+        File {
+          entry: Option::Some(Entry { ...own, id }),
+          is_clean: why.length() == 0,
+          lines: [Line { text: first }]
+            + (if is_binary {
+              [Line { text: "error: Cannot merge binary files: ${name}", is_error: true }]
+            } else {
+              []
+            })
+            + (if why.length() == 0 { [] } else { [error("${why.join(", ")} in ${name}")] }),
+        }
+      }
+    },
+    _ => {
+      let id = f(entry: Option<Entry>) =
+        match entry { Option::Some(entry) => "${entry.id}", Option::None => "" }
+      let (before, now) = (id(base), id(ours) + id(theirs))
+      let lines = if before == now {
+        [
+          error("File ${name} deleted on one branch but had its"),
+          error("permissions changed on the other."),
+        ]
+      } else {
+        [error("${name}: Not handling case ${before} -> ${id(ours)} -> ${id(theirs)}")]
+      }
+      File { entry: ours, is_clean: false, lines }
+    },
+  }
+}

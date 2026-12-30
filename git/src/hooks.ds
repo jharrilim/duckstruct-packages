@@ -17,6 +17,26 @@ impl Outcome {
   f status(self): i32 = match self { Outcome::Failed { status } => status, _ => 0 }
 }
 
+// Where they're run.
+f folder_of(repo: Repo): string =
+  match repo.work_tree { Option::Some(top) => top, Option::None => repo.folder }
+
+f path_of(repo: Repo, name: string): Result<string, GitError> {
+  let place = match repo.config.get_path("core.hookspath") {
+    Option::Some(path) => if path.starts_with("/") { path } else { "${folder_of(repo)}/${path}" },
+    Option::None => "${repo.folder}/hooks",
+  }
+  Result::Ok("${place}/${name}")
+}
+
+// Whether there's a hook `name` that would be run.
+pub f is_there(repo: Repo, name: string): Task<Result<boolean, GitError>> =
+  match io_if_there(file::info(path_of(repo, name)?).await)? {
+    Option::None => false,
+    Option::Some(info) =>
+      info.kind is FileKind::File && info.mode.chars().any(f(digit) = "1357".contains(digit)),
+  }
+
 // Runs the hook `name`, such as `pre-commit`, at the top of the working tree. What it prints goes to stderr. `env` is for it
 // besides our own environment, and `input` is for it to read.
 pub f run(
@@ -26,12 +46,8 @@ pub f run(
   env: Map<string, string> = [:],
   input: bytes = b"",
 ): Task<Result<Outcome, GitError>> {
-  let folder = match repo.work_tree { Option::Some(top) => top, Option::None => repo.folder }
-  let place = match repo.config.get_path("core.hookspath") {
-    Option::Some(path) => if path.starts_with("/") { path } else { "${folder}/${path}" },
-    Option::None => "${repo.folder}/hooks",
-  }
-  let path = "${place}/${name}"
+  let folder = folder_of(repo)
+  let path = path_of(repo, name)?
   match io_if_there(file::info(path).await)? {
     Option::None => Outcome::None,
     Option::Some(info) => if !(info.kind is FileKind::File) {

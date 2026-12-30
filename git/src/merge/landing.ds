@@ -1,0 +1,86 @@
+// Having the index and the working tree go on to what came of a merge, with its conflicts, and what's kept of a merge that
+// isn't a commit yet.
+use root::src::checkout
+use root::src::checkout::{ Loss, Outcome }
+use root::src::diff
+use root::src::error::{ GitError, io, io_if_there }
+use root::src::head
+use file
+use root::src::index::{ Entry, Index }
+use root::src::merge::trees::{ Merged }
+use root::src::oid::{ Oid }
+use root::src::repository::{ Repo }
+use root::src::worktree
+
+// The files that are staged, next to the tree `from`. Nothing can be merged into an index that has any.
+pub f staged(repo: Repo, from: Option<Oid>, index: Index): Task<Result<[bytes], GitError>> =
+  for pair in diff::staged(repo, from, index).await? {
+    if pair.new.path.length() > 0 { pair.new.path } else { pair.old.path }
+  }
+
+// Has them go from the tree `from`, which the index has to be at, to `merged`. If something is in the way, that's in
+// `refused`, and nothing is done.
+pub f land(
+  repo: Repo,
+  top: string,
+  from: Option<Oid>,
+  merged: Merged,
+): Task<Result<Outcome, GitError>> =
+  worktree::change(repo, top, f(index: Index): Task<Result<(Index, Outcome), GitError>> {
+    let (after, outcome) = checkout::step(repo, top, index, from, merged.tree, Loss::None).await?
+    if outcome.refused != checkout::NOTHING {
+      (index, outcome)
+    } else {
+      io(file::write(repo.folder + "/AUTO_MERGE", "${merged.tree}\n").await)?
+      (with_conflicts(after, merged.conflicts), outcome)
+    }
+  }).await?
+
+pub f with_conflicts(index: Index, conflicts: [Entry]): Index = if conflicts.length() == 0 {
+  index
+} else {
+  let none: Map<bytes, [Entry]> = [:]
+  index.with(
+    for entry in conflicts |none| |all| all.set(entry.path, all.get_or(entry.path, []).push(entry)),
+  )
+}
+
+// Notes that `heads` are being merged, for the next commit to be the merge. `never_on` is whether it's to be one even if
+// it needn't be.
+pub f note(
+  repo: Repo,
+  heads: [Oid],
+  message: bytes,
+  never_on: boolean,
+): Task<Result<boolean, GitError>> {
+  let ids = for id in heads |""| |all| all + "${id}\n"
+  let keep = f(name: string, data: bytes): Task<Result<boolean, GitError>> {
+    io(file::write_bytes("${repo.folder}/${name}", data).await)?
+    true
+  }
+  keep("MERGE_HEAD", ids.to_bytes()).await?
+  keep("MERGE_MSG", message).await?
+  keep("MERGE_MODE", if never_on { b"no-ff" } else { b"" }).await?
+}
+
+// Forgets that there's a merge under way. The index and the files stay as they are. It gives whether there were changes
+// that it had put aside, which are in the stash then.
+pub f forget(repo: Repo): Task<Result<boolean, GitError>> {
+  for name in ["MERGE_HEAD", "MERGE_RR", "MERGE_MSG", "MERGE_MODE", "AUTO_MERGE"] {
+    io_if_there(file::remove("${repo.folder}/${name}").await)?
+  }
+  match head::put_aside(repo).await? {
+    Option::Some(id) => {
+      head::set_aside(repo, id, "autostash").await?
+      io(file::remove(repo.folder + "/MERGE_AUTOSTASH").await)?
+      true
+    },
+    Option::None => false,
+  }
+}
+
+// The files with conflicts, as they're listed below the message of a commit that has to wait for them.
+pub f listed(conflicts: [bytes], comment: string): bytes {
+  let mark = comment.to_bytes()
+  mark + b" Conflicts:\n" + (for path in conflicts |b""| |all| all + mark + b"\t" + path + b"\n")
+}

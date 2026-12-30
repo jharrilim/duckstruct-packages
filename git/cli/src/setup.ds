@@ -3,6 +3,7 @@
 use git::config
 use git::config::{ Config }
 use git::error::{ GitError, io }
+use git::object::{ Person }
 use git::repository
 use git::repository::{ Repo }
 use os
@@ -12,6 +13,9 @@ pub struct Setup {
   work_tree: string = "",
   index: string = "",
   settings: Config = Config { all: [] },
+  acts: string = "", // the command that a commit is made for, for the log to say, if that isn't `commit`
+  author: Option<Person> = Option::None, // who that commit is by, if it isn't by whoever makes it
+  dates: boolean = false, // whether its other date is to be the author's, too
   only_needed: boolean = false, // not to write what isn't asked for, such as an index that's only fresher
 }
 

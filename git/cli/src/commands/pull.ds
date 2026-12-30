@@ -267,7 +267,7 @@ f went(
     }
     // (Even if there's nothing new, but not if it's for a rebase.)
     if way != Way::Apart && (way == Way::On || !how.rebases || how.only_on || old == to) {
-      reset::remember(repo, now, why + ": updating ORIG_HEAD").await?
+      reset::remember(repo, now, "updating ORIG_HEAD").await?
     }
     match way {
       Way::Same => {

@@ -16,6 +16,7 @@ use git::repository::{ Repo }
 use git::revision
 use git::tree
 use os
+use root::src::aside
 use root::src::commands::branch::{ new, told }
 use root::src::out
 use root::src::out::{ Out }
@@ -174,7 +175,6 @@ pub f go(
         },
       },
     }
-    head::can_end(repo).await?
     // (Without going anywhere, a new branch has no need of the files.)
     let done = if way.stays && !is_empty && to is Option::None {
       Option::None
@@ -255,8 +255,11 @@ f arrived(
   let is_there = match made { Option::Some(made) => made.was_there, Option::None => false }
   if !way.quiet {
     if moves { say_where_to(repo, from, to, way, is_there).await? }
-    for what in ended { os::eprint("warning: cancelling a ${what} in progress") }
+    for what in ended where what != "autostash" {
+      os::eprint("warning: cancelling a ${what} in progress")
+    }
   }
+  if ended.contains("autostash") { aside::kept(f(line) { os::eprint(line) }) }
   let ref = if way.quiet || way.begins {
     ""
   } else if to.branch != "" {

@@ -1,0 +1,929 @@
+// Merging other branches into the one we're on: going on to where they are if that's all there is to it, and otherwise
+// making a commit of what both sides did, or leaving the conflicts for someone to solve.
+use file
+use flags::{ FlagError, Flags, Parsed }
+use git::checkout
+use git::commit::{ New, encoding_of, kept_tags, write }
+use git::config
+use git::diff
+use git::diff::{ Source }
+use git::error::{ GitError, io, io_if_there }
+use git::forward
+use git::head
+use git::head::{ Head }
+use git::hooks
+use git::index
+use git::merge
+use git::merge::landing
+use git::merge::simple
+use git::merge::trees::{ Merged }
+use git::merge::wording
+use git::merge::wording::{ Part }
+use git::message
+use git::message::{ Cleanup }
+use git::object
+use git::object::{ Commit, Kind }
+use git::oid::{ Oid }
+use git::person
+use git::person::{ Role }
+use git::repository::{ Repo }
+use git::reset
+use git::revision
+use git::text
+use git::tree
+use git::walk
+use os
+use root::src::args
+use root::src::args::{ Usage, loudness }
+use root::src::aside
+use root::src::commands::commit
+use root::src::commands::log
+use root::src::commands::reset::{ run as take_back }
+use root::src::diffs
+use root::src::editor
+use root::src::going
+use root::src::merged
+use root::src::out
+use root::src::out::{ Out }
+use root::src::paths
+use root::src::setup::{ Setup }
+
+// Those that `pull` takes, too.
+pub f with_flags(flags: Flags): Flags = flags
+  .switch(
+    "ff",
+    "",
+    "Go on to where the other branch is, if that's all there is to it (the default)",
+  )
+  .switch("no-ff", "", "Make a commit even then")
+  .switch("ff-only", "", "Only go on: it's an error if the two have gone apart")
+  .switch("commit", "", "Commit the merge (the default)")
+  .switch("no-commit", "", "Stop before that")
+  .switch("edit", "e", "Change the message in your editor")
+  .switch("no-edit", "", "Don't")
+  .switch("squash", "", "Do all they did to the files, but have the next commit be a plain one")
+  .switch("no-squash", "", "Don't")
+  .switch("stat", "", "Show how much changed in each file (the default)")
+  .switch("summary", "", "The same")
+  .switch("no-stat", "n", "Don't")
+  .switch("no-summary", "", "Don't")
+  .optional(
+    "log",
+    "",
+    "",
+    "20",
+    "Have the subjects of the commits in the message, or so many of them",
+  )
+  .switch("no-log", "", "Don't")
+  .switch("signoff", "", "Add a `Signed-off-by` with your name")
+  .switch("no-signoff", "", "Don't")
+  .many("strategy", "s", "How to merge: ort, ours, or octopus for more than one branch")
+  .many(
+    "strategy-option",
+    "X",
+    "How ort is to: ours, theirs, no-renames, find-renames=50%, ignore-space-change, and so on",
+  )
+  .option(
+    "cleanup",
+    "",
+    "",
+    "What to take out of the message: strip, whitespace, verbatim, scissors or default",
+  )
+  .switch("verify", "", "Run the hooks `pre-merge-commit` and `commit-msg` (the default)")
+  .switch("no-verify", "", "Don't")
+  .switch("allow-unrelated-histories", "", "Even if they have nothing in common")
+  .switch("autostash", "", "Put what's been changed aside before it, and bring it back after")
+  .switch("no-autostash", "", "Don't")
+  .switch("no-gpg-sign", "", "Don't sign it, which it can't")
+
+pub f flags(): Flags =
+  with_flags(Flags::new("dgit merge", "Merges other branches into the one you're on."))
+    .many("message", "m", "A paragraph of its message")
+    .option("file", "F", "", "A file to read the message from")
+    .option("into-name", "", "", "What to call the branch in the message")
+    .switch("abort", "", "Go back to before a merge that has conflicts")
+    .switch("continue", "", "Commit one, once they're solved")
+    .switch("quit", "", "Forget that there's one, and leave the files as they are")
+    .switch("quiet", "q", "Say less")
+    .switch("verbose", "v", "Say more")
+    .positional("commits", "The branches to merge. Without any, it's the one that this one follows")
+
+pub f run(
+  setup: Setup,
+  args: [string],
+): Task<Result<i32, GitError | FlagError | ProcessError | Usage>> {
+  let (status, out) = done(setup, args, f(line: string) { os::eprint(line) }).await?
+  out.flush()?
+  status
+}
+
+f bad<T>(why: string): Result<T, GitError> = Result::Err(GitError::Invalid { why })
+
+enum Forward { May, Must, Never }
+
+struct How {
+  forward: Forward,
+  commits: boolean,
+  squashes: boolean,
+  is_edited: boolean,
+  cleanup: Cleanup,
+  cuts: boolean, // whether an editor would show the message above a line that cuts it off
+  signs: boolean,
+  checks: boolean, // whether hooks may stop it
+  quiet: boolean,
+  shows: boolean, // how much changed
+  most: i32, // how many subjects to have in the message
+  strategy: string,
+  options: [string],
+  unrelated: boolean,
+  aside: boolean, // whether to put changes aside while it's done
+  has_message: boolean,
+  why: string, // for the log
+}
+
+// Whether a merge is under way.
+f is_merging(repo: Repo): Task<boolean> = file::exists(repo.folder + "/MERGE_HEAD").await
+
+// It gives the status to end with, and what to print. Lines for stderr go to `say`. `why` is for the logs, for what merges
+// as a part of something else.
+pub f done(
+  setup: Setup,
+  args: [string],
+  say: f(string),
+  out: Out = out::NOTHING,
+  why: string = "",
+): Task<Result<(i32, Out), GitError | FlagError | ProcessError | Usage>> {
+  let given = flags().parse(args)?
+  let repo = setup.open().await?
+  let top = paths::top(repo)?
+  let ending = for name in ["abort", "quit", "continue"] where given.on(name) { name }
+  if ending.length() > 0 {
+    let name = ending[0]
+    if args.length() != 1 {
+      Result::Err(Usage { why: "--${name} expects no arguments" })?
+    }
+    if name != "quit" && !is_merging(repo).await {
+      bad(if name == "abort" {
+        "There is no merge to abort (MERGE_HEAD missing)."
+      } else {
+        "There is no merge in progress (MERGE_HEAD missing)."
+      })?
+    }
+    match name {
+      "abort" => {
+        let put = head::put_aside(repo).await?
+        if put is Option::Some { io(file::remove(repo.folder + "/MERGE_AUTOSTASH").await)? }
+        let status = take_back(setup, ["--merge"]).await?
+        match put {
+          Option::Some(id) => aside::bring_back(repo, top, id, say).await?,
+          Option::None => true,
+        }
+        (status, out)
+      },
+      "quit" => {
+        if landing::forget(repo).await? { aside::kept(say) }
+        (0, out)
+      },
+      _ => (commit::run(setup, []).await?, out),
+    }
+  } else {
+    let head = head::find(repo).await?
+    let own = match head.branch.strip_prefix("refs/heads/") {
+      Option::Some(name) => match repo.config.get("branch.${name}.mergeoptions") {
+        Option::Some(options) => options.split(" "),
+        Option::None => [],
+      },
+      Option::None => [],
+    }
+    let args = (for arg in own where arg != "" { arg }) + args
+    let given = flags().parse(args)?
+    if index::open(repo.index, repo.hash).await?.conflicts().length() > 0 {
+      merged::say_unsolved(repo, "Merging", say)?
+    }
+    let hints = repo.config.is_on("advice.resolveconflict", true)
+    for (name, what) in [("MERGE_HEAD", "merge"), ("CHERRY_PICK_HEAD", "cherry-pick")] {
+      if file::exists("${repo.folder}/${name}").await {
+        let hint = if hints { "\nPlease, commit your changes before you merge." } else { "" }
+        bad("You have not concluded your ${what} (${name} exists).${hint}")?
+      }
+    }
+    let how = how_in(repo, given, args, why)?
+    let known = ["", "ort", "recursive", "ours", "octopus", "resolve", "subtree"]
+    let names = if given.rest().length() > 0 { given.rest() } else { [followed(repo, head)?] }
+    let names = if names == ["-"] { ["@{-1}"] } else { names }
+    let parts = if known.contains(how.strategy) {
+      parts_of(repo, names, say).await?
+    } else {
+      say("Could not find merge strategy '${how.strategy}'.")
+      say("Available strategies are: octopus ours recursive resolve subtree.")
+      Option::None
+    }
+    match parts {
+      Option::None => (1, out),
+      Option::Some(parts) =>
+        begin(setup, repo, top, given, head, names, parts, how, say, out).await?,
+    }
+  }
+}
+
+// What the branch we're on follows.
+f followed(repo: Repo, head: Head): Result<string, GitError> {
+  if !repo.config.is_on("merge.defaulttoupstream", true) {
+    bad("No commit specified and merge.defaultToUpstream not set.")?
+  }
+  let branch = match head.branch.strip_prefix("refs/heads/") {
+    Option::Some(name) => name,
+    Option::None => bad("No current branch.")?,
+  }
+  let setting = f(name: string) = repo.config.get("branch.${branch}.${name}")
+  if setting("remote") is Option::None { bad("No remote for the current branch.")? }
+  if setting("merge") is Option::None {
+    bad("No default upstream defined for the current branch.")?
+  }
+  match revision::upstream(repo, branch) {
+    Option::Some(name) => name,
+    Option::None => {
+      let text = f(value: Option<string>) =
+        match value { Option::Some(text) => text, Option::None => "" }
+      bad("No remote-tracking branch for ${text(setting("merge"))} from ${text(setting("remote"))}")?
+    },
+  }
+}
+
+// The last of `names` that's in `args`, or else what the setting says.
+f last_of(args: [string], names: [string], otherwise: string): string = for arg in args.take_while(
+  f(arg) = arg != "--",
+) |otherwise| |last| if names.contains(arg) { arg.slice(2) } else { last }
+
+f how_in(repo: Repo, given: Parsed, args: [string], why: string): Result<How, GitError> {
+  let usual = match repo.config.get("merge.ff") {
+    Option::Some(value) => if value == "only" {
+      "ff-only"
+    } else if config::is_true(value) {
+      "ff"
+    } else {
+      "no-ff"
+    },
+    Option::None => "ff",
+  }
+  let forward = last_of(args, ["--ff", "--no-ff", "--ff-only"], usual)
+  let either = f(name: string, usual: boolean): boolean = if given.on("no-" + name) {
+    given.on(name) && args::is_last(args, name, "no-" + name)
+  } else {
+    given.on(name) || usual
+  }
+  let squashes = either("squash", false)
+  let commit = last_of(args, ["--commit", "--no-commit"], "")
+  if squashes {
+    let both = f(other: string) = bad("options '--squash' and '${other}' cannot be used together")
+    if forward == "no-ff" { both("--no-ff.")? }
+    if commit == "commit" { both("--commit.")? }
+  }
+  let has_message = given.all("message").length() > 0 || given.get("file") != ""
+  let edit = last_of(
+    for arg in args { if arg == "-e" { "--edit" } else { arg } },
+    ["--edit", "--no-edit"],
+    "",
+  )
+  let is_edited = if edit != "" {
+    edit == "edit"
+  } else if has_message {
+    false
+  } else {
+    match os::env("GIT_MERGE_AUTOEDIT") {
+      Option::Some(value) => config::is_true(value),
+      Option::None => os::is_tty() && os::stdout().is_tty(),
+    }
+  }
+  if repo.config.is_on("commit.gpgsign", false) && !given.on("no-gpg-sign") {
+    Result::Err(GitError::Unsupported {
+      what: "signing commits (`commit.gpgSign`; `--no-gpg-sign` makes one without)",
+    })?
+  }
+  if repo.config.is_on("merge.verifysignatures", false) {
+    Result::Err(GitError::Unsupported { what: "checking signatures (`merge.verifySignatures`)" })?
+  }
+  let quiet = loudness(given, args) < 0
+  let log = last_of(
+    for arg in args { if arg.starts_with("--log=") { "--log" } else { arg } },
+    ["--log", "--no-log"],
+    "",
+  )
+  let logged = if log == "log" {
+    given.get("log")
+  } else if log == "no-log" {
+    "0"
+  } else {
+    match repo.config.get("merge.log") { Option::Some(value) => value, Option::None => "0" }
+  }
+  let strategies = given.all("strategy")
+  if strategies.length() > 1 {
+    Result::Err(GitError::Unsupported { what: "trying one strategy after another" })?
+  }
+  let mode = if given.get("cleanup") != "" {
+    given.get("cleanup")
+  } else {
+    match repo.config.get("commit.cleanup") {
+      Option::Some(mode) => mode,
+      Option::None => "default",
+    }
+  }
+  let shown = last_of(
+    for arg in args { if arg == "-n" { "--no-stat" } else { arg } },
+    ["--stat", "--no-stat", "--summary", "--no-summary"],
+    "",
+  )
+  How {
+    forward: match forward {
+      "no-ff" => Forward::Never,
+      "ff-only" => Forward::Must,
+      _ => Forward::May,
+    },
+    commits: !squashes && commit != "no-commit",
+    squashes,
+    is_edited,
+    cleanup: match mode {
+      "default" => if is_edited { Cleanup::Strip } else { Cleanup::Whitespace },
+      "verbatim" => Cleanup::Verbatim,
+      "whitespace" => Cleanup::Whitespace,
+      "strip" => Cleanup::Strip,
+      "scissors" => if is_edited { Cleanup::Scissors } else { Cleanup::Whitespace },
+      _ => bad("Invalid cleanup mode ${mode}")?,
+    },
+    cuts: mode == "scissors",
+    signs: either("signoff", false),
+    checks: !given.on("no-verify") || args::is_last(args, "verify", "no-verify"),
+    quiet,
+    shows: !quiet && (if shown == "" {
+      repo.config.is_on("merge.stat", repo.config.is_on("merge.diffstat", true))
+    } else {
+      !shown.starts_with("no-")
+    }),
+    most: match logged.to_number() {
+      Option::Some(count) => count as i32,
+      Option::None => if config::is_true(logged) { 20 } else { 0 },
+    },
+    strategy: if strategies.length() == 0 { "" } else { strategies[0] },
+    options: given.all("strategy-option"),
+    unrelated: given.on("allow-unrelated-histories"),
+    aside: either("autostash", repo.config.is_on("merge.autostash", false)),
+    has_message,
+    why: if why == "" {
+      match os::env("GIT_REFLOG_ACTION") { Option::Some(own) => own, Option::None => "" }
+    } else {
+      why
+    },
+  }
+}
+
+// Something to merge: the commit, what's to be in MERGE_HEAD, which may be a tag, and what it's called.
+struct Theirs { commit: Oid, id: Oid, name: string, part: Part }
+
+// What `names` lead to, or `None` if one leads to nothing, which was said then.
+f parts_of(
+  repo: Repo,
+  names: [string],
+  say: f(string),
+): Task<Result<Option<[Theirs]>, GitError>> = if names == ["FETCH_HEAD"] {
+  let path = repo.folder + "/FETCH_HEAD"
+  let data = match io_if_there(file::read_bytes(path).await)? {
+    Option::Some(data) => data,
+    Option::None => bad("could not open '.git/FETCH_HEAD' for reading: No such file or directory")?,
+  }
+  let lines = for line in text::lines(data) { line.split(b"\t") }
+  Option::Some(for parts in lines where parts.length() > 2 && parts[1].length() == 0 {
+    let text = parts[0].to_text_lossy()
+    let id = match Oid::parse(text, repo.hash) {
+      Option::Some(id) => id,
+      Option::None => bad("not something we can merge in .git/FETCH_HEAD: ${text}")?,
+    }
+    match revision::peel(repo.store, id, Option::Some(Kind::Commit)).await? {
+      Option::Some(commit) => Theirs { commit, id, name: text, part: Part { id, said: parts[2] } },
+      Option::None => bad("not something we can merge in .git/FETCH_HEAD: ${text}")?,
+    }
+  })
+} else {
+  let none: [Theirs] = []
+  let start = Option::Some(none)
+  for name in names |start| |all| match all {
+    Option::None => all,
+    Option::Some(found) => {
+      let id = revision::find(repo, name).await?
+      let commit = match id {
+        Option::Some(id) => revision::peel(repo.store, id, Option::Some(Kind::Commit)).await?,
+        Option::None => Option::None,
+      }
+      match (id, commit) {
+        (Option::Some(id), Option::Some(commit)) => Option::Some(found.push(Theirs {
+          commit,
+          id,
+          name,
+          part: wording::part(repo, name, id).await?,
+        })),
+        _ => {
+          say("merge: ${name} - not something we can merge")
+          Option::None
+        },
+      }
+    },
+  }
+}
+
+f begin(
+  setup: Setup,
+  repo: Repo,
+  top: string,
+  given: Parsed,
+  head: Head,
+  names: [string],
+  all: [Theirs],
+  how: How,
+  say: f(string),
+  out: Out,
+): Task<Result<(i32, Out), GitError | FlagError | ProcessError | Usage>> {
+  match head.commit {
+    Option::None => {
+      if how.squashes { bad("Squash commit into empty head not supported yet")? }
+      if how.forward is Forward::Never {
+        bad("Non-fast-forward commit does not make sense into an empty head")?
+      }
+      let commits = head::best(repo, for one in all { one.commit }).await?
+      if commits.length() == 0 { bad("${names[0]} - not something we can merge")? }
+      if commits.length() > 1 { bad("Can merge only exactly one commit into empty head")? }
+      let went = forward::files(repo, top, Option::None, commits[0]).await?
+      if went.refused != checkout::NOTHING {
+        say(going::in_the_way(went.refused, "merge", "merge").to_text_lossy())
+        (128, out)
+      } else {
+        head::advance(repo, head, commits[0], "initial pull").await?
+        (0, out)
+      }
+    },
+    Option::Some(ours) => {
+      // Those that another one leads to needn't be merged, and we may be led to ourselves.
+      let kept = head::best(repo, [ours] + for one in all { one.commit }).await?
+      let none: [Theirs] = []
+      let theirs = for one in all |none| |some| if one.commit == ours
+        || !kept.contains(one.commit)
+        || some.any(f(other) = other.commit == one.commit) {
+        some
+      } else {
+        some.push(one)
+      }
+      let job = Job {
+        setup,
+        repo,
+        top,
+        head,
+        ours,
+        theirs,
+        leads: !kept.contains(ours),
+        why: if how.why == "" {
+          "merge " + (for one in theirs { one.name }).join(" ")
+        } else {
+          how.why
+        },
+        how,
+        message: message_of(repo, given, head, ours, theirs, how).await?,
+      }
+      go(job, say, out).await?
+    },
+  }
+}
+
+struct Job {
+  setup: Setup,
+  repo: Repo,
+  top: string,
+  head: Head,
+  ours: Oid,
+  theirs: [Theirs],
+  leads: boolean, // whether what's merged has all that we have
+  why: string,
+  how: How,
+  message: bytes,
+}
+
+// The message that it begins with, which has no newline at the end.
+f message_of(
+  repo: Repo,
+  given: Parsed,
+  head: Head,
+  ours: Oid,
+  theirs: [Theirs],
+  how: How,
+): Task<Result<bytes, GitError>> {
+  let paragraphs = for text in given.all("message") |""| |all|
+    if all == "" { text } else { "${all}\n\n${text}" }
+  let path = given.get("file")
+  let from_file = if path == "" {
+    b""
+  } else {
+    match file::read_bytes(path).await {
+      Result::Ok(text) => text,
+      Result::Err(error) => bad("could not read file '${path}': ${error.message()}")?,
+    }
+  }
+  let own = if paragraphs != "" && from_file.length() > 0 {
+    paragraphs.to_bytes() + b"\n" + from_file
+  } else {
+    paragraphs.to_bytes() + from_file
+  }
+  let into = given.get("into-name")
+  let branch = if into != "" {
+    into
+  } else {
+    match head.branch.strip_prefix("refs/heads/") {
+      Option::Some(name) => name,
+      Option::None => "HEAD",
+    }
+  }
+  if theirs.length() == 0 || how.has_message && how.most == 0 {
+    own
+  } else {
+    let all = wording::words(repo, ours, for one in theirs { one.part }, wording::Look {
+      into: branch.to_bytes(),
+      own,
+      most: how.most,
+      names_people: how.is_edited,
+    }).await?
+    if all.length() > 0 { all.slice(0, all.length() - 1) } else { all }
+  }
+}
+
+f go(
+  job: Job,
+  say: f(string),
+  out: Out,
+): Task<Result<(i32, Out), GitError | FlagError | ProcessError | Usage>> {
+  let { repo, top, head, ours, theirs, how } = job
+  let one = theirs.length() == 1
+  let strategy =
+    if how.strategy != "" { how.strategy }
+    else if theirs.length() > 1 { "octopus" }
+    else { "ort" }
+  if ["resolve", "subtree"].contains(strategy) {
+    Result::Err(GitError::Unsupported { what: "the merge strategy `${strategy}`" })?
+  }
+  {
+    let never_on = how.forward is Forward::Never || strategy == "ours"
+    let bases = if one { merge::bases(repo, [ours], theirs[0].commit).await? } else { [] }
+    reset::remember(repo, head, "updating ORIG_HEAD").await?
+    if theirs.length() == 0 || one && bases == [theirs[0].commit] {
+      let words = if how.squashes {
+        "Already up to date. (nothing to squash)"
+      } else {
+        "Already up to date."
+      }
+      landing::forget(repo).await?
+      (0, if how.quiet { out } else { out.line(words)? })
+    } else if one && bases == [ours] && !never_on {
+      on(job, say, out).await?
+    } else {
+      let shared = if one {
+        bases
+      } else {
+        // (Git only asks this of the first of several.)
+        walk::merge_bases(revision::source_of(repo), ours, for one in theirs { one.commit }).await?
+      }
+      if shared.length() == 0 && !how.unrelated { bad("refusing to merge unrelated histories")? }
+      if how.forward is Forward::Must && !never_on {
+        merged::say_apart(repo, say)
+        bad("Not possible to fast-forward, aborting.")?
+      }
+      let out = put_aside(job, out).await?
+      person::find(repo.config, Role::Committer)?
+      match result(job, strategy, bases, say, out).await? {
+        (Option::None, out) => {
+          say("Merge with strategy ${strategy} failed.")
+          aside::end_merge(repo, top, say).await?
+          (2, out)
+        },
+        (Option::Some(merged), out) => {
+          let job = Job {
+            ...job,
+            how: How { ...how, forward: if never_on { Forward::Never } else { how.forward } },
+          }
+          if merged.is_clean && how.commits {
+            commit_of(job, strategy, merged.tree, say, out).await?
+          } else {
+            wait(job, merged, say, out).await?
+          }
+        },
+      }
+    }
+  }
+}
+
+// Puts what's been changed aside, if that was asked for.
+f put_aside(job: Job, out: Out): Task<Result<Out, GitError | ProcessError>> = if job.how.aside {
+  aside::put(job.repo, job.top, job.head, job.repo.folder + "/MERGE_AUTOSTASH", out).await?
+} else {
+  out
+}
+
+// Has the branch go on to theirs, as it has all we have.
+f on(
+  job: Job,
+  say: f(string),
+  out: Out,
+): Task<Result<(i32, Out), GitError | FlagError | ProcessError | Usage>> {
+  let { repo, top, ours, how } = job
+  let to = job.theirs[0].commit
+  let short = f(id: Oid): Task<Result<string, GitError>> = repo.store.short(id, repo.digits).await?
+  let out = if how.quiet {
+    out
+  } else {
+    out.line("Updating ${short(ours).await?}..${short(to).await?}")?
+  }
+  let out = put_aside(job, out).await?
+  let went = forward::files(repo, top, Option::Some(ours), to).await?
+  if went.refused != checkout::NOTHING {
+    say(going::in_the_way(went.refused, "merge", "merge").to_text_lossy())
+    aside::end_merge(repo, top, say).await?
+    (1, out)
+  } else {
+    going::say_left(went.left)?
+    let words = if how.has_message {
+      "Fast-forward (no commit created; -m option ignored)"
+    } else {
+      "Fast-forward"
+    }
+    let out = finish(job, Option::Some(to), words, say, out).await?
+    landing::forget(repo).await?
+    (0, out)
+  }
+}
+
+// What comes of merging them, which the index and the files have then. It's `None` if it can't be done.
+f result(
+  job: Job,
+  strategy: string,
+  bases: [Oid],
+  say: f(string),
+  out: Out,
+): Task<Result<(Option<Merged>, Out), GitError | ProcessError>> {
+  let { repo, top, ours, theirs } = job
+  let tree = checkout::tree_of(repo, ours).await?
+  let index = index::open(repo.index, repo.hash).await?
+  let staged = landing::staged(repo, Option::Some(tree), index).await?
+  let nothing: Option<Merged> = Option::None
+  if strategy == "ours" {
+    let own = Merged { tree, is_clean: true, conflicts: [], said: [], submodules: [] }
+    (if staged.length() > 0 { nothing } else { Option::Some(own) }, out)
+  } else if strategy == "octopus" {
+    if theirs.length() < 2 {
+      (nothing, out)
+    } else if staged.length() > 0 {
+      let out =
+        out.line("Error: Your local changes to the following files would be overwritten by merge")?
+      let out = for path in staged |out| |out| out.put(b"    " + path + b"\n")?
+      (nothing, out)
+    } else {
+      let parts = for one in theirs { simple::Part { commit: one.commit, name: one.name } }
+      let done = simple::several(repo, ours, parts).await?
+      let out = for line in done.lines |out| |out| if line.is_error {
+        say(line.text)
+        out
+      } else {
+        out.line(line.text)?
+      }
+      match done.merged {
+        Option::None => (nothing, out),
+        Option::Some(merged) => {
+          let went = landing::land(repo, top, Option::Some(tree), merged).await?
+          io_if_there(file::remove(repo.folder + "/AUTO_MERGE").await)?
+          if went.refused != checkout::NOTHING {
+            say(going::in_the_way(went.refused, "merge", "merge").to_text_lossy())
+            (nothing, out)
+          } else {
+            going::say_left(went.left)?
+            (Option::Some(merged), out)
+          }
+        },
+      }
+    }
+  } else if theirs.length() > 1 {
+    say("error: Not handling anything other than two heads merge.")
+    (nothing, out)
+  } else if staged.length() > 0 {
+    say(merged::staged_words(repo, top, tree, index, "merge").await?)
+    (nothing, out)
+  } else {
+    let usual = merge::look_of(repo.config, b"HEAD", theirs[0].name.to_bytes())?
+    let look = merged::with_options(usual, job.how.options)?
+    let merged =
+      merge::commits(repo, top, ours, theirs[0].commit, look, from=Option::Some(bases)).await?
+    let went = landing::land(repo, top, Option::Some(tree), merged).await?
+    if went.refused != checkout::NOTHING {
+      say(going::in_the_way(went.refused, "merge", "merge").to_text_lossy())
+      (nothing, out)
+    } else {
+      going::say_left(went.left)?
+      (Option::Some(merged), merged::told(merged, say, out)?)
+    }
+  }
+}
+
+// Makes the commit.
+f commit_of(
+  job: Job,
+  strategy: string,
+  tree: Oid,
+  say: f(string),
+  out: Out,
+): Task<Result<(i32, Out), GitError | FlagError | ProcessError | Usage>> {
+  let { setup, repo, how } = job
+  let env = setup.env()?.set("GIT_INDEX_FILE", repo.index)
+  let env = if how.is_edited { env } else { env.set("GIT_EDITOR", ":") }
+  let hook = f(name: string, args: [string]): Task<Result<boolean, GitError>> =
+    !hooks::run(repo, name, args=args, env=env).await?.failed()
+  let path = repo.folder + "/MERGE_MSG"
+  let heads = for one in job.theirs { one.id }
+  let never_on = how.forward is Forward::Never
+  // (What's been printed comes before what a hook does.)
+  let stop = f(why: string, out: Out): Task<Result<(i32, Out), GitError | ProcessError>> {
+    if why != "" { say("error: " + why) }
+    say("Not committing merge; use 'git commit' to complete the merge.")
+    landing::note(repo, heads, job.message + b"\n", never_on).await?
+    (1, out)
+  }
+  let out = out.flush()?
+  if how.checks && !hook("pre-merge-commit", []).await? {
+    stop("", out).await?
+  } else {
+    let comment = commit::comment_in(repo)?
+    let mark = if comment == "" { commit::free_comment(job.message)? } else { comment }
+    let committer = person::find(repo.config, Role::Committer)?
+    let start = job.message + (if how.is_edited { b"\n" + below(how, mark) } else { b"" })
+    let who = committer.name + b" <" + committer.email + b">"
+    let start = if how.signs { message::signed(start, who, comment=mark) } else { start }
+    landing::note(repo, heads, start, never_on).await?
+    let near = commit::near(repo, path)
+    if !hook("prepare-commit-msg", [near, "merge"]).await? {
+      stop("", out).await?
+    } else if how.is_edited && editor::edit(repo.config, path, env).await? is Option::None {
+      stop("", out).await?
+    } else if how.checks && !hook("commit-msg", [near]).await? {
+      stop("", out).await?
+    } else {
+      let raw = io(file::read_bytes(path).await)?
+      let message = message::cleaned(raw, how.cleanup, comment=mark)
+      if message.length() == 0 {
+        stop("Empty commit message.", out).await?
+      } else {
+        // (A hook may have changed the index.)
+        let tree = index_tree(repo, tree).await?
+        let id = write(repo.store, New {
+          tree,
+          parents: (if never_on || !job.leads { [job.ours] } else { [] })
+            + for one in job.theirs { one.commit },
+          author: person::author(repo.config, Option::None, Option::None, Option::None)?,
+          committer,
+          message,
+          encoding: encoding_of(repo.config),
+          extra: kept_tags(repo.store, heads).await?,
+        }).await?
+        let words = "Merge made by the '${strategy}' strategy."
+        let out = finish(job, Option::Some(id), words, say, out).await?
+        landing::forget(repo).await?
+        (0, out)
+      }
+    }
+  }
+}
+
+f index_tree(repo: Repo, before: Oid): Task<Result<Oid, GitError>> {
+  let index = index::open(repo.index, repo.hash).await?
+  if index.conflicts().length() > 0 {
+    before
+  } else {
+    tree::write(repo.store, index.entries).await?
+  }
+}
+
+// What's below the message in the editor.
+f below(how: How, comment: string): bytes {
+  let mark = comment.to_bytes()
+  let commented = f(text: string): bytes = for line in text.split("\n") |b""| |all|
+    all + mark + (if line == "" { b"" } else { b" " + line.to_bytes() }) + b"\n"
+  let is_cut = how.cleanup is Cleanup::Scissors
+  (if is_cut { message::cut(comment).to_bytes() + mark + b"\n" } else { b"" })
+    + commented("Please enter a commit message to explain why this merge is necessary,\nespecially if it merges an updated upstream into a topic branch.\n")
+    + commented(if is_cut {
+      "An empty message aborts the commit."
+    } else {
+      "Lines starting with '${comment}' will be ignored, and an empty message aborts\nthe commit."
+    })
+}
+
+// Leaves it for someone to go on with: there are conflicts, or they wanted that.
+f wait(
+  job: Job,
+  merged: Merged,
+  say: f(string),
+  out: Out,
+): Task<Result<(i32, Out), GitError | FlagError | ProcessError | Usage>> {
+  let { repo, how } = job
+  let out = if how.squashes {
+    finish(job, Option::None, "", say, out).await?
+  } else {
+    let heads = for one in job.theirs { one.id }
+    let never_on = how.forward is Forward::Never
+    landing::note(repo, heads, job.message + b"\n", never_on).await?
+    out
+  }
+  let (status, out) = if merged.is_clean {
+    say("Automatic merge went well; stopped before committing as requested")
+    (0, out)
+  } else {
+    let comment = commit::comment_in(repo)?
+    let mark = if comment == "" { "#" } else { comment }
+    let path = repo.folder + "/MERGE_MSG"
+    let before = match io_if_there(file::read_bytes(path).await)? {
+      Option::Some(text) => text,
+      Option::None => b"",
+    }
+    let cut = if how.cuts { ("\n" + message::cut(mark) + mark).to_bytes() } else { b"" }
+    let paths = (for entry in merged.conflicts { entry.path }).distinct()
+    io(file::write_bytes(path, before + cut + b"\n" + landing::listed(paths, mark)).await)?
+    (1, out.line("Automatic merge failed; fix conflicts and then commit the result.")?)
+  }
+  // (Whether or not there was anything to put aside, as git has it.)
+  let words = "When finished, apply stashed changes with `git stash pop`"
+  (status, if how.aside { out.line(words)? } else { out })
+}
+
+// Has the branch go to `to`, and shows what that changed. If it's to be one commit, that's still to be made.
+f finish(
+  job: Job,
+  to: Option<Oid>,
+  words: string,
+  say: f(string),
+  out: Out,
+): Task<Result<Out, GitError | FlagError | ProcessError | Usage>> {
+  let { setup, repo, top, head, ours, how } = job
+  let out = if words == "" || how.quiet { out } else { out.line(words)? }
+  let out = if how.squashes {
+    let asked = ["^HEAD"] + for one in job.theirs { one.commit.hex() }
+    let commits =
+      log::shown(setup, ["--no-color", "--no-decorate", "--format=medium"] + asked).await?.out.held
+    let text = b"Squashed commit of the following:\n\n" + commits
+    io(file::write_bytes(repo.folder + "/SQUASH_MSG", text).await)?
+    out.line("Squash commit -- not updating HEAD")?
+  } else {
+    match to {
+      Option::Some(to) => {
+        head::advance(repo, head, to, if words == "" {
+          job.why
+        } else {
+          "${job.why}: ${words}"
+        }).await?
+        out
+      },
+      Option::None => out,
+    }
+  }
+  let out = match to {
+    Option::Some(to) => if how.shows {
+      changes(repo, top, Option::Some(ours), to, out).await?
+    } else {
+      out
+    },
+    Option::None => out,
+  }
+  let out = out.flush()?
+  hooks::run(repo, "post-merge", args=[if how.squashes { "1" } else { "0" }]).await?
+  if to is Option::Some { aside::end_merge(repo, top, say).await? }
+  out
+}
+
+// How much changed in each file.
+pub f changes(
+  repo: Repo,
+  top: string,
+  from: Option<Oid>,
+  to: Oid,
+  out: Out,
+): Task<Result<Out, GitError | ProcessError>> {
+  let old = match from {
+    Option::Some(id) => Option::Some(checkout::tree_of(repo, id).await?),
+    Option::None => Option::None,
+  }
+  let new = checkout::tree_of(repo, to).await?
+  let pairs = diff::trees(repo.store, old, Option::Some(new)).await?
+  let source = Source {
+    repo,
+    top,
+    index: index::EMPTY,
+    attributes: diff::attributes_for(repo, top, index::EMPTY, pairs).await?,
+  }
+  let flags =
+    diffs::with_flags(Flags::new("", "")).option("color", "", "", "").switch("no-color", "", "")
+  let given = match flags.parse(["--stat", "--summary", "-M"]) {
+    Result::Ok(given) => given,
+    Result::Err(error) => bad(error.message())?,
+  }
+  let wanted = diffs::read(repo, given, false, ("a/", "b/"), "")?
+  diffs::write(out, source, diffs::settled(source, pairs, wanted).await?, wanted).await?
+}

@@ -271,17 +271,33 @@ pub f left_behind(repo: Repo, old: Oid, new: Option<Oid>): Task<Result<[Step], G
 
 let MERGE = ["MERGE_HEAD", "MERGE_RR", "MERGE_MSG", "MERGE_MODE", "AUTO_MERGE", "SQUASH_MSG"]
 
-// It's an error if there's something under way that we couldn't put an end to.
-pub f can_end(repo: Repo): Task<Result<boolean, GitError>> = if file::exists(
-  repo.folder + "/MERGE_AUTOSTASH",
-).await {
-  Result::Err(GitError::Unsupported { what: "leaving a merge that keeps changes (`--autostash`)" })?
-} else {
-  true
+// The changes that a merge put aside before it began, to bring back after it, as a commit.
+pub f put_aside(repo: Repo): Task<Result<Option<Oid>, GitError>> =
+  match io_if_there(file::read_bytes(repo.folder + "/MERGE_AUTOSTASH").await)? {
+    Option::Some(data) => Oid::read(text::trimmed(data), repo.hash),
+    Option::None => Option::None,
+  }
+
+// Has `refs/stash` be the commit `id`, after what it was. `words` is for its log.
+pub f set_aside(repo: Repo, id: Oid, words: string): Task<Result<boolean, GitError>> {
+  let now = match repo.refs.resolve("refs/stash").await? {
+    Option::Some(found) => Option::Some(found.id),
+    Option::None => Option::None,
+  }
+  if now == Option::Some(id) {
+    true
+  } else {
+    let note = Note {
+      by: person::find(repo.config, Role::Committer, strict=false)?,
+      why: words,
+      begins: true,
+    }
+    repo.refs.set("refs/stash", Target::Id(id), id, note).await?
+  }
 }
 
 // Puts an end to a merge, a cherry-pick or a revert that was under way, and gives what else there was to it:
-// `cherry picking` or `revert`.
+// `cherry picking`, `revert`, or `autostash` for changes that the merge put aside. Those are in the stash then.
 pub f end(repo: Repo): Task<Result<[string], GitError>> {
   let path = f(name: string) = repo.folder + "/" + name
   let ended = for (name, what) in [
@@ -302,5 +318,12 @@ pub f end(repo: Repo): Task<Result<[string], GitError>> {
     }
   }
   for name in MERGE { io_if_there(file::remove(path(name)).await)? }
-  ended
+  match put_aside(repo).await? {
+    Option::Some(id) => {
+      set_aside(repo, id, "autostash").await?
+      io(file::remove(path("MERGE_AUTOSTASH")).await)?
+      ended.push("autostash")
+    },
+    Option::None => ended,
+  }
 }

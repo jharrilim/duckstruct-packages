@@ -85,7 +85,6 @@ pub f go(
   forced: boolean = false,
 ): Task<Result<(Outcome, [string]), GitError>> {
   let note = head::note(repo, from, to)?
-  head::can_end(repo).await?
   let old = match from.commit {
     Option::Some(id) => Option::Some(tree_of(repo, id).await?),
     Option::None => Option::None,

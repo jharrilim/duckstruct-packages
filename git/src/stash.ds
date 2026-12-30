@@ -1,0 +1,449 @@
+// Putting what's been changed aside, and bringing it back later. It's kept as a commit of the files, after the commit they
+// were changed from and one of the index, and of the files that weren't in that, if they're to go too. `refs/stash` is the
+// last one, and its log has those before.
+use add
+use checkout
+use checkout::{ Left, Outcome, Plan, Refused }
+use commit
+use diff
+use error::{ GitError, fail, need }
+use file
+use head
+use head::{ Head }
+use index
+use index::{ Entry, Index }
+use merge
+use merge::landing
+use merge::texts
+use merge::texts::{ Names }
+use merge::trees
+use merge::trees::{ Merged }
+use object
+use object::{ Kind, Person }
+use oid::{ Oid }
+use pathspec
+use pathspec::{ Pathspec }
+use person
+use person::{ Role }
+use refs::{ Note, Target }
+use repository::{ Repo }
+use reset
+use reset::{ How }
+use restore
+use revision
+use time
+use tree
+use untracked
+use untracked::{ Ignored }
+use worktree
+
+let NAME = "refs/stash"
+
+// Which files that aren't in the index go, too: none, those that aren't ignored, or all.
+pub enum Others { Stay, Go, All }
+
+pub struct Look {
+  words: string = "", // what to say of it
+  paths: Pathspec = pathspec::ALL,
+  others: Others = Others::Stay,
+  only_staged: boolean = false, // what's in the index, and nothing else
+}
+
+// What was put aside. `others` are the files of it that weren't in the index.
+pub struct Made { id: Oid, words: string, tree: Oid, staged: Oid, others: [bytes] }
+
+// Someone who has no name yet can still put things aside.
+f who(repo: Repo, role: Role): Result<Person, GitError> = match person::find(repo.config, role) {
+  Result::Ok(person) => person,
+  Result::Err(_) => Person {
+    ...person::find(repo.config, role, strict=false)?,
+    name: b"git",
+    email: b"git@stash",
+  },
+}
+
+// The commit of what's been changed since the last one, or `None` if nothing has. The files, the index and `refs/stash`
+// stay as they are.
+pub f make(repo: Repo, top: string, from: Head, look: Look): Task<Result<Option<Made>, GitError>> {
+  let base = need(from.commit, GitError::Invalid {
+    why: "You do not have the initial commit yet",
+  })?
+  let before = checkout::tree_of(repo, base).await?
+  let index = index::open(repo.index, repo.hash).await?
+  let after = if look.only_staged {
+    index
+  } else {
+    let found =
+      add::find(repo, top, index, add::Look { paths: look.paths, others: false, any: true }).await?
+    // (What's checked out of a submodule is its own affair.)
+    let none: Map<bytes, [Entry]> = [:]
+    let theirs = for entry in index.entries where entry.mode == object::SUBMODULE |none| |all|
+      all.set(entry.path, [entry])
+    if theirs.length() == 0 { found.index } else { found.index.with(theirs) }
+  }
+  let others = if look.others is Others::Stay {
+    []
+  } else {
+    let is_all = look.others is Others::All
+    let found = untracked::find(repo, top, index, untracked::Look {
+      paths: look.paths,
+      folded: false,
+      ignored: if is_all { Ignored::Shown } else { Ignored::Hidden },
+    }).await?
+    // (Not those of a repository of its own.)
+    for path in (found.files + found.ignored).distinct().sort() where !path.ends_with(b"/") { path }
+  }
+  let (staged, tree) = (
+    tree::write(repo.store, index.entries).await?,
+    tree::write(repo.store, after.entries).await?,
+  )
+  let is_changed = if look.paths.is_all() {
+    staged != before || tree != before || tree != staged
+  } else {
+    diff::staged(repo, Option::Some(before), index, paths=look.paths).await?.length() > 0
+      || tree != staged
+  }
+  if !is_changed && others.length() == 0 || look.only_staged && staged == before {
+    Option::None
+  } else {
+    let (author, committer) = (who(repo, Role::Author)?, who(repo, Role::Committer)?)
+    let write = f(tree: Oid, parents: [Oid], message: bytes): Task<Result<Oid, GitError>> =
+      commit::write(repo.store, commit::New { tree, parents, author, committer, message }).await?
+    let subject =
+      object::read_commit(repo.store.read_kind(base, Kind::Commit).await?, repo.hash)?.subject()
+    let branch = match from.branch.strip_prefix("refs/heads/") {
+      Option::Some(name) => name,
+      Option::None => "(no branch)",
+    }
+    let short = repo.store.short(base, repo.digits).await?
+    let place = "${branch}: ${short} ".to_bytes() + subject
+    let words = if look.words == "" {
+      b"WIP on " + place
+    } else {
+      "On ${branch}: ${look.words}".to_bytes()
+    }
+    let own = write(staged, [base], b"index on " + place + b"\n").await?
+    // (Even if there are none, as git has it.)
+    let more = if look.others is Others::Stay {
+      []
+    } else {
+      let kept = tree::write(repo.store, with_files(repo, top, others).await?.entries).await?
+      [write(kept, [], b"untracked files on " + place + b"\n").await?]
+    }
+    Option::Some(Made {
+      id: write(tree, [base, own] + more, words).await?,
+      words: words.to_text_lossy(),
+      tree,
+      staged,
+      others,
+    })
+  }
+}
+
+// An index with only `paths`, as they are in the working tree.
+f with_files(
+  repo: Repo,
+  top: string,
+  paths: [bytes],
+): Task<Result<Index, GitError>> = if paths.length() == 0 {
+  index::EMPTY
+} else {
+  let items = for path in paths {
+    pathspec::Item {
+      given: path.to_text_lossy(),
+      path,
+      plain: path.length(),
+      wild: Option::None,
+      except: false,
+      any_case: false,
+    }
+  }
+  add::find(repo, top, index::EMPTY, add::Look {
+    paths: Pathspec { ...pathspec::ALL, items },
+    forced: true,
+    any: true,
+  }).await?.index
+}
+
+// Has `refs/stash` be the commit `id`.
+pub f keep(repo: Repo, id: Oid, words: string): Task<Result<boolean, GitError>> =
+  head::set_aside(repo, id, words).await?
+
+// Has the files and the index be as in the last commit, now that `made` has what they were. With `keeps`, what's in the
+// index stays there, and is what the files have.
+pub f clear(
+  repo: Repo,
+  top: string,
+  from: Head,
+  look: Look,
+  made: Made,
+  keeps: boolean,
+): Task<Result<boolean, GitError>> {
+  let base = need(from.commit, GitError::NotFound { what: "HEAD" })?
+  let back = f(tree: Oid): Task<Result<boolean, GitError>> {
+    restore::restore(repo, top, restore::Look {
+      paths: look.paths,
+      from: Option::Some(tree),
+      staged: true,
+    }).await?
+    true
+  }
+  if look.paths.is_all() {
+    reset::files(repo, top, from, Option::Some(base), How::Hard).await?
+    reset::move(repo, from, base, "HEAD").await?
+    head::end(repo).await?
+  } else {
+    back(checkout::tree_of(repo, base).await?).await?
+  }
+  for path in made.others { worktree::remove(repo, top, path).await? }
+  if keeps { back(made.staged).await? } else { true }
+}
+
+// One that was put aside. `name` is what to call it, and `at` how many came after it, if it's in the log.
+pub struct Stash {
+  id: Oid,
+  name: string,
+  at: Option<i32>,
+  base: Oid,
+  tree: Oid,
+  base_tree: Oid,
+  staged_tree: Oid,
+  others: Option<Oid>, // the tree of the files that weren't in the index
+}
+
+// The one that `text` names: the last with "", or the one with that number.
+pub f read(repo: Repo, text: string): Task<Result<Stash, GitError>> {
+  let invalid = f(why: string): GitError = GitError::Invalid { why }
+  if text == "" && repo.refs.resolve(NAME).await? is Option::None {
+    fail(invalid("No stash entries found."))?
+  }
+  let is_number = text != "" && text.chars().all(f(one) = one >= "0" && one <= "9")
+  let name =
+    if text == "" { "${NAME}@{0}" }
+    else if is_number { "${NAME}@{${text}}" }
+    else { text }
+  let id = match revision::find(repo, name).await? {
+    Option::Some(id) => id,
+    Option::None => Result::Err(invalid("${name} is not a valid reference"))?,
+  }
+  let odd = invalid("'${name}' is not a stash-like commit")
+  let commit = match revision::peel(repo.store, id, Option::Some(Kind::Commit)).await? {
+    Option::Some(commit) => commit,
+    Option::None => Result::Err(odd)?,
+  }
+  let links = object::read_links(repo.store.read_kind(commit, Kind::Commit).await?, repo.hash)?
+  if links.parents.length() < 2 { fail(odd)? }
+  let tree = f(at: i32): Task<Result<Oid, GitError>> =
+    checkout::tree_of(repo, links.parents[at]).await?
+  let open = name.index_of("@{")
+  let start = if open < 0 { name } else { name.slice(0, open) }
+  let is_own = match revision::find_ref(repo, start).await? {
+    Option::Some(found) => found.name == NAME,
+    Option::None => false,
+  }
+  let at = if !is_own {
+    Option::None
+  } else if open < 0 {
+    Option::Some(0i32)
+  } else {
+    match name.slice(open + 2, name.length() - 1).to_number() {
+      Option::Some(number) => Option::Some(number as i32),
+      Option::None => Option::None,
+    }
+  }
+  Stash {
+    id: commit,
+    name,
+    at,
+    base: links.parents[0],
+    tree: links.tree,
+    base_tree: tree(0).await?,
+    staged_tree: tree(1).await?,
+    others: if links.parents.length() > 2 { Option::Some(tree(2).await?) } else { Option::None },
+  }
+}
+
+// Takes it out of the log. `refs/stash` is gone once the last one is.
+pub f drop(repo: Repo, at: i32): Task<Result<boolean, GitError>> {
+  repo.refs.forget(NAME, f(_, i) = i == at, mends=true, puts=true).await?
+  if repo.refs.log(NAME).await?.length() == 0 { drop_all(repo).await? } else { true }
+}
+
+pub f drop_all(repo: Repo): Task<Result<boolean, GitError>> = if repo.refs.resolve(
+  NAME,
+).await? is Option::Some {
+  repo.refs.remove([NAME]).await?
+} else {
+  true
+}
+
+pub struct Applied {
+  merged: Option<Merged>, // `None` if the index couldn't be brought back, and then nothing was done
+  refused: Refused = checkout::NOTHING, // what was in the way of all but the `others`
+  left: [Left] = [],
+  is_same: boolean = false, // whether it had changed nothing but the index
+  there: [bytes] = [], // files that weren't in the index, and couldn't be brought back, as they're there again
+}
+
+impl Applied {
+  f is_fine(self): boolean =
+    self.refused == checkout::NOTHING
+      && self.there.length() == 0
+      && (match self.merged { Option::Some(merged) => merged.is_clean, Option::None => false })
+}
+
+// Merges it into the files as they are now. What was in the index then is there again `with_index`, and otherwise only the
+// files that are new are.
+pub f apply(
+  repo: Repo,
+  top: string,
+  stash: Stash,
+  with_index: boolean = false,
+): Task<Result<Applied, GitError>> {
+  let index = index::open(repo.index, repo.hash).await?
+  if index.conflicts().length() > 0 {
+    fail(GitError::Invalid { why: "cannot apply a stash in the middle of a merge" })?
+  }
+  let now = tree::write(repo.store, index.entries).await?
+  let is_same = stash.base_tree == now
+  let ours = if is_same { b"Version stash was based on" } else { b"Updated upstream" }
+  let look = merge::look_of(repo.config, ours, b"Stashed changes")?
+  let look = trees::Look {
+    ...look,
+    names: Names { ...look.names, base: b"Stash base" },
+  }
+  let has_index = with_index && stash.staged_tree != stash.base_tree && stash.staged_tree != now
+  let staged = if has_index {
+    let look = trees::Look { ...look, finds_moves: false }
+    let own = trees::merge(repo, top, [stash.base_tree, now, stash.staged_tree], look).await?
+    if own.is_clean { Option::Some(own.tree) } else { Option::None }
+  } else {
+    Option::Some(now)
+  }
+  match staged {
+    Option::None => Applied { merged: Option::None },
+    Option::Some(staged) => {
+      if has_index {
+        // (Git has this in the log, as it's how it goes about it.)
+        let from = head::find(repo).await?
+        match from.commit {
+          Option::Some(id) => reset::move(repo, from, id, "HEAD").await?,
+          Option::None => true,
+        }
+      }
+      let is_same = stash.tree == stash.base_tree
+      let merged = if is_same {
+        Merged { tree: now, is_clean: true, conflicts: [], said: [], submodules: [] }
+      } else {
+        trees::merge(repo, top, [stash.base_tree, now, stash.tree], look).await?
+      }
+      let went = if is_same {
+        Outcome { refused: checkout::NOTHING, changes: [], left: [] }
+      } else {
+        landing::land(repo, top, Option::Some(now), merged).await?
+      }
+      if merged.is_clean && went.refused == checkout::NOTHING {
+        let old = tree::entries(repo.store, now).await?
+        worktree::change(repo, top, f(index: Index): Task<Result<(Index, boolean), GitError>> {
+          let after = reset::to_tree(repo, index, Option::Some(staged)).await?
+          if has_index {
+            (after, true)
+          } else {
+            let none: Map<bytes, [Entry]> = [:]
+            let there = Index { ...index::EMPTY, entries: old }
+            let new = for entry in index.entries where there.get(
+              entry.path,
+            ) is Option::None |none| |all| all.set(entry.path, [entry])
+            (if new.length() == 0 { after } else { after.with(new) }, true)
+          }
+        }).await?
+      }
+      let there = match stash.others {
+        Option::Some(tree) => bring_others(repo, top, tree).await?,
+        Option::None => [],
+      }
+      Applied {
+        merged: Option::Some(merged),
+        is_same,
+        refused: went.refused,
+        left: went.left,
+        there,
+      }
+    },
+  }
+}
+
+// Writes the files of `tree`, but for those that are there, which it gives.
+f bring_others(repo: Repo, top: string, tree: Oid): Task<Result<[bytes], GitError>> {
+  let entries = tree::entries(repo.store, tree).await?
+  let infos = worktree::infos_of(top, for entry in entries { entry.path }).await
+  let index = index::open(repo.index, repo.hash).await?
+  let whole = checkout::without_conflicts(index)
+  let current = worktree::compare(repo, top, whole, whole.entries).await?
+  let writes = for i in 0..entries.length() where infos[i] is Option::None { entries[i] }
+  let plan = Plan { kept: whole.entries, writes, removals: [], staged: [], gone: [] }
+  checkout::apply(repo, top, index, current, plan, true).await?
+  for i in 0..entries.length() where infos[i] is Option::Some { entries[i].path }
+}
+
+// The same for what was only in the index: the files keep what's been changed since. It's `false`, and nothing is done, if
+// that's in the same place.
+pub f unstage(repo: Repo, top: string, from: Head, made: Made): Task<Result<boolean, GitError>> {
+  let base = need(from.commit, GitError::NotFound { what: "HEAD" })?
+  let before = checkout::tree_of(repo, base).await?
+  let pairs = diff::trees(repo.store, Option::Some(before), Option::Some(made.staged)).await?
+  let is_done =
+    worktree::change(repo, top, f(index: Index): Task<Result<(Index, boolean), GitError>> {
+      let whole = checkout::without_conflicts(index)
+      let current = worktree::compare(repo, top, whole, whole.entries).await?
+      let read = f(id: Oid): Task<Result<bytes, GitError>> =
+        repo.store.read_kind(id, Kind::Blob).await?
+      let none: [Entry] = []
+      let start = { writes: none, removals: [], is_fine: true }
+      let done = for pair in pairs |start| |s| {
+        let { old, new } = pair
+        let path = if new.path.length() > 0 { new.path } else { old.path }
+        let now = match index.get(path) {
+          Option::Some(entry) => current[index.place(path)],
+          Option::None => worktree::Current { mode: 0, same: false, seen: Option::None },
+        }
+        let is_same = now.same || new.mode == 0 && now.mode == 0
+        if is_same {
+          if old.mode == 0 {
+            { ...s, removals: s.removals.push(path) }
+          } else {
+            { ...s, writes: s.writes.push(Entry { path, mode: old.mode, id: old.id }) }
+          }
+        } else if old.mode == 0 || new.mode == 0 || now.mode == 0 {
+          { ...s, is_fine: false }
+        } else {
+          let data = (worktree::contents(repo, top, index, [path]).await?)[0]
+          let merged = texts::merge(read(new.id).await?, data, read(old.id).await?, texts::Look {})
+          let id = repo.store.write(Kind::Blob, merged.text).await?
+          {
+            ...s,
+            writes: s.writes.push(Entry { path, mode: now.mode, id }),
+            is_fine: s.is_fine && merged.conflicts == 0,
+          }
+        }
+      }
+      if !done.is_fine {
+        (index, false)
+      } else {
+        let touched: Map<bytes, boolean> = [:]
+        let touched = for path in (for entry in done.writes { entry.path })
+          + done.removals |touched| |all| all.set(path, true)
+        let plan = Plan {
+          kept: for entry in whole.entries where !touched.has(entry.path) { entry },
+          writes: done.writes.sort_by(f(entry) = entry.path),
+          removals: done.removals,
+          staged: [],
+          gone: [],
+        }
+        checkout::apply(repo, top, index, current, plan, true).await?
+        (reset::to_tree(repo, index, Option::Some(before)).await?, true)
+      }
+    }).await?
+  if is_done { reset::move(repo, from, base, "HEAD").await? }
+  is_done
+}

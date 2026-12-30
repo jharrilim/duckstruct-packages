@@ -1,0 +1,103 @@
+// What's said of a merge, by all the commands that merge, and what they can be told of how to.
+use git::diff
+use git::diff::{ Source }
+use git::diff::lines
+use git::diff::lines::{ Spaces }
+use git::error::{ GitError }
+use git::index::{ Index }
+use git::merge::renames
+use git::merge::texts::{ Favor }
+use git::merge::trees
+use git::merge::trees::{ Look, Merged }
+use git::oid::{ Oid }
+use git::repository::{ Repo }
+use root::src::diffs
+use root::src::out::{ Out }
+
+// What came of it, file by file.
+pub f told(merged: Merged, say: f(string), out: Out): Result<Out, ProcessError> {
+  let out = for one in merged.said |out| |out| out.put(one.text + b"\n")?
+  if merged.over > 0 {
+    say("warning: exhaustive rename detection was skipped due to too many files.")
+    say("warning: you may want to set your merge.renamelimit variable to at least ${merged.over} and retry the command.")
+  }
+  out.put(trees::by_hand(merged.submodules))?
+}
+
+// It's an error, as there are conflicts to solve first. `doing` is what we can't be, `Merging`.
+pub f say_unsolved(repo: Repo, doing: string, say: f(string)): Result<boolean, GitError> {
+  say_clashes(repo, doing, say)
+  Result::Err(GitError::Invalid { why: "Exiting because of an unresolved conflict." })?
+}
+
+pub f say_clashes(repo: Repo, doing: string, say: f(string)) {
+  say("error: ${doing} is not possible because you have unmerged files.")
+  if repo.config.is_on("advice.resolveconflict", true) {
+    say("hint: Fix them up in the work tree, and then use 'git add/rm <file>'")
+    say("hint: as appropriate to mark resolution and make a commit.")
+  }
+}
+
+// That two branches have gone apart, and what can be done about it.
+pub f say_apart(repo: Repo, say: f(string)) {
+  if repo.config.is_on("advice.diverging", true) {
+    say("hint: Diverging branches can't be fast-forwarded, you need to either:\nhint: \nhint: \tgit merge --no-ff\nhint: \nhint: or:\nhint: \nhint: \tgit rebase\nhint: \nhint: Disable this message with \"git config advice.diverging false\"")
+  }
+}
+
+// The files that are staged, next to the tree `from`, when there can't be any.
+pub f staged_words(
+  repo: Repo,
+  top: string,
+  from: Oid,
+  index: Index,
+  command: string,
+): Task<Result<string, GitError>> {
+  let pairs = diff::staged(repo, Option::Some(from), index).await?
+  let attributes = diff::attributes_for(repo, top, index, pairs).await?
+  let moved = diff::with_moves(Source { repo, top, index, attributes }, pairs).await?
+  let names = for pair in moved { pair.new.path.to_text_lossy() }
+  "error: Your local changes to the following files would be overwritten by ${command}:\n  ${names.join(" ")}"
+}
+
+// `look` with what's said after `-X`.
+pub f with_options(look: Look, options: [string]): Result<Look, GitError> =
+  for option in options |look| |look| {
+    let unsupported = f(): Result<Look, GitError> =
+      Result::Err(GitError::Unsupported { what: "`-X${option}`" })
+    let spaces = f(spaces: Spaces) = Look { ...look, lines: lines::Look { ...look.lines, spaces } }
+    let least = f(text: string): Result<Look, GitError> = Look {
+      ...look,
+      finds_moves: true,
+      moves: renames::Look { ...look.moves, least: diffs::score_in(text)? },
+    }
+    match option {
+      "ours" => Look { ...look, favor: Favor::Ours },
+      "theirs" => Look { ...look, favor: Favor::Theirs },
+      "ignore-space-change" => spaces(Spaces::Amount),
+      "ignore-all-space" => spaces(Spaces::None),
+      "ignore-space-at-eol" => spaces(Spaces::Trailing),
+      "ignore-cr-at-eol" => spaces(Spaces::LineEnds),
+      "renormalize" => Look { ...look, renormalizes: true },
+      "no-renormalize" => Look { ...look, renormalizes: false },
+      "no-renames" => Look { ...look, finds_moves: false },
+      "find-renames" =>
+        Look { ...look, finds_moves: true, moves: renames::Look { ...look.moves, least: 30000 } },
+      "histogram" | "diff-algorithm=histogram" =>
+        Look { ...look, lines: lines::Look { ...look.lines, by_rarest: true, is_least: false } },
+      "diff-algorithm=myers" | "diff-algorithm=default" =>
+        Look { ...look, lines: lines::Look { ...look.lines, by_rarest: false, is_least: false } },
+      "diff-algorithm=minimal" =>
+        Look { ...look, lines: lines::Look { ...look.lines, by_rarest: false, is_least: true } },
+      "patience" | "diff-algorithm=patience" | "subtree" => unsupported()?,
+      _ => if option.starts_with("find-renames=") {
+        least(option.slice(13))?
+      } else if option.starts_with("rename-threshold=") {
+        least(option.slice(17))?
+      } else if option.starts_with("subtree=") {
+        unsupported()?
+      } else {
+        Result::Err(GitError::Invalid { why: "unknown strategy option: -X${option}" })?
+      },
+    }
+  }

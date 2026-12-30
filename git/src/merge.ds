@@ -20,8 +20,16 @@ pub f side(repo: Repo, commit: Oid): Task<Result<Side, GitError>> =
   Side { tree: checkout::tree_of(repo, commit).await?, tips: [commit] }
 
 // Where `theirs` parted from `ours`: the oldest first.
-pub f bases(repo: Repo, ours: [Oid], theirs: Oid): Task<Result<[Oid], GitError>> =
-  walk::merge_bases(revision::source_of(repo), theirs, ours).await?.reverse()
+pub f bases(repo: Repo, ours: [Oid], theirs: Oid): Task<Result<[Oid], GitError>> {
+  let source = revision::source_of(repo)
+  // (Of two at the same time, the first that's found counts as the later one, so it matters whose is looked at first.)
+  let all = if ours.length() == 1 {
+    walk::merge_bases(source, ours[0], [theirs]).await?
+  } else {
+    walk::merge_bases(source, theirs, ours).await?
+  }
+  all.reverse()
+}
 
 // `look.names.base` is only for a merge of trees: here it's what they parted from. `from` has that if it's known.
 pub f commits(

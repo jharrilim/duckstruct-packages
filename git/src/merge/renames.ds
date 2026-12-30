@@ -2,6 +2,7 @@
 // was moved: only of those that the other side changed, and of those that say where a folder went that the other side
 // added files to. The rest isn't looked for, unless it takes no work.
 use root::src::error::{ GitError }
+use hashed
 use root::src::pattern
 use root::src::rename
 use root::src::rename::{ Counted, Guess, Move, Side }
@@ -215,14 +216,17 @@ pub struct Most { folder: bytes, count: i32, next: i32 }
 
 pub f most_likely(counts: Map<bytes, i32>): Most {
   let nothing = Most { folder: b"", count: 0, next: 0 }
-  for { key, value } in counts |nothing| |most| if key == UNKNOWN {
-    most
-  } else if value > most.count {
-    Most { folder: key, count: value, next: most.count }
-  } else if value > most.next {
-    Most { ...most, next: value }
+  let folders = counts.keys()
+  // (If two are the same, it's the first in git's order.)
+  for folder in if folders.length() > 1 {
+    hashed::in_order(folders)
   } else {
-    most
+    folders
+  } where folder != UNKNOWN |nothing| |most| {
+    let count = counts.get_or(folder, 0)
+    if count > most.count { Most { folder, count, next: most.count } }
+    else if count > most.next { Most { ...most, next: count } }
+    else { most }
   }
 }
 

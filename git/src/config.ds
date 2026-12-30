@@ -236,7 +236,8 @@ impl Config {
 pub f section_text(name: string, sub: string, settings: [(string, string)]): string {
   let quoted = sub.replace("\\", "\\\\").replace("\"", "\\\"")
   let lines = for (key, value) in settings { "\t${key} = ${value_text(value)}\n" }
-  "[${name} \"${quoted}\"]\n${lines.join("")}"
+  let which = if sub == "" { name } else { "${name} \"${quoted}\"" }
+  "[${which}]\n${lines.join("")}"
 }
 
 pub f value_text(value: string): string {

@@ -1,7 +1,10 @@
 use flags::{ FlagError, Flags }
+use git::checkout
 use git::error::{ GitError }
 use git::merge
-use git::merge::trees::{ Merged }
+use git::merge::texts::{ Names }
+use git::merge::trees
+use git::merge::trees::{ Look, Merged }
 use git::object
 use git::object::{ Kind }
 use git::oid::{ Oid }
@@ -49,7 +52,15 @@ pub f run(setup: Setup, args: [string]): Task<Result<i32, GitError | FlagError |
   }
   let look = merge::look_of(repo.config, names[0].to_bytes(), names[1].to_bytes())?
   let top = match repo.work_tree { Option::Some(top) => top, Option::None => "" }
-  let merged = merge::commits(repo, top, ours, theirs, look, from=Option::Some(from)).await?
+  let merged = if own == "" {
+    merge::commits(repo, top, ours, theirs, look, from=Option::Some(from)).await?
+  } else {
+    let trees = for id in [from[0], ours, theirs] { checkout::tree_of(repo, id).await? }
+    trees::merge(repo, top, trees, Look {
+      ...look,
+      names: Names { ...look.names, base: own.to_bytes() },
+    }).await?
+  }
   let says = given.on("messages") || !merged.is_clean && !given.on("no-messages")
   shown(merged, given.on("null"), given.on("name-only"), says)?.flush()?
   if merged.is_clean { 0 } else { 1 }
@@ -78,7 +89,7 @@ f shown(
   if !says {
     listed.out
   } else {
-    for one in merged.said |listed.out.put(end)?| |out| if is_plain {
+    let all = for one in merged.said |listed.out.put(end)?| |out| if is_plain {
       let paths = for path in one.paths |b""| |all| all + path + b"\0"
       out.put(
         "${one.paths.length()}\0".to_bytes()
@@ -91,5 +102,6 @@ f shown(
     } else {
       out.put(one.text + b"\n")?
     }
+    all.put(trees::by_hand(merged.submodules))?
   }
 }

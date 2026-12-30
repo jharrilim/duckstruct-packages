@@ -4,6 +4,7 @@ use commands::add
 use commands::branch
 use commands::cat_file
 use commands::checkout
+use commands::cherry_pick
 use commands::clone
 use commands::commit
 use commands::commit_tree
@@ -16,20 +17,24 @@ use commands::log
 use commands::ls_files
 use commands::ls_remote
 use commands::ls_tree
+use commands::merge
 use commands::merge_file
 use commands::merge_tree
 use commands::mv
 use commands::pull
 use commands::push
+use commands::rebase
 use commands::reflog
 use commands::remote
 use commands::reset
 use commands::restore
 use commands::rev_list
 use commands::rev_parse
+use commands::revert
 use commands::rm
 use commands::show
 use commands::show_ref
+use commands::stash
 use commands::status
 use commands::switch
 use commands::tag
@@ -56,12 +61,17 @@ Usage: dgit [-C <folder>] [-c <name>=<value>] [--git-dir=<folder>] [--work-tree=
   hash-object   Gives the id a file has as an object, and can keep it
   cat-file      Shows an object, or what it is
   ls-tree       Lists what's in a tree
+  merge         Merges other branches into the one you're on
+  rebase        Puts your commits on top of another branch
+  cherry-pick   Does what other commits did, on top of yours
+  revert        Undoes what commits did, in new ones
   merge-file    Merges what was changed in two files that were made from the same one
   merge-tree    Merges two commits, and gives the tree that makes
   add           Puts what's in the working tree in the index
   rm            Takes files out of the index and the working tree
   mv            Moves files
   status        Shows what's changed, and what isn't in the repository
+  stash         Puts what's been changed aside, and brings it back later
   commit        Makes a commit of what's in the index, or of files as they are
   diff          Shows how files differ between commits, the index and the working tree
   show          Shows a commit and what it changed, or a tag, tree or file
@@ -122,8 +132,13 @@ f run(
     "branch" => branch::run(setup, rest).await?,
     "tag" => tag::run(setup, rest).await?,
     "config" => config::run(setup, rest).await?,
+    "stash" => stash::run(setup, rest).await?,
     "status" => status::run(setup, rest).await?,
     "rm" => rm::run(setup, rest).await?,
+    "merge" => merge::run(setup, rest).await?,
+    "cherry-pick" => cherry_pick::run(setup, rest).await?,
+    "rebase" => rebase::run(setup, rest).await?,
+    "revert" => revert::run(setup, rest).await?,
     "merge-file" => merge_file::run(setup, rest).await?,
     "merge-tree" => merge_tree::run(setup, rest).await?,
     "mv" => mv::run(setup, rest).await?,

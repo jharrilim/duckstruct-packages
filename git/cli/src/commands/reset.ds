@@ -18,6 +18,7 @@ use git::worktree
 use os
 use root::src::args
 use root::src::args::{ Usage }
+use root::src::aside
 use root::src::asked
 use root::src::going
 use root::src::out
@@ -174,7 +175,6 @@ pub f done(
     }
     if intends && !(kind is How::Mixed) { bad("the option '-N' requires '--mixed'")? }
     if kind is How::Soft || kind is How::Keep { reset::can_do(repo, kind).await? }
-    head::can_end(repo).await?
     let outcome = if kind is How::Soft {
       reset::Outcome {}
     } else {
@@ -196,7 +196,9 @@ pub f done(
     match to {
       Option::Some(id) => {
         reset::move(repo, from, id, name).await?
-        head::end(repo).await?
+        if head::end(repo).await?.contains("autostash") {
+          aside::kept(f(line) { os::eprint(line) })
+        }
         (
           0,
           if kind is How::Hard && !quiet {

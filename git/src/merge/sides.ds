@@ -1,6 +1,7 @@
 // Going through three trees at once: what both sides of a merge were made from, and the two sides. What's the same on
 // all three isn't looked into, nor is what only one side changed, if nothing that was moved could be there.
 use root::src::error::{ GitError }
+use root::src::merge::hashed
 use root::src::merge::renames
 use root::src::merge::renames::{ Given, Matters, Need }
 use root::src::object
@@ -56,13 +57,19 @@ pub f gather(store: Store, trees: [Oid]): Task<Result<Gathered, GitError>> {
   let later = f(s: Gathered, side: i32): Task<Result<Gathered, GitError>> {
     let own = if side == 1 { s.ours } else { s.theirs }
     let is_plain = own.matters.length() == 0
-    for one in first where one.later == side |s| |s| if is_plain {
-      let item = Item { ...one.item, is_done: true, result: one.item.sides[side] }
-      Gathered { ...s, paths: s.paths.set(one.path, item) }
-    } else {
-      let inside = within(store, one, [false, false]).await?
-      let item = Item { ...one.item, same: one.item.same & one.item.files }
-      noted(Gathered { ...s, paths: s.paths.set(one.path, item) }, inside)
+    let none: Map<bytes, Met> = [:]
+    let waiting = for one in first where one.later == side |none| |all| all.set(one.path, one)
+    let names = for one in first where one.later == side { one.path }
+    for name in hashed::in_order(names) |s| |s| match waiting.get(name) {
+      Option::None => s,
+      Option::Some(one) => if is_plain {
+        let item = Item { ...one.item, is_done: true, result: one.item.sides[side] }
+        Gathered { ...s, paths: s.paths.set(one.path, item) }
+      } else {
+        let inside = within(store, one, [false, false]).await?
+        let item = Item { ...one.item, same: one.item.same & one.item.files }
+        noted(Gathered { ...s, paths: s.paths.set(one.path, item) }, inside)
+      },
     }
   }
   later(later(start, 1).await?, 2).await?

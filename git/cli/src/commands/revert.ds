@@ -1,0 +1,21 @@
+use flags::{ FlagError, Flags }
+use git::error::{ GitError }
+use git::pick::{ Action }
+use root::src::args::{ Usage }
+use root::src::commands::cherry_pick
+use root::src::setup::{ Setup }
+
+pub f flags(): Flags =
+  cherry_pick::with_flags(Flags::new("dgit revert", "Undoes what commits did, in new ones."))
+    .switch(
+      "reference",
+      "",
+      "Name the commit as others would, and leave the title for you to write",
+    )
+    .switch("no-reference", "", "Don't")
+
+pub f run(
+  setup: Setup,
+  args: [string],
+): Task<Result<i32, GitError | FlagError | ProcessError | Usage>> =
+  cherry_pick::run_as(Action::Revert, setup, flags(), args).await?

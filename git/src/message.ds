@@ -1,4 +1,5 @@
 // The messages of commits and tags, from what someone wrote to what's kept.
+use oid::{ Oid }
 use text
 
 // What's done to a message.
@@ -84,6 +85,17 @@ pub f signed(message: bytes, who: bytes, comment: string = "#"): bytes {
       else { b"" }
     own + gap + line + rest
   }
+}
+
+// `message`, with a line that says it's from the commit `id`, which goes with those as well.
+pub f with_origin(message: bytes, id: Oid): bytes {
+  let own = if message.length() == 0 || message.ends_with(b"\n") {
+    message
+  } else {
+    message + b"\n"
+  }
+  let gap = if trailers(own, "#").length() > 0 { b"" } else { b"\n" }
+  own + gap + "(cherry picked from commit ${id})\n".to_bytes()
 }
 
 // Where the comments that a message ends with start, with the empty lines among them.
