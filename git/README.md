@@ -6,9 +6,8 @@ program built on it, `dgit`. They're written in Duckstruct, and never run the `g
 So far they read any repository, with SHA-1 or SHA-256 ids, and write objects. The index, the working
 tree, fetching and the rest come next: see [the plan](PLAN.md).
 
-It's for native programs, so it needs a `ds` built with LLVM. It also needs what
-[duckstruct#317](https://github.com/jharrilim/duckstruct/pull/317) adds to the standard library, which
-isn't in a release yet.
+It's for native programs, so it needs a `ds` built with LLVM. It has to be from Duckstruct's `dev` branch, as
+what [duckstruct#317](https://github.com/jharrilim/duckstruct/pull/317) added isn't on `main` yet.
 
 ## Add it
 

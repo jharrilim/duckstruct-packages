@@ -72,8 +72,8 @@ Each of these could have stopped the project, so each was tried in a small progr
 ### Added to Duckstruct first
 
 These were missing from Duckstruct, and are useful to more than this package, so they were added to it
-first, by [duckstruct#317](https://github.com/jharrilim/duckstruct/pull/317). They aren't in a release yet,
-and this package needs a `ds` that has them.
+first, by [duckstruct#317](https://github.com/jharrilim/duckstruct/pull/317). They're on its `dev` branch, and
+not on `main` yet, so this package needs a `ds` built from `dev`.
 
 | Added | For |
 |---|---|
