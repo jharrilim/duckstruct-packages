@@ -4,7 +4,8 @@ A git that's written in Duckstruct: a library, `git`, and a program built on it.
 writes the same repositories as git does, byte for byte, and never runs the `git` command.
 
 This says what to build, in what order, and how we'll know it works. The first six
-[milestones](#milestones) are done: see [the README](README.md) for what there is so far.
+[milestones](#milestones) are done, and so are the commands of [the last one](#7-large-repositories),
+but some still take too long. See [the README](README.md) for what there is so far.
 
 ## What it's for
 
@@ -126,8 +127,15 @@ git/
     store.ds               finds an object, wherever it is
     store/loose.ds
     store/pack.ds          packs and their indexes, reading
+    store/packs.ds         which there are, putting new ones there, and taking old ones away
+    store/kept.ds, store/table.ds
+                           a file that's read here and there, and the ids in one
+    store/several.ds       the index that several packs share
+    store/graph.ds         the commit graph
     store/delta.ds         applying and making deltas
     store/entries.ds       what's in a pack, one after another
+    store/whole_pack.ds    going through all of a pack, on several threads
+    store/write_index.ds   the index of one
     store/index_pack.ds    taking in a pack that arrived
     store/write_pack.ds    making a pack
     config.ds
@@ -143,7 +151,7 @@ git/
     objects.ds             what commits need, for `rev-list --objects`
     needed.ds              what one repository has to send another
     whole.ds               whether all that something leads to is here
-    queue.ds               what a walk goes to next
+    queue.ds, stack.ds     what a walk goes to next
     format.ds              commits as `git log` shows them
     date.ds, mailmap.ds, notes.ds
     glob.ds                patterns such as `refs/heads/*`
@@ -187,6 +195,15 @@ git/
     pick.ds, sequence.ds   cherry-picks and reverts, one or more
     rebase.ds, patches.ds  moving commits, and finding which are there already
     stash.ds, carry.ds     putting changes aside, and taking them to another commit
+    blame.ds, ranges.ds    who wrote each line, and which lines are meant
+    basic.ds               patterns as `grep` reads them
+    gc.ds, repack.ds       tidying up, and putting objects together in packs
+    prune.ds, uses.ds      taking away objects that nothing uses
+    expire.ds              shortening logs
+    commit_graph.ds, server_info.ds
+                           files that make things quicker, or that a web server needs
+    fsck.ds                checking everything, with fsck/content.ds for objects, fsck/special.ds for files
+                           that git heeds, fsck/files.ds for the store's own, and fsck/rules.ds for how bad what is
     clone.ds
     remote.ds              fetching
     push.ds                pushing, with push/pairs.ds for which refs go where
@@ -221,7 +238,9 @@ git/
     src/editor.ds          having someone write a message
     src/merged.ds, src/picks.ds, src/aside.ds, src/changed.ds
                            what the commands that merge share
-    src/compared.ds        for the tests: doing the same with git
+    src/tidying.ds         how far `gc` and `repack` have got
+    src/compared.ds, src/tidied.ds
+                           for the tests: doing the same with git
     src/commands/*.ds      one for each command, with no git logic in them
 ```
 
@@ -409,8 +428,16 @@ takes 2.5 to 4 times as long as git's.
 - Reading commit graphs and packs' shared index (multi-pack-index). (Packs that arrive are taken in on several threads
   already.)
 - **Done when:** on a repository with over 100,000 commits, each everyday command takes at most 3 times
-  as long as git's. The table above has where that stands. To begin with: starting up, asking for more than one folder's
-  files at a time, reading the index once, and only looking at the files and folders that a merge changes.
+  as long as git's.
+- **So far:** all of these commands are there, and commit graphs and shared indexes are read. In QEMU's repository, with
+  146,000 commits and 11,800 files, 33 of 52 everyday commands took at most 3 times as long as git's when all of them were
+  last timed. That was before the last changes, which made some of the others quicker.
+- **Left to do:**
+  - `status`, `diff`, `add -A`, `commit`, `restore .`, `log -p` and `log -- <folder>` still take 3 to 6 times as long. Much
+    of that is waiting: Duckstruct has one thread for all calls on files, which takes each in turn. That's to be mended
+    there.
+  - Timing everything again, with tables here as for the other milestones, and running the random comparisons with git
+    once more.
 
 ## Testing
 
