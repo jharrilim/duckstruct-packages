@@ -229,7 +229,7 @@ f narrowed(
 
 // The commit `id`, and whether it changed nothing of what `route` is about.
 pub f narrowed_at(source: Source, route: Route, id: Oid): Task<Result<Step, GitError>> {
-  let step = step_at(source, id).await?
+  let step = whole(source, step_at(source, id).await?).await?
   let same = narrowed(source, route, step, [:], f(_) = true).await?.step.same
   Step { ...step, same }
 }

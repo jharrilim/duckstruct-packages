@@ -157,13 +157,18 @@ use git::oid::{ Hash }
 use root::src::compared
 use root::src::out
 
+// Each of these, and then each once more, with a commit graph.
+f with_graphs(all: [[string]]): [([string], boolean)] =
+  (for args in all { (args, false) }) + for args in all { (args, true) }
+
 test "shows and changes logs as git does" {
   for hash in [Hash::Sha1, Hash::Sha256] {
     with let ours = fixture::branched(hash).await? {
       with let theirs = fixture::branched(hash).await? {
         let setup = compared::as_git(ours)
-        // (`run` prints, so what's shown is compared through `log`.)
-        for args in [
+        // (`run` prints, so what's shown is compared through `log`.) With a commit graph, which has less of a commit than
+        // is shown, it's all the same.
+        for (args, has_graph) in with_graphs([
           [],
           ["main"],
           ["-2", "feat/one"],
@@ -176,7 +181,10 @@ test "shows and changes logs as git does" {
           ["--stat", "--", "docs"],
           ["--format=raw", "-1"],
           ["v1.10"],
-        ] {
+        ]) {
+          if has_graph {
+            for made in [ours, theirs] { made.git(["commit-graph", "write", "--reachable"]).await? }
+          }
           let shown = log::shown(setup, asking(args)).await?.out.held.to_text_lossy()
           assert(shown == compared::its(theirs, [], ["reflog"] + args).await?, args.join(" "))
         }
