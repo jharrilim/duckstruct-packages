@@ -132,13 +132,19 @@ f step(repo: Repo, bases: [Oid], ours: Oid, theirs: Oid): Task<Result<Step, GitE
       match one { Option::Some(entry) => [entry], Option::None => [] }
     if as_ours && !as_theirs || other is Option::None && as_ours || is_same(own, other) {
       { ...s, changes: s.changes.set(path, all(other)) }
-    } else if as_theirs {
+    } else if as_theirs && (!as_ours || own is Option::None) {
       // (If it's gone here, and was there before, it stays gone.)
       s
     } else {
-      let base = match before.find(f(one) = one is Option::Some) {
-        Option::Some(found) => found,
-        Option::None => nothing,
+      // (If each side has it as another of the bases does, neither is the one that changed it, and nor is there one that
+      // both were made from.)
+      let base = if as_ours {
+        nothing
+      } else {
+        match before.find(f(one) = one is Option::Some) {
+          Option::Some(found) => found,
+          Option::None => nothing,
+        }
       }
       let one = file(repo, path, base, own, other).await?
       let sides = [(base, 1), (own, 2), (other, 3)]
