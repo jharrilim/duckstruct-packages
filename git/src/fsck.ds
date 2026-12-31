@@ -1,0 +1,1062 @@
+// Checking a repository: that every object is what its id says, that what's in it is as git writes it, and that everything
+// that something leads to is there.
+//
+// It goes through all the objects first, and notes what each leads to. There can be millions of those links, so each
+// object has a number, and a link is the number of what it leads to. Then it follows them from what's in use.
+
+use error::{ GitError, io, io_if_there, need }
+use file
+
+use fs
+use fsck::content
+use fsck::content::{ Link }
+use fsck::files
+use fsck::rules
+use fsck::rules::{ Level, Rules }
+use fsck::special
+use index
+use object
+use object::{ Kind }
+use oid::{ Hash, Oid }
+use refs
+use repository::{ Repo }
+use revision
+
+use store::entries
+use store::kept
+use store::loose
+use store::pack
+use store::pack::{ Pack }
+use store::packs
+use store::whole_pack
+use store::whole_pack::{ Made, Work }
+use store::write_index
+use text
+use uses
+
+pub struct Order {
+  heads: [string] = [], // what's in use: if there's anything, then not what refs and logs lead to
+  reads: boolean = true, // whether to look inside every object, and not only whether those that are needed are there
+  packed: boolean = true, // whether to look at what's in packs, or borrowed, too
+  logs: boolean = true, // whether what refs once led to is in use
+  index: boolean = true, // whether what's in the index is
+  strict: boolean = false,
+  dangling: boolean = true, // whether to tell which objects nothing at all leads to
+  unreachable: boolean = false, // whether to tell which nothing that's in use leads to
+  roots: boolean = false, // whether to tell which commits have no parents
+  tags: boolean = false, // whether to tell which tags there are
+  names: boolean = false, // whether to say how each object is found
+  keeps: boolean = false, // whether to put those that nothing leads to in `lost-found`
+}
+
+// What it says. An answer is what was asked for, and the others are what's wrong.
+pub struct Line { text: string, is_answer: boolean }
+
+// What was wrong, as git has it in a program's status.
+pub let IN_OBJECTS = 1
+pub let IN_LINKS = 2
+pub let IN_PACKS = 4
+pub let IN_REFS = 8
+pub let IN_GRAPH = 16
+pub let IN_SEVERAL = 32
+
+// What a kind of object is in a link: 0 is for one that isn't there, `UNREAD` for one that hasn't been looked at, and
+// `BAD` for one that can't be read.
+let UNREAD = 5
+let BAD = 6
+
+f code_of(kind: Kind): i32 = match kind {
+  Kind::Commit => 1,
+  Kind::Tree => 2,
+  Kind::Blob => 3,
+  Kind::Tag => 4,
+}
+
+let BLOB = 3
+let TREE = 2
+let COMMIT = 1
+
+let KINDS = ["unknown", "commit", "tree", "blob", "tag"]
+
+// What's known of every object, by its number.
+struct Known {
+  ids: [Oid],
+  numbers: Map<Oid, i32>,
+  kinds: [i32],
+  // Where in `links` its links are: first how many, and then for each 8 times the number of what it leads to, and its
+  // kind. It's -1 for those that haven't been looked at.
+  starts: [i32],
+  links: [i32],
+}
+
+// What one thread finds out about some of the objects.
+struct Facts {
+  numbers: [i32],
+  kinds: [i32],
+  starts: [i32],
+  links: [i32], // as in `Known`, but -1 and less is for one of `lost`
+  lost: [Link],
+  lines: [Said],
+  status: i32,
+  modules: [Oid],
+  attributes: [Oid],
+}
+
+// What there is to say about the object `number`.
+struct Said { number: i32, line: Line }
+
+let NOTHING = Facts {
+  numbers: [],
+  kinds: [],
+  starts: [],
+  links: [],
+  lost: [],
+  lines: [],
+  status: 0,
+  modules: [],
+  attributes: [],
+}
+
+// What all threads need to know.
+struct Around {
+  numbers: Map<Oid, i32>,
+  shallow: Map<Oid, boolean>,
+  rules: Rules,
+  order: Order,
+  hash: Hash,
+}
+
+f wrong(text: string): Line = Line { text, is_answer: false }
+
+f answer(text: string): Line = Line { text, is_answer: true }
+
+// `path` is the object's file: it's "" if it's in a pack.
+f with(facts: Facts, id: Oid, kind: Kind, data: bytes, path: string, around: Around): Facts {
+  let { rules, order, hash } = around
+  let bad = if path == "" { IN_OBJECTS | IN_PACKS } else { IN_OBJECTS }
+  let number = around.numbers.get_or(id, -1)
+  let looked = content::look(id, kind, data, hash, rules.is_strict)
+  match looked.unread {
+    Option::Some(why) => {
+      let first = if why == "" { [] } else { [wrong("error: ${why}")] }
+      let second = if path == "" {
+        "error: ${id}: object corrupt or missing"
+      } else {
+        "error: ${id}: object could not be parsed: ${path}"
+      }
+      let lines = for line in first.push(wrong(second)) |facts.lines| |all|
+        all.push(Said { number, line })
+      Facts { ...facts, lines, status: facts.status | bad }
+    },
+    Option::None => {
+      let links = if kind == Kind::Commit && around.shallow.has(id) {
+        looked.links.slice(0, 1)
+      } else {
+        looked.links
+      }
+      // (`facts` isn't needed after this: if it were, each of its arrays would be copied to put something to it.)
+      let { numbers, kinds, starts, lines, status, modules, attributes } = facts
+      let place = facts.links.length()
+      let start = { links: facts.links.push(links.length()), lost: facts.lost }
+      let read = for { id, kind } in links |start| |s| match around.numbers.get(id) {
+        Option::Some(number) => { ...s, links: s.links.push(number * 8 + code_of(kind)) },
+        Option::None => {
+          links: s.links.push(-1 - s.lost.length()),
+          lost: s.lost.push(Link { id, kind }),
+        },
+      }
+      let told = if kind == Kind::Commit && order.roots && links.length() == 1 {
+        [answer("root ${id}")]
+      } else if kind == Kind::Tag && order.tags {
+        let name = match object::read_tag(data, hash) {
+          Result::Ok(tag) => tag.name.to_text_lossy(),
+          Result::Err(_) => "",
+        }
+        [answer("tagged ${links[0].kind.name()} ${links[0].id} (${name}) in ${id}")]
+      } else {
+        []
+      }
+      let broken = rules.kept(id, looked.broken, looked.stops)
+      let base = Facts {
+        numbers: numbers.push(number),
+        kinds: kinds.push(code_of(kind)),
+        starts: starts.push(place),
+        links: read.links,
+        lost: read.lost,
+        lines,
+        status,
+        modules: if looked.modules.length() == 0 { modules } else { modules + looked.modules },
+        attributes: if looked.attributes.length() == 0 {
+          attributes
+        } else {
+          attributes + looked.attributes
+        },
+      }
+      if told.length() == 0 && broken.length() == 0 {
+        base
+      } else {
+        let found = for (one, level) in broken { shown(kind.name(), id, one, level) }
+        Facts {
+          ...base,
+          lines: for line in told + found |base.lines| |all| all.push(Said { number, line }),
+          status: base.status | (if broken.any(f((_, level)) = level == Level::Error) {
+            bad
+          } else {
+            0
+          }),
+        }
+      }
+    },
+  }
+}
+
+// (What comes before a rule that's "" is only why it can't be read.)
+f shown(kind: string, id: Oid, one: rules::Broken, level: Level): Line = if one.rule == "" {
+  wrong("error: ${one.why}")
+} else {
+  let word = if level == Level::Error { "error" } else { "warning" }
+  wrong("${word} in ${kind} ${id}: ${one.rule}: ${one.why}")
+}
+
+f joined(one: Facts, other: Facts): Facts = if one.numbers.length() == 0
+  && one.lines.length() == 0 {
+  other
+} else {
+  let (links, lost) = (one.links.length(), one.lost.length())
+  Facts {
+    numbers: one.numbers + other.numbers,
+    kinds: one.kinds + other.kinds,
+    starts: for start in other.starts |one.starts| |all| all.push(start + links),
+    links: for link in other.links |one.links| |all|
+      all.push(if link < 0 { link - lost } else { link }),
+    lost: one.lost + other.lost,
+    lines: one.lines + other.lines,
+    status: one.status | other.status,
+    modules: one.modules + other.modules,
+    attributes: one.attributes + other.attributes,
+  }
+}
+
+// Checks `repo`, and has `tell` be called with each thing there is to say. It gives what was wrong: 0 if nothing was.
+pub f run(repo: Repo, order: Order, tell: f(Line)): Task<Result<i32, GitError>> {
+  let { store, hash } = repo
+  let around = Around {
+    numbers: [:],
+    shallow: repo.shallow,
+    rules: rules::of(repo.config, order.strict, hash).await?,
+    order,
+    hash,
+  }
+  let there = all_there(repo, order, tell).await?
+  let facts = if order.reads {
+    let around = Around { ...around, numbers: there.numbers }
+    let loose = in_files(repo, there.loose, around).await?
+    for one in there.packs |loose| |all| joined(all, in_pack(repo, one, around).await?)
+  } else {
+    NOTHING
+  }
+  for { line } in facts.lines.sort_by(f(one) = one.number) { tell(line) }
+  let known = gathered(there, facts, hash)
+  let special = in_special(repo, known, facts, around, tell).await
+  let begun = begin(repo, order, known, tell).await?
+  let walked = follow(repo, order, begun, tell).await?
+  let kinds = wrong_kinds(walked.known, tell)
+  let missing = leftovers(repo, order, walked, tell).await?
+  let graph = files::in_graph(store).await?
+  let several = files::in_several(store).await?
+  for text in graph + several { tell(wrong(text)) }
+  there.status
+    | facts.status
+    | special
+    | kinds
+    | walked.status
+    | missing
+    | (if graph.length() > 0 { IN_GRAPH } else { 0 })
+    | (if several.length() > 0 { IN_SEVERAL } else { 0 })
+}
+
+struct Loose { id: Oid, path: string }
+
+struct Packed { path: string, pack: Pack, ids: [Oid] }
+
+struct There {
+  numbers: Map<Oid, i32>,
+  ids: [Oid],
+  loose: [Loose],
+  packs: [Packed],
+  alone: i32, // how many of the first of `ids` are in files of their own
+  looked: i32, // how many of the first are to be looked at
+  status: i32,
+}
+
+// Every object there is, by the names of files and what indexes say.
+f all_there(repo: Repo, order: Order, tell: f(Line)): Task<Result<There, GitError>> {
+  let { store, hash } = repo
+  let folders = if order.packed { store.folders } else { store.folders.slice(0, 1) }
+  let loose = (for folder in folders { files_in(repo, folder, tell).await? }).flatten()
+  let none: [Packed] = []
+  let packs = for one in (for folder in store.folders { packs::within(folder).await? }).flatten() |{
+    all: none,
+    status: 0,
+  }| |s| match opened(one.path, hash).await {
+    Result::Ok(pack) => {
+      // (If it's all read, this is found out then.)
+      let fits = order.reads && order.packed || ends_as_it_should(pack, hash).await?
+      if !fits {
+        tell(wrong("error: packfile ${repo.shown(one.path)}.pack does not match index"))
+      }
+      { all: s.all.push(pack), status: s.status | (if fits { 0 } else { IN_PACKS }) }
+    },
+    Result::Err(GitError::Damaged { what, why }) => {
+      tell(wrong("error: packfile ${repo.shown(one.path)}.pack cannot be accessed: ${why}"))
+      { ...s, status: s.status | IN_PACKS }
+    },
+    Result::Err(error) => Result::Err(error)?,
+  }
+  let nothing: Map<Oid, i32> = [:]
+  let start = { numbers: nothing, ids: for { id } in [] { id } }
+  let start = for { id } in loose |start| |s| numbered(s, id)
+  let all = for { ids } in packs.all |start| |s| for id in ids |s| |s| numbered(s, id)
+  There {
+    numbers: all.numbers,
+    ids: all.ids,
+    loose,
+    packs: if order.packed { packs.all } else { [] },
+    alone: start.ids.length(),
+    looked: if !order.reads {
+      0
+    } else if order.packed {
+      all.ids.length()
+    } else {
+      start.ids.length()
+    },
+    status: packs.status,
+  }
+}
+
+f opened(path: string, hash: Hash): Task<Result<Packed, GitError>> {
+  let pack = pack::open(path, hash).await?
+  Packed { path, pack, ids: pack.ids().await? }
+}
+
+// Whether a pack ends in what its index says that it does.
+f ends_as_it_should(one: Packed, hash: Hash): Task<Result<boolean, GitError>> {
+  let width = hash.width() as i64
+  let last = f(path: string, before: i64): Task<Result<bytes, GitError>> {
+    let size = io(file::info(path).await)?.size as i64
+    kept::kept(path, false, size).await.read_at(size - before * width, width).await?
+  }
+  last(one.path + ".pack", 1i64).await? == last(one.path + ".idx", 2i64).await?
+}
+
+f numbered(
+  all: { numbers: Map<Oid, i32>, ids: [Oid] },
+  id: Oid,
+): { numbers: Map<Oid, i32>, ids: [Oid] } = if all.numbers.has(id) {
+  all
+} else {
+  { numbers: all.numbers.set(id, all.ids.length()), ids: all.ids.push(id) }
+}
+
+// The objects in files of their own. Anything else beside them is odd, unless it's what's left of writing one.
+f files_in(repo: Repo, folder: string, tell: f(Line)): Task<Result<[Loose], GitError>> {
+  let digits = "0123456789abcdef"
+  let names = match io_if_there(file::list(folder).await)? {
+    Option::Some(names) => names.sort(),
+    Option::None => [],
+  }
+  let found = for name in names where name.length() == 2
+    && name.chars().all(f(char) = digits.contains(char)) {
+    let files = match io_if_there(file::list("${folder}/${name}").await)? {
+      Option::Some(files) => files.sort(),
+      Option::None => [],
+    }
+    (for one in files where !one.starts_with("tmp_obj_") {
+      let path = "${folder}/${name}/${one}"
+      match Oid::parse(name + one, repo.hash) {
+        Option::Some(id) => [Loose { id, path }],
+        Option::None => {
+          tell(wrong("bad sha1 file: ${repo.shown(path)}"))
+          []
+        },
+      }
+    }).flatten()
+  }
+  found.flatten()
+}
+
+// How many files to have in memory at once.
+let AT_ONCE = 256
+
+f in_files(repo: Repo, all: [Loose], around: Around): Task<Result<Facts, GitError>> {
+  let { hash } = around
+  for some in all.chunks(AT_ONCE) |NOTHING| |facts| {
+    let read = fs::each(some, f(one: Loose) = Result::Ok(read_file(one).await)).await?
+    for (i, object) in read.enumerate() |facts| |facts| {
+      let { id, path } = some[i]
+      let shown = repo.shown(path)
+      let bad = f(text: string): Facts = Facts {
+        ...facts,
+        lines: facts.lines.push(Said { number: around.numbers.get_or(id, -1), line: wrong(text) }),
+        status: facts.status | IN_OBJECTS,
+      }
+      match object {
+        Result::Ok({ kind, data }) => {
+          let own = object::id_checked(hash, kind, data)?
+          if own == id {
+            with(facts, id, kind, data, shown, around)
+          } else {
+            bad("error: ${own}: hash-path mismatch, found at: ${shown}")
+          }
+        },
+        Result::Err(_) => bad("error: ${id}: object corrupt or missing: ${shown}"),
+      }
+    }
+  }
+}
+
+f read_file(one: Loose): Task<Result<object::Object, GitError>> =
+  loose::unpacked(io(file::read_bytes(one.path).await)?, one.id)?
+
+// A pack that's as it should be can be looked at quickly: every object is made once, each from the one it's based on, and
+// then its index has to be the one that such a pack gets. Otherwise each object is made by itself, to tell which are bad.
+f in_pack(repo: Repo, one: Packed, around: Around): Task<Result<Facts, GitError>> {
+  let { hash } = around
+  let shown = "${repo.shown(one.path)}.pack"
+  let entries = entries::open(one.path + ".pack", hash).await?
+  let work = Work {
+    start: NOTHING,
+    // (One that the index doesn't have isn't looked at. The index won't fit, then.)
+    add: f(facts: Facts, made: Made): Result<Facts, GitError> = Result::Ok(if !around.numbers.has(
+      made.id,
+    ) {
+      facts
+    } else {
+      with(facts, made.id, made.object.kind, made.object.data, "", around)
+    }),
+    join: joined,
+  }
+  let nobody = f(id: Oid): Task<Result<Option<object::Object>, GitError>> {
+    file::exists("").await
+    Result::Ok(Option::None)
+  }
+  let index = io(file::read_bytes(one.path + ".idx").await)?
+  let is_summed = files::is_summed(one.path + ".idx", hash).await?
+  let start = if is_summed {
+    NOTHING
+  } else {
+    told(NOTHING, "error: Packfile index for ${shown} hash mismatch")
+  }
+  let whole = whole_pack::each(entries, work, nobody).await
+  let fits = match whole {
+    Result::Ok({ rows, sum }) => !is_summed || is_index_of(one, index, rows, sum, hash).await?,
+    Result::Err(GitError::Damaged) => false,
+    Result::Err(error) => Result::Err(error)?,
+  }
+  match whole {
+    Result::Ok({ state }) where fits => joined(start, state),
+    _ => {
+      let sum = whole_pack::sum_of(entries).await?
+      let last = entries.read(entries.size - (hash.width() as i64), hash.width() as i64).await?
+      let facts = if sum != last {
+        told(start, "error: ${shown} pack checksum mismatch")
+      } else {
+        told(start, "error: packfile ${shown} does not match index")
+      }
+      one_by_one(one, shown, facts, around).await?
+    },
+  }
+}
+
+f told(facts: Facts, text: string): Facts = Facts {
+  ...facts,
+  lines: facts.lines.push(Said { number: -1, line: wrong(text) }),
+  status: facts.status | IN_PACKS,
+}
+
+f is_index_of(
+  one: Packed,
+  index: bytes,
+  rows: [write_index::Row],
+  sum: bytes,
+  hash: Hash,
+): Task<Result<boolean, GitError>> = if index.starts_with(b"\xfftOc") {
+  // (Git may have places in the part for far ones that needn't be there.)
+  write_index::index_of(rows, sum, hash) == index || has_all(one, rows).await?
+} else {
+  has_all(one, rows).await?
+}
+
+f has_all(one: Packed, rows: [write_index::Row]): Task<Result<boolean, GitError>> {
+  let found = for { id, at } in rows |true| |ok| ok && match one.pack.find(id).await? {
+    Option::Some(place) => place == at,
+    Option::None => false,
+  }
+  found && rows.length() == one.ids.length()
+}
+
+f one_by_one(
+  one: Packed,
+  shown: string,
+  facts: Facts,
+  around: Around,
+): Task<Result<Facts, GitError>> = for id in one.ids |facts| |facts| {
+  let place = need(one.pack.find(id).await?, GitError::NotFound { what: "an object" })?
+  let object = match one.pack.read(place).await {
+    Result::Ok(object) => if object::id_of(around.hash, object.kind, object.data) == id {
+      Option::Some(object)
+    } else {
+      Option::None
+    },
+    Result::Err(GitError::Damaged) => Option::None,
+    Result::Err(error) => Result::Err(error)?,
+  }
+  match object {
+    Option::Some({ kind, data }) => with(facts, id, kind, data, "", around),
+    Option::None => told(facts, "error: cannot unpack ${id} from ${shown} at offset ${place}"),
+  }
+}
+
+// What's known of every object, now that all have been looked at. What only links lead to gets a number, too.
+f gathered(there: There, facts: Facts, hash: Hash): Known {
+  let start = { numbers: there.numbers, ids: there.ids }
+  let all = for { id } in facts.lost |start| |s| numbered(s, id)
+  let lost = for { id, kind } in facts.lost { all.numbers.get_or(id, -1) * 8 + code_of(kind) }
+  let kinds = for i in 0..all.ids.length() {
+    // (What a pack should have, and hasn't, counts as not being there.)
+    if i >= there.ids.length() { 0 }
+    else if i >= there.looked { UNREAD }
+    else if i < there.alone { BAD }
+    else { 0 }
+  }
+  Known {
+    numbers: all.numbers,
+    ids: all.ids,
+    kinds: for (i, number) in facts.numbers.enumerate() |kinds| |kinds|
+      kinds.set(number, facts.kinds[i]),
+    starts: for (i, number) in facts.numbers.enumerate() |for _ in kinds { -1 }| |starts|
+      starts.set(number, facts.starts[i]),
+    links: if lost.length() == 0 {
+      facts.links
+    } else {
+      for link in facts.links { if link < 0 { lost[-1 - link] } else { link } }
+    },
+  }
+}
+
+// The files `.gitmodules` and `.gitattributes`, which only trees say are that.
+f in_special(repo: Repo, known: Known, facts: Facts, around: Around, tell: f(Line)): Task<i32> {
+  let all = [
+    (facts.modules.distinct(), "gitmodules", special::in_modules),
+    (facts.attributes.distinct(), "gitattributes", special::in_attributes),
+  ]
+  for (ids, name, look) in all |0i32| |status| for id in ids |status| |status| {
+    let number = known.numbers.get_or(id, -1)
+    let kind = if number < 0 { 0 } else { known.kinds[number] }
+    let broken = if kind == 0 || kind == BAD {
+      [rules::Broken { rule: name + "Missing", why: "unable to read .${name} blob" }]
+    } else if kind != BLOB && kind != UNREAD {
+      [rules::Broken { rule: name + "Blob", why: "non-blob found at .${name}" }]
+    } else {
+      match repo.store.read_if_there(id).await {
+        Result::Ok(Option::Some(object)) => look(object.data),
+        _ => [],
+      }
+    }
+    let kept = around.rules.kept(id, broken, false)
+    let word = if kind == 0 || kind >= UNREAD { "blob" } else { KINDS[kind] }
+    for (one, level) in kept { tell(shown(word, id, one, level)) }
+    if kept.any(f((_, level)) = level == Level::Error) { status | IN_OBJECTS } else { status }
+  }
+}
+
+// Whether all links lead to what they say.
+f wrong_kinds(known: Known, tell: f(Line)): i32 = for (
+  number,
+  start,
+) in known.starts.enumerate() where start >= 0 |0i32| |status|
+  for i in start + 1..start + 1 + known.links[start] |status| |status| {
+    let link = known.links[i]
+    let (to, kind) = (link / 8, link % 8)
+    let own = known.kinds[to]
+    if own == kind || own == 0 || own >= UNREAD {
+      status
+    } else {
+      tell(wrong("error: object ${known.ids[to]} is a ${KINDS[own]}, not a ${KINDS[kind]}"))
+      tell(wrong("error in ${KINDS[known.kinds[number]]} ${known.ids[number]}: broken links"))
+      status | IN_OBJECTS
+    }
+  }
+
+// Following links from what's in use. `due` has those to go on from: the first `count` of it.
+struct Walk {
+  known: Known,
+  reached: [boolean],
+  due: [i32],
+  count: i32,
+  wanted: Map<i32, i32>, // of what kind those should be that aren't there
+  names: Map<i32, string>, // how to find each, if that's asked for
+  refs: i32, // how many refs lead to something
+  status: i32,
+}
+
+f failed(walk: Walk, tell: f(Line), text: string, status: i32): Walk {
+  tell(wrong(text))
+  Walk { ...walk, status: walk.status | status }
+}
+
+f is_lost(kind: i32): boolean = kind == 0 || kind == BAD
+
+// The number of the object `id`: -1 if it isn't there.
+f number_of(walk: Walk, id: Oid): i32 {
+  let number = walk.known.numbers.get_or(id, -1)
+  if number >= 0 && !is_lost(walk.known.kinds[number]) { number } else { -1 }
+}
+
+// Gives `id` a number, if it has none. It isn't there, then.
+f with_one(walk: Walk, id: Oid): Walk = if walk.known.numbers.has(id) {
+  walk
+} else {
+  let { known } = walk
+  Walk {
+    ...walk,
+    known: Known {
+      ...known,
+      numbers: known.numbers.set(id, known.ids.length()),
+      ids: known.ids.push(id),
+      kinds: known.kinds.push(0),
+      starts: known.starts.push(-1),
+    },
+    reached: walk.reached.push(false),
+  }
+}
+
+f named(walk: Walk, number: i32, name: string): Walk = if name == "" || walk.names.has(number) {
+  walk
+} else {
+  Walk { ...walk, names: walk.names.set(number, name) }
+}
+
+f described(walk: Walk, number: i32): string {
+  let id = walk.known.ids[number]
+  match walk.names.get(number) { Option::Some(name) => "${id} (${name})", Option::None => "${id}" }
+}
+
+// `link` is in use, as the object `from` leads to it, or if that's -1, something else.
+f mark(walk: Walk, link: i32, from: i32, tell: f(Line)): Walk {
+  let (number, kind) = (link / 8, link % 8)
+  if walk.reached[number] {
+    walk
+  } else {
+    let walk = Walk { ...walk, reached: walk.reached.set(number, true) }
+    if is_lost(walk.known.kinds[number]) {
+      let walk = Walk { ...walk, wanted: walk.wanted.set(number, kind) }
+      if from < 0 || walk.known.kinds[number] == BAD {
+        walk
+      } else {
+        let line = f(start: string, kind: i32, number: i32): string =
+          "${start} ${KINDS[kind].pad_start(7)} ${described(walk, number)}"
+        tell(
+          answer(
+            line("broken link from", walk.known.kinds[from], from)
+              + "\n"
+              + line("              to", kind, number),
+          ),
+        )
+        Walk { ...walk, status: walk.status | IN_LINKS }
+      }
+    } else {
+      let due = if walk.count < walk.due.length() {
+        walk.due.set(walk.count, link)
+      } else {
+        walk.due.push(link)
+      }
+      Walk { ...walk, due, count: walk.count + 1 }
+    }
+  }
+}
+
+// The kind of the object `number`: 0 if that can't be found out.
+f kind_of(repo: Repo, known: Known, number: i32): Task<i32> = if known.kinds[number] != UNREAD {
+  known.kinds[number]
+} else {
+  match repo.store.about(known.ids[number]).await {
+    Result::Ok(Option::Some({ kind })) => code_of(kind),
+    _ => 0,
+  }
+}
+
+f begin(repo: Repo, order: Order, known: Known, tell: f(Line)): Task<Result<Walk, GitError>> {
+  let start = Walk {
+    known,
+    reached: for _ in known.ids { false },
+    due: [],
+    count: 0,
+    wanted: [:],
+    names: [:],
+    refs: 0,
+    status: 0,
+  }
+  let others = match io_if_there(file::list(repo.folder + "/worktrees").await)? {
+    Option::Some(names) => for name in names.sort() {
+      ("worktrees/${name}/", "${repo.folder}/worktrees/${name}")
+    },
+    Option::None => [],
+  }
+  let trees = [("", repo.folder)] + others
+  let walk = if order.heads.length() > 0 {
+    from_names(repo, order, start, tell).await?
+  } else {
+    from_refs(repo, order, start, trees, tell).await?
+  }
+  if order.index || order.heads.length() == 0 {
+    for (_, folder) in trees |walk| |walk| from_index(
+      repo,
+      order,
+      walk,
+      if folder == repo.folder { repo.index } else { folder + "/index" },
+      tell,
+    ).await?
+  } else {
+    walk
+  }
+}
+
+f from_names(repo: Repo, order: Order, walk: Walk, tell: f(Line)): Task<Result<Walk, GitError>> =
+  for text in order.heads |walk| |walk| match revision::find(repo, text).await? {
+    Option::None =>
+      failed(walk, tell, "error: invalid parameter: expected sha1, got '${text}'", IN_OBJECTS),
+    Option::Some(id) => {
+      let number = number_of(walk, id)
+      if number < 0 {
+        failed(walk, tell, "error: ${id}: object missing", IN_OBJECTS)
+      } else {
+        let link = number * 8 + kind_of(repo, walk.known, number).await
+        mark(named(walk, number, if order.names { text } else { "" }), link, -1, tell)
+      }
+    },
+  }
+
+f from_refs(
+  repo: Repo,
+  order: Order,
+  walk: Walk,
+  trees: [(string, string)],
+  tell: f(Line),
+): Task<Result<Walk, GitError>> {
+  let listed = repo.refs.list().await?
+  let zero = repo.hash.zero()
+  let empty = for name in listed.broken + listed.empty { (name, zero) }
+  let all = (empty + (for one in listed.refs { (one.name, one.id) })).sort_by(f((name, _)) = name)
+  let walk = for (name, id) in all |walk| |walk| from_ref(repo, order, walk, name, id, tell).await
+  let walk = for (start, folder) in trees |walk| |walk| {
+    from_head(repo, order, walk, refs::open(folder, repo.hash), start + "HEAD", tell).await
+  }
+  let walk = if !order.logs {
+    walk
+  } else {
+    for (start, folder) in trees |walk| |walk| {
+      let of_tree = refs::open(folder, repo.hash)
+      let names = uses::logged(folder + "/logs", "").await?.sort_by(f(name) = (
+        if name == "HEAD" { 1 } else { 0 },
+        name,
+      ))
+      for name in names |walk| |walk|
+        from_log(order, walk, start + name, of_tree.log(name).await, tell)?
+    }
+  }
+  if walk.refs == 0 { tell(wrong("notice: No default references")) }
+  walk
+}
+
+f from_ref(repo: Repo, order: Order, walk: Walk, name: string, id: Oid, tell: f(Line)): Task<Walk> {
+  let number = number_of(walk, id)
+  if number < 0 {
+    failed(walk, tell, "error: ${name}: invalid sha1 pointer ${id}", IN_LINKS)
+  } else {
+    let kind = kind_of(repo, walk.known, number).await
+    let is_branch =
+      name.starts_with("refs/heads/") || name.ends_with("HEAD") && !name.starts_with("refs/")
+    let walk = if is_branch && kind != COMMIT {
+      failed(walk, tell, "error: ${name}: not a commit", IN_REFS)
+    } else {
+      walk
+    }
+    let walk = named(walk, number, if order.names { name } else { "" })
+    mark(Walk { ...walk, refs: walk.refs + 1 }, number * 8 + kind, -1, tell)
+  }
+}
+
+f from_head(
+  repo: Repo,
+  order: Order,
+  walk: Walk,
+  of_tree: refs::Refs,
+  name: string,
+  tell: f(Line),
+): Task<Walk> {
+  let target = match of_tree.read("HEAD").await {
+    Result::Ok(target) => target,
+    Result::Err(_) => Option::None,
+  }
+  match target {
+    Option::None => failed(walk, tell, "error: invalid ${name}", IN_REFS),
+    Option::Some(refs::Target::Id(id)) => if id.is_zero() {
+      failed(walk, tell, "error: ${name}: detached HEAD points at nothing", IN_REFS)
+    } else {
+      from_ref(repo, order, walk, name, id, tell).await
+    },
+    Option::Some(refs::Target::Name(to)) => {
+      let is_branch = to.starts_with("refs/heads/")
+      let walk = if is_branch {
+        walk
+      } else {
+        failed(walk, tell, "error: ${name} points to something strange (${to})", IN_REFS)
+      }
+      match repo.refs.resolve(to).await {
+        Result::Err(_) => failed(walk, tell, "error: invalid ${name}", IN_REFS),
+        Result::Ok(Option::Some({ id })) => from_ref(repo, order, walk, name, id, tell).await,
+        Result::Ok(Option::None) => {
+          if is_branch {
+            tell(wrong("notice: ${name} points to an unborn branch (${to.slice(11)})"))
+          }
+          walk
+        },
+      }
+    },
+  }
+}
+
+f from_log(
+  order: Order,
+  walk: Walk,
+  name: string,
+  log: Result<[refs::Logged], GitError>,
+  tell: f(Line),
+): Result<Walk, GitError> = match log {
+  Result::Ok(all) => for { from, to, by } in all.reverse() |walk| |walk|
+    for id in [from, to] where !id.is_zero() |walk| |walk| {
+      let number = number_of(walk, id)
+      if number < 0 {
+        failed(walk, tell, "error: ${name}: invalid reflog entry ${id}", IN_LINKS)
+      } else {
+        let named = named(walk, number, if order.names { "${name}@{${by.time}}" } else { "" })
+        // (Only commits have to do with a branch's past, and nearly all are. Their kind is only needed if they haven't
+        // been looked at, and then they're read.)
+        let kind = walk.known.kinds[number]
+        mark(named, number * 8 + (if kind == UNREAD { COMMIT } else { kind }), -1, tell)
+      }
+    },
+  Result::Err(GitError::Damaged { why }) =>
+    failed(walk, tell, "error: ${name}: its log can't be read: ${why}", IN_REFS),
+  Result::Err(error) => Result::Err(error)?,
+}
+
+f from_index(
+  repo: Repo,
+  order: Order,
+  walk: Walk,
+  path: string,
+  tell: f(Line),
+): Task<Result<Walk, GitError>> {
+  let { hash } = repo
+  let index = index::open(path, hash, summed=true).await?
+  let start = if path == repo.index { "" } else { repo.shown(path) }
+  let walk = for entry in index.entries where entry.mode != object::SUBMODULE |walk| |walk| {
+    let walk = with_one(walk, entry.id)
+    let number = walk.known.numbers.get_or(entry.id, -1)
+    let walk =
+      named(walk, number, if order.names { "${start}:${entry.path.to_text_lossy()}" } else { "" })
+    mark(walk, number * 8 + BLOB, -1, tell)
+  }
+  let lost = f(walk: Walk, id: Oid, what: string): Walk = failed(
+    walk,
+    tell,
+    "error: ${id}: invalid sha1 pointer in ${what} of ${repo.shown(path)}",
+    IN_REFS,
+  )
+  // (If a folder's isn't there, those in it don't count either.)
+  let trees =
+    (for { key, value } in index.known(hash) { (key, value.id) }).sort_by(f((path, _)) = path)
+  let start = { walk, gone: Option::None }
+  let done = for (path, id) in trees |start| |s| {
+    let is_in = match s.gone {
+      Option::Some(folder) => folder == b"" || path.starts_with(folder + b"/"),
+      Option::None => false,
+    }
+    let number = number_of(s.walk, id)
+    if is_in {
+      s
+    } else if number < 0 {
+      { walk: lost(s.walk, id, "cache-tree"), gone: Option::Some(path) }
+    } else {
+      let walk = named(s.walk, number, if order.names { ":" } else { "" })
+      { ...s, walk: mark(walk, number * 8 + TREE, -1, tell) }
+    }
+  }
+  for entry in index.settled(hash) where entry.mode != object::SUBMODULE |done.walk| |walk| {
+    let number = number_of(walk, entry.id)
+    if number < 0 {
+      lost(walk, entry.id, "resolve-undo")
+    } else {
+      mark(walk, number * 8 + BLOB, -1, tell)
+    }
+  }
+}
+
+// Reads what the object `number` leads to, as nobody has looked at it. `kind` is what it should be.
+f learned(
+  repo: Repo,
+  walk: Walk,
+  number: i32,
+  kind: i32,
+  tell: f(Line),
+): Task<Result<Walk, GitError>> {
+  let id = walk.known.ids[number]
+  let (object, why) = if kind == BLOB {
+    (Option::None, "")
+  } else {
+    match repo.store.read_if_there(id).await {
+      Result::Ok(object) => (object, ""),
+      Result::Err(GitError::Damaged { what, why }) => (Option::None, "${what} is damaged: ${why}"),
+      Result::Err(error) => Result::Err(error)?,
+    }
+  }
+  let wanted = kind
+  let (kind, links, why) = match object {
+    Option::Some({ kind, data }) => {
+      let looked = content::look(id, kind, data, repo.hash, false)
+      let why = match looked.unread {
+        Option::Some(why) => if why == "" { "${id}: object could not be parsed" } else { why },
+        Option::None => match looked.broken.find(f(one) = one.rule == "") {
+          Option::Some(one) => one.why,
+          Option::None => "",
+        },
+      }
+      let links = if kind == Kind::Commit && repo.shallow.has(id) {
+        looked.links.slice(0, 1)
+      } else {
+        looked.links
+      }
+      (code_of(kind), links, why)
+    },
+    Option::None => (if why == "" { kind } else { BAD }, [], why),
+  }
+  let walk = if why == "" {
+    walk
+  } else {
+    let known = Walk { ...walk, wanted: walk.wanted.set(number, wanted) }
+    failed(known, tell, "error: ${why}", IN_LINKS)
+  }
+  let walk = for link in links |walk| |walk| with_one(walk, link.id)
+  let { known } = walk
+  let start = known.links.length()
+  Walk {
+    ...walk,
+    known: Known {
+      ...known,
+      kinds: known.kinds.set(number, kind),
+      starts: known.starts.set(number, start),
+      links: for link in links |known.links.push(links.length())| |all|
+        all.push(known.numbers.get_or(link.id, -1) * 8 + code_of(link.kind)),
+    },
+  }
+}
+
+// Goes on until everything that's in use has been marked.
+f follow(repo: Repo, order: Order, walk: Walk, tell: f(Line)): Task<Result<Walk, GitError>> =
+  while walk.count > 0 |walk| |walk| {
+    let link = walk.due[walk.count - 1]
+    let number = link / 8
+    let walk = Walk { ...walk, count: walk.count - 1 }
+    let walk = if walk.known.starts[number] >= 0 {
+      walk
+    } else {
+      learned(repo, walk, number, link % 8, tell).await?
+    }
+    let start = walk.known.starts[number]
+    let count = walk.known.links[start]
+    let names = match walk.names.get(number) {
+      Option::Some(name) where count > 0 => {
+        // (It may be somewhere that `store` doesn't get to, as with a damaged index.)
+        match repo.store.read_if_there(walk.known.ids[number]).await {
+          Result::Ok(Option::Some(object)) => names_in(name, object, repo.hash)?,
+          _ => [],
+        }
+      },
+      _ => [],
+    }
+    let walk = for (i, name) in names.enumerate() where i < count |walk| |walk|
+      named(walk, walk.known.links[start + 1 + i] / 8, name)
+    for i in start + 1..start + 1 + count |walk| |walk|
+      mark(walk, walk.known.links[i], number, tell)
+  }
+
+// How to find each of what the object called `name` leads to.
+f names_in(name: string, object: object::Object, hash: Hash): Result<[string], GitError> =
+  match object.kind {
+    Kind::Blob => [],
+    Kind::Tag => [name],
+    Kind::Tree => for entry in object::read_tree(object.data, hash)? where entry.mode
+      != object::SUBMODULE {
+      name + entry.name.to_text_lossy() + (if entry.is_folder() { "/" } else { "" })
+    },
+    Kind::Commit => {
+      let count = object::read_links(object.data, hash)?.parents.length()
+      // (`main~3`'s parent is `main~4`.)
+      let at = name.last_index_of("~")
+      let (start, far) = match if at < 0 {
+        Option::None
+      } else {
+        text::decimal(name.slice(at + 1).to_bytes())
+      } {
+        Option::Some(far) => (name.slice(0, at), far),
+        Option::None => (name, 0i64),
+      }
+      let parents = for i in 0..count {
+        if i == 0 { "${start}~${far + 1i64}" } else { "${name}^${i + 1}" }
+      }
+      [name + ":"] + parents
+    },
+  }
+
+// Says what isn't there, and what isn't in use. It gives what was wrong.
+f leftovers(repo: Repo, order: Order, walk: Walk, tell: f(Line)): Task<Result<i32, GitError>> {
+  let count = walk.known.ids.length()
+  let walk = for number in 0..count where !walk.reached[number]
+    && walk.known.kinds[number] == UNREAD |walk| |walk|
+    learned(repo, walk, number, kind_of(repo, walk.known, number).await, tell).await?
+  let { known, reached } = walk
+  let unused = for _ in known.ids { true }
+  let unused = for number in 0..count where !reached[number]
+    && known.starts[number] >= 0 |unused| |unused| {
+    let start = known.starts[number]
+    for i in start + 1..start + 1 + known.links[start] |unused| |unused|
+      unused.set(known.links[i] / 8, false)
+  }
+  for (number, kind) in known.kinds.enumerate() |0i32| |status| {
+    if is_lost(kind) {
+      if reached[number] {
+        tell(answer("missing ${KINDS[walk.wanted.get_or(number, 0)]} ${described(walk, number)}"))
+      }
+    } else if !reached[number] {
+      let what = "${KINDS[kind]} ${described(walk, number)}"
+      if order.unreachable {
+        tell(answer("unreachable ${what}"))
+      } else if unused[number] {
+        if order.dangling { tell(answer("dangling ${what}")) }
+        if order.keeps { keep(repo, known.ids[number], kind).await? }
+      }
+    }
+    if is_lost(kind) && reached[number] { status | IN_LINKS } else { status }
+  }
+}
+
+// Puts what nothing leads to where it can be found.
+f keep(repo: Repo, id: Oid, kind: i32): Task<Result<boolean, GitError>> {
+  let folder = "${repo.folder}/lost-found/${if kind == COMMIT { "commit" } else { "other" }}"
+  io(file::make_folder(folder).await)?
+  let data = if kind == BLOB { repo.store.read(id).await?.data } else { "${id}\n".to_bytes() }
+  io(file::write_bytes("${folder}/${id}", data).await)?
+  true
+}

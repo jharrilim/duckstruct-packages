@@ -1,0 +1,100 @@
+// Whether commits did the same to the files, wherever each did it: the same lines came and went, with the same ones around
+// them. Spaces don't count, nor the numbers of the lines.
+use checkout
+use diff
+use diff::{ File, Pair, Source }
+use diff::show
+use diff::show::{ Manner }
+use error::{ GitError }
+use index
+use object
+use object::{ Kind }
+use oid::{ Oid }
+use repository::{ Repo }
+use text
+
+// Those of `ids` that did the same as one of `others`. None of them is to be a merge.
+pub f done_by(repo: Repo, top: string, ids: [Oid], others: [Oid]): Task<Result<[Oid], GitError>> {
+  // (Only commits that changed the same files need to be looked at more closely.)
+  let nothing: Map<bytes, [Oid]> = [:]
+  let outlines = for id in ids {
+    let pairs = pairs_of(repo, id).await?
+    if pairs.length() == 0 { b"" } else { outline(pairs) }
+  }
+  let near = if ids.length() == 0 {
+    nothing
+  } else {
+    for id in others |nothing| |all| {
+      let pairs = pairs_of(repo, id).await?
+      let key = outline(pairs)
+      if pairs.length() > 0 && outlines.contains(key) {
+        all.set(key, all.get_or(key, []).push(id))
+      } else {
+        all
+      }
+    }
+  }
+  let none: Map<bytes, [bytes]> = [:]
+  let all = for key in near.keys() |none| |all|
+    all.set(key, for id in near.get_or(key, []) { patch(repo, top, id).await? })
+  for i in 0..ids.length() where all.has(outlines[i])
+    && all.get_or(outlines[i], []).contains(patch(repo, top, ids[i]).await?) { ids[i] }
+}
+
+f pairs_of(repo: Repo, id: Oid): Task<Result<[Pair], GitError>> {
+  let links = repo.store.links(id).await?
+  let old = if links.parents.length() == 0 || repo.shallow.has(id) {
+    Option::None
+  } else {
+    Option::Some(checkout::tree_of(repo, links.parents[0]).await?)
+  }
+  diff::trees(repo.store, old, Option::Some(links.tree)).await?
+}
+
+f outline(pairs: [Pair]): bytes = for pair in pairs |b""| |all| all + outline_of(pair)
+
+// (That a file's mode changed isn't in it, as git doesn't have it either.)
+f outline_of(pair: Pair): bytes {
+  let mode = f(file: File) = if file.mode == 0 { b"-" } else { b"+" }
+  let one = if pair.old.mode == 0 || pair.new.mode == 0 {
+    "${pair.old.mode}:${pair.new.mode}"
+  } else {
+    ""
+  }
+  pair.old.path + b"\0" + mode(pair.old) + mode(pair.new) + one.to_bytes() + b"\n"
+}
+
+f patch(repo: Repo, top: string, id: Oid): Task<Result<bytes, GitError>> {
+  let pairs = pairs_of(repo, id).await?
+  let attributes = diff::attributes_for(repo, top, index::EMPTY, pairs).await?
+  let source = Source { repo, top, index: index::EMPTY, attributes }
+  for pair in pairs |b""| |all| {
+    let lines = text::lines(show::text_of(source, pair, Manner {}).await?)
+    let start = lines.position(f(line) = line.starts_with(b"@@ "))
+    let body = match start {
+      Option::Some(start) => for line in lines.slice(
+        start,
+      ) |b""| |all| if line.starts_with(b"@@ ") {
+        all
+      } else {
+        all + without_spaces(line)
+      },
+      // (There's nothing to see of one that isn't text.)
+      Option::None => if lines.any(f(line) = line.starts_with(b"Binary files ")) {
+        "${pair.old.id}${pair.new.id}".to_bytes()
+      } else {
+        b""
+      },
+    }
+    all + outline_of(pair) + body
+  }
+}
+
+f without_spaces(line: bytes): bytes {
+  let done = for i in 0..line.length() |{ kept: b"", from: 0i32 }| |s| if text::is_space(line[i]) {
+    { kept: s.kept + line.slice(s.from, i), from: i + 1 }
+  } else {
+    s
+  }
+  done.kept + line.slice(done.from)
+}

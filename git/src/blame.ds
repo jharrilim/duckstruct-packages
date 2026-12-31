@@ -1,0 +1,658 @@
+// Who last changed each line of a file.
+//
+// All lines are put down to the latest commit at first. The commits have their turn, the latest first, and each passes
+// on to its parents the lines that they had already. What none of them had is its own.
+use attributes
+use convert
+use diff
+use diff::{ Pair }
+use diff::lines
+use diff::lines::{ Change }
+use diff::patch
+use error::{ GitError }
+use file
+use file::{ FileKind }
+use head
+use index
+use index::{ Entry, Index }
+use object
+use object::{ Kind, Links }
+use oid::{ Hash, Oid }
+use queue
+use queue::{ Queue }
+use rename
+use rename::{ Side }
+use repository::{ Repo }
+use status
+use text
+use tree
+use tree::{ Finder }
+use walk
+use walk::{ Source, Step }
+use worktree
+
+pub struct Order {
+  source: Source,
+  lines: lines::Look = lines::Look {},
+  first_parent: boolean = false,
+  roots: boolean = false, // whether a commit without parents is like any other, and not where history was cut off
+  // The commits to look at. What's still left at one of those that lead to them is put down to it.
+  inside: Option<Map<Oid, boolean>> = Option::None,
+  // How many letters and digits lines need, at least, to be looked for elsewhere: in the same file, and in others.
+  moved: Option<i32> = Option::None,
+  copied: Option<i32> = Option::None,
+  reach: Reach = Reach::Changed,
+}
+
+// Where lines may have been copied from: a file that the same commit changed, or any at all if the file is new then, or
+// always.
+pub enum Reach { Changed, AllForNew, All }
+
+// A file as a commit had it.
+pub struct Place { commit: Oid, path: bytes }
+
+// Some lines that are next to each other, counted from 0.
+pub struct Piece {
+  at: i32, // in the file asked for
+  count: i32,
+  place: Place, // where they were put in
+  from: i32, // and as which lines
+  before: Option<Place>, // the file that they weren't in yet
+  is_edge: boolean, // whether they may be older: it's one of the commits that aren't to be looked at
+}
+
+// What's in the working tree, for lines that aren't in any commit yet.
+pub struct Unsaved { mode: i32, data: bytes, index: Index, parents: [Oid] }
+
+// Some lines of the file asked for that a commit has as well.
+struct Held { at: i32, count: i32, from: i32 }
+
+// A file of a commit, and the lines in it that are still to be put down to something, in the order they have there.
+struct File {
+  path: bytes,
+  mode: i32,
+  id: Oid,
+  held: [Held] = [],
+  text: Option<bytes> = Option::None, // what's in it, once it's read
+}
+
+struct State {
+  waiting: Queue<Step>,
+  files: Map<Oid, [File]>, // of the commits that are waiting
+  found: [Piece],
+  finder: Finder,
+}
+
+// A commit, and the file there that the one at hand was, if there was one.
+struct Parent { step: Step, file: Option<File> }
+
+// The kind of thing that a mode is for.
+let TYPE = 0xf000
+
+// The file `path` as it would be if what's in the working tree were committed now, or with `data` in it instead. The
+// first of the commits that it's compared with is `head`. It's `None` if none of them has it, and neither has the index.
+pub f here(
+  repo: Repo,
+  head: Oid,
+  path: bytes,
+  data: Option<bytes>,
+): Task<Result<Option<Unsaved>, GitError>> {
+  let top = match repo.work_tree { Option::Some(top) => top, Option::None => "" }
+  let parents = [head] + (if data is Option::None { head::merged(repo).await? } else { [] })
+  let source = Source { store: repo.store, shallow: repo.shallow }
+  let is_there = for id in parents |false| |is_there| if is_there {
+    true
+  } else {
+    let step = walk::step_at(source, id).await?
+    match tree::at(repo.store, step.links.tree, path).await? {
+      Option::Some(entry) => !entry.is_folder() && path.length() > 0,
+      Option::None => false,
+    }
+  }
+  let index = index::open(repo.index, repo.hash).await?
+  let stages = index.stages(path)
+  if !is_there && stages.length() == 0 {
+    Option::None
+  } else {
+    let (mode, data) = match data {
+      Option::Some(data) => {
+        let attributes = attributes::read(repo, top, index, [worktree::folder_of(path)]).await?
+        let change = convert::for_path(repo.config, attributes, path)
+        (object::FILE, convert::to_git(change, path, data)?.data)
+      },
+      Option::None => {
+        let info = match file::info(worktree::place(top, path), follow_links=false).await {
+          Result::Ok(info) => info,
+          Result::Err(_) => Result::Err(GitError::Invalid {
+            why: "Cannot lstat '${path.to_text_lossy()}': No such file or directory",
+          })?,
+        }
+        let mode = if info.kind is FileKind::Link { object::LINK } else { object::FILE }
+        (mode, worktree::contents(repo, top, index, [path]).await?[0])
+      },
+    }
+    let entry = Entry { path, mode, id: object::id_of(repo.hash, Kind::Blob, data) }
+    let at = index.place(path)
+    let entries = index.entries.slice(0, at).push(entry) + index.entries.slice(at + stages.length())
+    Option::Some(Unsaved { mode, data, index: Index { ...index, entries }, parents })
+  }
+}
+
+let LATEST: i64 = 9223372036854775807i64
+
+// The lines `asked` for, each from one up to another, of the file `path` in the commit `id`, in the order in which
+// they're found. With `unsaved`, it's the file in the working tree, and `id` is made up.
+pub f run(
+  repo: Repo,
+  order: Order,
+  id: Oid,
+  path: bytes,
+  asked: [(i32, i32)],
+  unsaved: Option<Unsaved> = Option::None,
+): Task<Result<[Piece], GitError>> {
+  let held = for (start, end) in asked where end > start {
+    Held { at: start, count: end - start, from: start }
+  }
+  let none = State { waiting: Queue {}, files: [:], found: [], finder: tree::finder(repo.store) }
+  let start = match unsaved {
+    Option::Some(unsaved) => {
+      let links = Links { tree: repo.hash.zero(), parents: unsaved.parents, time: LATEST }
+      let blob = object::id_of(repo.hash, Kind::Blob, unsaved.data)
+      let text = Option::Some(unsaved.data)
+      given(none, Step { id, links }, File { path, mode: unsaved.mode, id: blob, held, text })
+    },
+    Option::None => {
+      let step = walk::step_at(order.source, id).await?
+      match tree::at(repo.store, step.links.tree, path).await? {
+        Option::Some(entry) =>
+          given(none, step, File { path, mode: entry.mode, id: entry.id, held }),
+        Option::None => none,
+      }
+    },
+  }
+  (while s.waiting.count > 0 |start| |s| {
+    let step = s.waiting.items[0].item
+    let files = files_of(s, step.id)
+    let taken = State {
+      ...s,
+      waiting: queue::without_first(s.waiting),
+      files: s.files.remove(step.id),
+    }
+    for file in files.reverse() |taken| |s| settled(repo, order, s, step, file, unsaved).await?
+  }).found
+}
+
+f files_of(s: State, id: Oid): [File] =
+  match s.files.get(id) { Option::Some(files) => files, Option::None => [] }
+
+// `s` with the lines of `file` waiting for their commit's turn.
+f given(s: State, step: Step, file: File): State = if file.held.length() == 0 {
+  s
+} else {
+  let old = files_of(s, step.id)
+  let at = while at >= 0 && old[at].path != file.path |old.length() - 1| |at| at - 1
+  let all = if at < 0 {
+    old.push(file)
+  } else {
+    let held = (old[at].held + file.held).sort_by(f(held) = held.from)
+    old.set(at, File { ...file, held })
+  }
+  State {
+    ...s,
+    files: s.files.set(step.id, all),
+    waiting: if old.length() > 0 {
+      s.waiting
+    } else {
+      queue::with(s.waiting, step.links.time, step)
+    },
+  }
+}
+
+// `s` with the lines of `file` passed on to the parents of its commit, or put down to that.
+f settled(
+  repo: Repo,
+  order: Order,
+  s: State,
+  step: Step,
+  file: File,
+  unsaved: Option<Unsaved>,
+): Task<Result<State, GitError>> {
+  let is_edge = match order.inside {
+    Option::Some(inside) => step.links.time != LATEST && !inside.has(step.id),
+    Option::None => false,
+  }
+  let ids = if is_edge {
+    []
+  } else if order.first_parent {
+    step.links.parents.slice(0, 1)
+  } else {
+    step.links.parents
+  }
+  let steps = for id in ids { walk::step_at(order.source, id).await? }
+  let nothing: [Parent] = []
+  let named = for step in steps |nothing| |all| {
+    let old = match s.finder.at(step.links.tree, file.path).await? {
+      Option::Some(entry) => if entry.mode & TYPE == file.mode & TYPE {
+        Option::Some(File { path: file.path, mode: entry.mode, id: entry.id })
+      } else {
+        Option::None
+      },
+      Option::None => Option::None,
+    }
+    all.push(Parent { step, file: old })
+  }
+  match unchanged(named, file) {
+    Option::Some((step, old)) => given(s, step, File { ...old, held: file.held, text: file.text }),
+    Option::None => {
+      // Where it isn't there by its name, it may have been moved.
+      let parents = for parent in named {
+        if parent.file is Option::Some {
+          parent
+        } else {
+          let file = former(repo, order, parent.step, step, file, unsaved).await?
+          Parent { ...parent, file }
+        }
+      }
+      match unchanged(parents, file) {
+        Option::Some((step, old)) => given(s, step, File {
+          ...old,
+          held: file.held,
+          text: file.text,
+        }),
+        Option::None => {
+          let file = File { ...file, text: Option::Some(text_of(repo, file).await?) }
+          let left = divided(repo, order, s, step, file, without_doubles(parents), unsaved).await?
+          let before = match parents.find(f(parent) = parent.file is Option::Some) {
+            Option::Some(parent) => match parent.file {
+              Option::Some(old) => Option::Some(Place { commit: parent.step.id, path: old.path }),
+              Option::None => Option::None,
+            },
+            Option::None => Option::None,
+          }
+          let place = Place { commit: step.id, path: file.path }
+          let is_edge = is_edge || step.links.parents.length() == 0 && !order.roots
+          State {
+            ...left.s,
+            found: left.s.found + for { at, count, from } in left.held {
+              Piece { at, count, from, place, before, is_edge }
+            },
+          }
+        },
+      }
+    },
+  }
+}
+
+// The first parent in which nothing in the file was different.
+f unchanged(parents: [Parent], file: File): Option<(Step, File)> {
+  let none: Option<(Step, File)> = Option::None
+  for parent in parents |none| |found| match (found, parent.file) {
+    (Option::None, Option::Some(old)) => if old.id == file.id {
+      Option::Some((parent.step, old))
+    } else {
+      found
+    },
+    _ => found,
+  }
+}
+
+// `parents`, but only the first of those that have the same in the file has it.
+f without_doubles(parents: [Parent]): [Parent] {
+  let id = f(parent: Parent) =
+    match parent.file { Option::Some(file) => Option::Some(file.id), Option::None => Option::None }
+  for i in 0..parents.length() {
+    let own = id(parents[i])
+    if own is Option::Some && parents.slice(0, i).any(f(other) = id(other) == own) {
+      Parent { ...parents[i], file: Option::None }
+    } else {
+      parents[i]
+    }
+  }
+}
+
+f text_of(repo: Repo, file: File): Task<Result<bytes, GitError>> = match file.text {
+  Option::Some(text) => text,
+  Option::None => if file.mode & TYPE == object::SUBMODULE {
+    b""
+  } else {
+    repo.store.read_kind(file.id, Kind::Blob).await?
+  },
+}
+
+// What's different from the commit `old` to `new`, or to what's in the working tree.
+f changed(
+  repo: Repo,
+  old: Step,
+  new: Step,
+  unsaved: Option<Unsaved>,
+): Task<Result<[Pair], GitError>> = match unsaved {
+  Option::Some(unsaved) => if new.links.time == LATEST {
+    diff::staged(repo, Option::Some(old.links.tree), unsaved.index).await?
+  } else {
+    diff::trees(repo.store, Option::Some(old.links.tree), Option::Some(new.links.tree)).await?
+  },
+  Option::None =>
+    diff::trees(repo.store, Option::Some(old.links.tree), Option::Some(new.links.tree)).await?,
+}
+
+// The file in the commit `old` that `file` of `new` was moved from, if it was.
+f former(
+  repo: Repo,
+  order: Order,
+  old: Step,
+  new: Step,
+  file: File,
+  unsaved: Option<Unsaved>,
+): Task<Result<Option<File>, GitError>> {
+  let pairs = changed(repo, old, new, unsaved).await?
+  let side = f(file: diff::File) = Side { path: file.path, mode: file.mode, id: file.id }
+  let gone = for pair in pairs where pair.change is status::Change::Deleted { side(pair.old) }
+  let is_new =
+    pairs.any(f(pair) = pair.change is status::Change::Added && pair.new.path == file.path)
+  if gone.length() == 0 || !is_new {
+    Option::None
+  } else {
+    // (It doesn't matter if another new file is more like the old one, as when a file was copied and moved.)
+    let own = Side { path: file.path, mode: file.mode, id: file.id }
+    let read = f(side: Side): Task<Result<bytes, GitError>> = if side.id == file.id {
+      text_of(repo, file).await?
+    } else {
+      repo.store.read_kind(side.id, Kind::Blob).await?
+    }
+    let moves = rename::find(gone, [own], rename::Look {}, read).await?
+    if moves.length() == 0 {
+      Option::None
+    } else {
+      let from = gone[moves[0].from]
+      Option::Some(File { path: from.path, mode: from.mode, id: from.id })
+    }
+  }
+}
+
+// What's in the file at hand: where each line starts, and how many letters and digits come before it.
+struct Own { text: bytes, starts: [i32], letters: [i32], look: patch::Look }
+
+impl Own {
+  // How much there is in some of its lines.
+  f worth(self, held: Held): i32 =
+    self.letters[held.from + held.count] - self.letters[held.from] + 1
+
+  f lines(self, held: Held): bytes =
+    self.text.slice(self.starts[held.from], self.starts[held.from + held.count])
+}
+
+f starts_in(text: bytes): [i32] {
+  let first = [0i32]
+  for line in lines::split(text) |first| |all| all.push(all[all.length() - 1] + line.length())
+}
+
+f letters_in(text: bytes): [i32] {
+  let first = [0i32]
+  for line in lines::split(text) |first| |all| {
+    let count = for byte in line |0i32| |count| if is_letter(byte) { count + 1 } else { count }
+    all.push(all[all.length() - 1] + count)
+  }
+}
+
+f is_letter(byte: u8): boolean =
+  byte >= 97u8 && byte <= 122u8 || byte >= 65u8 && byte <= 90u8 || text::is_digit(byte)
+
+// Some of the lines, where the others are now, and what's left to look at.
+struct Left { s: State, held: [Held] }
+
+// `s` with those lines of `file` that its commit's parents had already passed on to them, and the others.
+f divided(
+  repo: Repo,
+  order: Order,
+  s: State,
+  step: Step,
+  file: File,
+  parents: [Parent],
+  unsaved: Option<Unsaved>,
+): Task<Result<Left, GitError>> {
+  let text = text_of(repo, file).await?
+  let look = patch::Look { context: 0, lines: order.lines }
+  let start = Left { s, held: file.held }
+  let kept = for parent in parents |start| |left| match parent.file {
+    Option::Some(old) => if left.held.length() == 0 {
+      left
+    } else {
+      let before = text_of(repo, old).await?
+      let both = parted(left.held, patch::compare(before, text, look).changes)
+      Left {
+        s: given(left.s, parent.step, File {
+          ...old,
+          held: both.passed,
+          text: Option::Some(before),
+        }),
+        held: both.kept,
+      }
+    },
+    Option::None => left,
+  }
+  if kept.held.length() == 0 || order.moved is Option::None && order.copied is Option::None {
+    kept
+  } else {
+    let own = Own { text, starts: starts_in(text), letters: letters_in(text), look }
+    let least = f(least: Option<i32>) = match least {
+      Option::Some(least) => least,
+      Option::None => 0,
+    }
+    let moved = for parent in parents |kept| |left| match parent.file {
+      Option::Some(old) => if order.moved is Option::None {
+        left
+      } else {
+        elsewhere(repo, left, own, parent.step, [old], least(order.moved)).await?
+      },
+      Option::None => left,
+    }
+    for parent in parents |moved| |left| if order.copied is Option::None
+      || !left.held.any(f(held) = own.worth(held) > least(order.copied)) {
+      left
+    } else {
+      let is_named = match parent.file {
+        Option::Some(old) => f(path: bytes): boolean = path == old.path,
+        Option::None => f(_: bytes): boolean = false,
+      }
+      let is_all = match order.reach {
+        Reach::Changed => false,
+        Reach::AllForNew => !is_named(file.path),
+        Reach::All => true,
+      }
+      let files = if is_all {
+        for found in tree::list(repo.store, parent.step.links.tree, b"", f(_) = true).await? {
+          File { path: found.path, mode: found.entry.mode, id: found.entry.id }
+        }
+      } else {
+        for pair in changed(repo, parent.step, step, unsaved).await? where pair.old.mode != 0 {
+          File { path: pair.old.path, mode: pair.old.mode, id: pair.old.id }
+        }
+      }
+      let files = for file in files where file.mode & TYPE != object::FOLDER
+        && file.mode & TYPE != object::SUBMODULE
+        && !is_named(file.path) { file }
+      elsewhere(repo, left, own, parent.step, files, least(order.copied)).await?
+    }
+  }
+}
+
+// `held` by which of the lines were there before `changes`, with where, and which weren't.
+f parted(held: [Held], changes: [Change]): { kept: [Held], passed: [Held] } {
+  let none: [Held] = []
+  // `i` is the next of `held`, of which the first `done` lines are dealt with, and `c` the next of `changes`. (Lines that
+  // were copied are in several of `held`, so the next one may need changes again that this one is past: those from `first`.)
+  let end = while s.i < held.length() |{
+    i: 0i32,
+    done: 0i32,
+    c: 0i32,
+    first: 0i32,
+    kept: none,
+    passed: none,
+  }| |s| {
+    let { at, count, from } = held[s.i]
+    let start = from + s.done
+    let some = f(lines: i32, shift: i32): Held =
+      Held { at: at + s.done, count: lines, from: start + shift }
+    let on = f(lines: i32) = if s.done + lines == count {
+      { ...s, i: s.i + 1, done: 0i32, c: s.first }
+    } else {
+      { ...s, done: s.done + lines }
+    }
+    let shift = if s.c == 0 {
+      0i32
+    } else {
+      let last = changes[s.c - 1]
+      last.old + last.gone - last.new - last.added
+    }
+    let left = count - s.done
+    if s.c == changes.length() {
+      { ...on(left), passed: s.passed.push(some(left, shift)) }
+    } else {
+      let next = changes[s.c]
+      if next.new + next.added <= start {
+        { ...s, c: s.c + 1, first: if s.done == 0 { s.c + 1 } else { s.first } }
+      } else if next.new > start {
+        let lines = if next.new - start < left { next.new - start } else { left }
+        { ...on(lines), passed: s.passed.push(some(lines, shift)) }
+      } else {
+        let lines = if next.new + next.added - start < left {
+          next.new + next.added - start
+        } else {
+          left
+        }
+        { ...on(lines), kept: s.kept.push(some(lines, 0i32)) }
+      }
+    }
+  }
+  let sorted = f(held: [Held]): [Held] = held.sort_by(f(held) = held.from)
+  { kept: sorted(end.kept), passed: sorted(end.passed) }
+}
+
+// Lines that are in another place too: `count` of them, after `skipped` of those looked for. `file` is which of the files
+// they're in, from the line `from` on.
+struct Match { file: i32, skipped: i32, count: i32, from: i32, worth: i32 }
+
+// `left`, without those lines that are somewhere in `files` of the commit `step`, if they're worth more than `least`. Of
+// some lines, those next to each other that are worth the most go first, and then it's the turn of those around them.
+f elsewhere(
+  repo: Repo,
+  left: Left,
+  own: Own,
+  step: Step,
+  files: [File],
+  least: i32,
+): Task<Result<Left, GitError>> {
+  let none: [Held] = []
+  let is_worth = f(held: Held) = held.count > 0 && own.worth(held) > least
+  let end = while s.looking.length() > 0 |{
+    s: left.s,
+    looking: for held in left.held where is_worth(held) { held },
+    held: for held in left.held where !is_worth(held) { held },
+  }| |s| {
+    let nothing: [Option<Match>] = for _ in s.looking { Option::None }
+    let best = for i in 0..files.length() |nothing| |best| {
+      let text = text_of(repo, files[i]).await?
+      for j in 0..s.looking.length() { matched(own, s.looking[j], text, i, best[j]) }
+    }
+    let now = s.looking
+    for j in 0..now.length() |{ ...s, looking: none }| |s| {
+      let held = now[j]
+      let some = f(skipped: i32, count: i32): Held =
+        Held { at: held.at + skipped, count, from: held.from + skipped }
+      match best[j] {
+        Option::Some(spot) where spot.worth > least => {
+          let end = spot.skipped + spot.count
+          let around = [some(0i32, spot.skipped), some(end, held.count - end)]
+          let found = Held { at: held.at + spot.skipped, count: spot.count, from: spot.from }
+          {
+            s: given(s.s, step, File { ...files[spot.file], held: [found] }),
+            looking: s.looking + for held in around where is_worth(held) { held },
+            held: s.held + for held in around where held.count > 0 && !is_worth(held) { held },
+          }
+        },
+        _ => { ...s, held: s.held.push(held) },
+      }
+    }
+  }
+  Left { s: end.s, held: end.held.sort_by(f(held) = held.from) }
+}
+
+// What's best: `best`, or some of the lines `held` that are in `text`, which is what the file `file` holds.
+f matched(own: Own, held: Held, text: bytes, file: i32, best: Option<Match>): Option<Match> {
+  let changes = patch::compare(text, own.lines(held), own.look).changes
+  for i in 0..changes.length() + 1 |best| |best| {
+    let (start, from) = if i == 0 {
+      (0i32, 0i32)
+    } else {
+      let last = changes[i - 1]
+      (last.new + last.added, last.old + last.gone)
+    }
+    let end = if i < changes.length() { changes[i].new } else { held.count }
+    if end <= start {
+      best
+    } else {
+      let worth = own.worth(Held { at: 0, count: end - start, from: held.from + start })
+      let is_better = match best { Option::Some(best) => worth >= best.worth, Option::None => true }
+      if is_better {
+        Option::Some(Match { file, skipped: start, count: end - start, from, worth })
+      } else {
+        best
+      }
+    }
+  }
+}
+
+// `pieces` in the order of the file, with those that follow each other, and did where they were put in, as one.
+pub f joined(pieces: [Piece]): [Piece] {
+  let none: [Piece] = []
+  for piece in pieces.sort_by(f(piece) = piece.at) |none| |all| {
+    let last = all.length() - 1
+    if last >= 0
+      && all[last].place == piece.place
+      && all[last].at + all[last].count == piece.at
+      && all[last].from + all[last].count == piece.from {
+      all.set(last, Piece { ...all[last], count: all[last].count + piece.count })
+    } else {
+      all.push(piece)
+    }
+  }
+}
+
+test "parts lines by what was there before" {
+  let held = [
+    Held { at: 0, count: 10, from: 0 },
+    Held { at: 20, count: 3, from: 2 },
+    Held { at: 30, count: 2, from: 9 },
+  ]
+  let changes = [
+    Change { old: 1, gone: 0, new: 1, added: 2 },
+    Change { old: 4, gone: 3, new: 6, added: 0 },
+    Change { old: 9, gone: 1, new: 8, added: 1 },
+  ]
+  let shown = f(all: [Held]): string =
+    (for { at, count, from } in all { "${at}+${count}<${from}" }).join(" ")
+  let { kept, passed } = parted(held, changes)
+  assert(shown(kept) == "1+2<1 20+1<2 8+1<8", shown(kept))
+  assert(shown(passed) == "0+1<0 3+3<1 21+2<1 6+2<7 9+1<10 30+2<10", shown(passed))
+}
+
+test "puts lines that follow each other together" {
+  let place = Place { commit: Hash::Sha1.zero(), path: b"a" }
+  let piece = f(at: i32, count: i32, from: i32, path: bytes): Piece = Piece {
+    at,
+    count,
+    place: Place { ...place, path },
+    from,
+    before: Option::None,
+    is_edge: false,
+  }
+  let pieces = [
+    piece(5, 2, 8, b"a"),
+    piece(0, 3, 3, b"a"),
+    piece(3, 2, 6, b"a"),
+    piece(7, 1, 10, b"b"),
+    piece(8, 1, 12, b"b"),
+  ]
+  let shown = for { at, count } in joined(pieces) { "${at}+${count}" }
+  assert(shown == ["0+7", "7+1", "8+1"], shown.join(" "))
+}

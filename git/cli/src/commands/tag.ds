@@ -1,0 +1,372 @@
+use file
+use flags::{ FlagError, Flags, Parsed }
+use git::error::{ GitError, io, io_if_there }
+use git::message
+use git::message::{ Cleanup }
+use git::object
+use git::object::{ Kind }
+use git::oid::{ Oid }
+use git::refs::{ Ref }
+use git::refs::layout
+use git::refs::picked
+use git::repository::{ Repo }
+use git::revision
+use git::tag
+use git::text
+use os
+use root::src::args::{ Usage }
+use root::src::editor
+use root::src::listed
+use root::src::out
+use root::src::out::{ Out }
+use root::src::setup::{ Setup }
+
+pub f flags(): Flags = listed::with_flags(
+  Flags::new("dgit tag", "Lists tags, makes them, and takes them away.")
+    .switch("list", "l", "List those that patterns are for: without this, a name is a new tag's")
+    .optional("lines", "n", "", "1", "List them with so many lines of their messages")
+    .switch("delete", "d", "Take tags away")
+    .switch("verify", "v", "Check tags' signatures")
+    .switch("annotate", "a", "With a message, and who made it")
+    .many("message", "m", "The message. Each more is a paragraph")
+    .option("file", "F", "", "A file to read the message from, or `-` for stdin")
+    .switch("edit", "e", "Change the message in your editor")
+    .switch("sign", "s", "Sign it")
+    .option("local-user", "u", "", "Sign it with this key")
+    .switch("no-sign", "", "Don't sign it, whatever the settings say")
+    .option(
+      "cleanup",
+      "",
+      "strip",
+      "What to take out of the message: strip, whitespace or verbatim",
+    )
+    .switch("force", "f", "Move the tag, if it's there")
+    .switch("create-reflog", "", "Keep a log of where it's been")
+    .optional("color", "", "", "always", "Use the colours that the format asks for")
+    .switch("no-color", "", "Don't use colours")
+    .positional("name", "A tag")
+    .positional("target", "What it's on, if that's not the commit we're on"),
+  "tags",
+)
+
+pub f run(
+  setup: Setup,
+  args: [string],
+): Task<Result<i32, GitError | FlagError | ProcessError | Usage>> {
+  let (status, out) = done(setup, args).await?
+  out.flush()?
+  status
+}
+
+// The editor didn't give one.
+struct NoMessage {}
+impl Error for NoMessage { f message(self) = "no message" }
+
+f bad<T>(why: string): Result<T, GitError> = Result::Err(GitError::Invalid { why })
+
+// `-n3` is `--lines=3`. In `-n 3`, the 3 is a name.
+f with_lines(arg: string): string = match arg.strip_prefix("-n") {
+  Option::Some(count) => if count != "" && count.to_number() is Option::Some {
+    "--lines=${count}"
+  } else {
+    arg
+  },
+  Option::None => arg,
+}
+
+pub f done(
+  setup: Setup,
+  args: [string],
+  out: Out = out::NOTHING,
+): Task<Result<(i32, Out), GitError | FlagError | ProcessError | Usage>> {
+  // (For tags only, that's `HEAD` if there's nothing after it.)
+  let is_bare = args.length() > 0 && args[args.length() - 1] == "--points-at"
+  let args = if is_bare { args + ["HEAD"] } else { args }
+  let given = flags().parse(for arg in listed::joined(args) { with_lines(arg) })?
+  let named = given.rest() + listed::after(given)
+  let repo = setup.open().await?
+  if given.on("verify") {
+    Result::Err(GitError::Unsupported { what: "checking signatures" })?
+  }
+  if given.on("delete") && given.on("list") {
+    Result::Err(Usage { why: "-l and -d can't be used together" })?
+  }
+  let makes =
+    given.on("annotate")
+      || given.all("message").length() > 0
+      || given.get("file") != ""
+      || given.on("sign")
+      || given.on("force")
+  let asks = listed::is_asked(given) || given.get("lines") != ""
+  let lists = given.on("list") || !given.on("delete") && (named.length() == 0 || asks)
+  if makes && (lists || given.on("delete")) {
+    Result::Err(Usage { why: "that's for new tags only" })?
+  }
+  if given.on("delete") && asks {
+    let what = if given.get("lines") != "" {
+      "-n"
+    } else {
+      match ["contains", "no-contains", "points-at", "merged", "no-merged"].find(
+        f(name) = given.get(name) != "",
+      ) {
+        Option::Some(name) => "--${name}",
+        Option::None => "--contains",
+      }
+    }
+    bad("the '${what}' option is only allowed in list mode")?
+  }
+  if lists {
+    (0, list(repo, given, named, out).await?)
+  } else if given.on("delete") {
+    remove(repo, named, out).await?
+  } else {
+    if named.length() > 2 { bad("too many arguments")? }
+    match make(setup, repo, given, named, out).await {
+      Result::Err(error) => if error is NoMessage {
+        os::eprint("Please supply the message using either -m or -F option.")
+        (1, out)
+      } else {
+        Result::Err(error)?
+      },
+      Result::Ok(out) => (0, out),
+    }
+  }
+}
+
+f list(
+  repo: Repo,
+  given: Parsed,
+  patterns: [string],
+  out: Out,
+): Task<Result<Out, GitError | FlagError | ProcessError | Usage>> {
+  let pick = listed::pick_of(repo, given, patterns).await?
+  let { refs, broken } = repo.refs.list("refs/tags/").await?
+  for name in broken { os::eprint("warning: ignoring broken ref ${name}") }
+  let named = for one in refs where picked::is_named(pick, one.name.slice("refs/tags/".length())) {
+    one
+  }
+  let lines = given.get("lines")
+  let format = if given.get("format") != "" {
+    given.get("format")
+  } else if lines != "" {
+    "%(align:15)%(refname:strip=2)%(end) %(contents:lines=${lines})"
+  } else {
+    "%(refname:strip=2)"
+  }
+  let of = f(name: string) = match repo.config.get(name) {
+    Option::Some(value) => value,
+    Option::None => "",
+  }
+  let said = [given.get("color"), of("color.ui"), "auto"].find(f(one) = one != "")
+  let said = match said { Option::Some(said) => said, Option::None => "" }
+  let colors = !given.on("no-color") && out::has_colors(said)
+  let scene = layout::scene(repo, colors=colors).await?
+  listed::put(
+    out,
+    scene,
+    [],
+    picked::picked(repo, named, pick).await?,
+    format,
+    given,
+    "tag.sort",
+  ).await?
+}
+
+f remove(repo: Repo, named: [string], out: Out): Task<Result<(i32, Out), GitError | ProcessError>> {
+  let none: [(string, Oid)] = []
+  let found = for name in named |none| |all| match repo.refs.resolve("refs/tags/" + name).await? {
+    Option::Some(one) => if all.any(f(other) = other.0 == name) {
+      all
+    } else {
+      all.push((name, one.id))
+    },
+    Option::None => {
+      os::eprint("error: tag '${name}' not found.")
+      all
+    },
+  }
+  let is_fine = named.all(f(name) = found.any(f(one) = one.0 == name))
+  repo.refs.remove(for one in found { "refs/tags/" + one.0 }).await?
+  let out = for (name, id) in found |out| |out|
+    out.line("Deleted tag '${name}' (was ${repo.short(id).await?})")?
+  (if is_fine { 0 } else { 1 }, out)
+}
+
+f make(
+  setup: Setup,
+  repo: Repo,
+  given: Parsed,
+  named: [string],
+  out: Out,
+): Task<Result<Out, GitError | ProcessError | NoMessage>> {
+  let (name, messages, path) = (named[0], given.all("message"), given.get("file"))
+  let target = if named.length() > 1 { named[1] } else { "HEAD" }
+  let is_annotated = given.on("annotate") || messages.length() > 0 || path != ""
+  let signs = given.on("sign") || given.get("local-user") != ""
+  let setting = f(name: string) = repo.config.is_on(name, false) && !given.on("no-sign")
+  if signs || setting("tag.gpgsign") || is_annotated && setting("tag.forcesignannotated") {
+    Result::Err(GitError::Unsupported { what: "signing tags (`--no-sign` makes one without)" })?
+  }
+  if messages.length() > 0 && path != "" {
+    bad("options '-F' and '-m' cannot be used together")?
+  }
+  let given_text = if path != "" {
+    if path == "-" {
+      os::stdin().read_to_end().await?
+    } else {
+      match file::read_bytes(path).await {
+        Result::Ok(data) => data,
+        Result::Err(_) =>
+          bad("could not open or read '${repo.prefix}${path}': No such file or directory")?,
+      }
+    }
+  } else {
+    for text in messages |b""| |all|
+      (if all.length() > 0 { all + b"\n\n" } else { all }) + text.to_bytes()
+  }
+  let id = match revision::find(repo, target).await? {
+    Option::Some(id) => id,
+    Option::None => bad("Failed to resolve '${target}' as a valid ref.")?,
+  }
+  let ref = tag::ref_of(name)?
+  let old = repo.refs.resolve(ref).await?
+  if old is Option::Some && !given.on("force") { bad("tag '${name}' already exists")? }
+  let how = match given.get("cleanup") {
+    "strip" => Cleanup::Strip,
+    "whitespace" => Cleanup::Whitespace,
+    "verbatim" => Cleanup::Verbatim,
+    _ => bad("Invalid cleanup mode ${given.get("cleanup")}")?,
+  }
+  let has_text = messages.length() > 0 || path != ""
+  let edits = is_annotated && (!has_text || given.on("edit"))
+  let own = "${repo.folder}/TAG_EDITMSG"
+  let to = if !is_annotated {
+    id
+  } else {
+    let is_nested = match repo.store.about(id).await? {
+      Option::Some(about) => about.kind is Kind::Tag,
+      Option::None => false,
+    }
+    if is_nested && repo.config.is_on("advice.nestedtag", true) {
+      os::eprint("hint: You have created a nested tag. The object referred to by your new tag is
+hint: already a tag. If you meant to tag the object that it points to, use:
+hint: 
+hint: 	git tag -f ${name} ${target}^{}
+hint: Disable this message with \"git config advice.nestedTag false\"")
+    }
+    let comment = match repo.config.get("core.commentchar") {
+      Option::Some(char) => if char == "auto" { "#" } else { char },
+      Option::None => "#",
+    }
+    let text = if edits {
+      let before = match old { Option::Some(one) => one.id, Option::None => id }
+      let start = if has_text {
+        given_text
+      } else if old is Option::Some {
+        body_of(repo, before).await?
+      } else {
+        template(name, comment, how).to_bytes()
+      }
+      io(file::write_bytes(own, start).await)?
+      match editor::edit(repo.config, own, setup.env()?).await? {
+        Option::Some(text) => text,
+        Option::None => Result::Err(NoMessage {})?,
+      }
+    } else {
+      given_text
+    }
+    let text = message::cleaned(text, how, comment=comment)
+    if !has_text && text.length() == 0 { bad("no tag message?")? }
+    tag::write(repo, name, id, text).await?
+  }
+  let was = match tag::put(
+    repo,
+    ref,
+    to,
+    id,
+    moves=given.on("force"),
+    logs=given.on("create-reflog"),
+  ).await {
+    Result::Ok(was) => was,
+    Result::Err(error) => {
+      if edits { os::eprint("The tag message has been left in ${own}") }
+      Result::Err(error)?
+    },
+  }
+  if is_annotated { io_if_there(file::remove(own).await)? }
+  match was {
+    Option::Some(was) => if was != to {
+      out.line("Updated tag '${name}' (was ${repo.short(was).await?})")?
+    } else {
+      out
+    },
+    Option::None => out,
+  }
+}
+
+// The message of the tag `id`, without a signature. It's empty if it isn't an object with one.
+f body_of(repo: Repo, id: Oid): Task<Result<bytes, GitError>> {
+  let object = repo.store.read(id).await?
+  if object.kind is Kind::Tag {
+    let { message } = object::read_tag(object.data, repo.hash)?
+    message.slice(0, layout::signature_at(message))
+  } else {
+    b""
+  }
+}
+
+f template(name: string, comment: string, how: Cleanup): string {
+  let last = if how is Cleanup::Strip {
+    "will be ignored."
+  } else {
+    "will be kept; you may remove them yourself if you want to."
+  }
+  "
+${comment}
+${comment} Write a message for tag:
+${comment}   ${name}
+${comment} Lines starting with '${comment}' ${last}
+"
+}
+
+use git::fixture
+use git::oid::{ Hash }
+use root::src::compared
+
+test "lists tags, makes them, and takes them away, as git does" {
+  for hash in [Hash::Sha1, Hash::Sha256] {
+    with let ours = fixture::branched(hash).await? {
+      with let theirs = fixture::branched(hash).await? {
+        for made in [ours, theirs] {
+          made.git(["config", "core.editor", "sed -i '1s/^/Written/'"]).await?
+        }
+        let run = f(args: [string]) =
+          done(compared::as_git(ours), args.slice(1), out=out::KEPT).await
+        let commands = [
+          [],
+          ["-n"],
+          ["-n9", "v*"],
+          ["--sort=-v:refname", "-l", "v*"],
+          ["--contains", "main"],
+          ["--points-at=main"],
+          ["new"],
+          ["new"],
+          ["-f", "new", "main~"],
+          ["new", "x", "y"],
+          ["-m", "One", "-m", "two\n# three\n\n", "first"],
+          ["-a", "written", "feat/one"],
+          // (The id that a tag with a message had isn't the same in both, as it has the time in it.)
+          ["again"],
+          ["-a", "-f", "again"],
+          ["-m", "x", "--cleanup=verbatim", "of-tag", "first"],
+          ["bad name"],
+          ["other", "nothing"],
+          ["-d", "new", "none"],
+          ["-d", "v1.9", "tree"],
+          ["-n2"],
+        ]
+        compared::same(ours, theirs, for args in commands { ["tag"] + args }, run).await?
+      }
+    }
+  }
+}

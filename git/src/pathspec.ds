@@ -1,0 +1,335 @@
+// The paths that commands are given, such as `src`, `*.ds` and `:!docs`, and what they're for.
+use error::{ GitError, fail }
+use glob
+use glob::{ Glob }
+use path
+use pattern
+use text
+
+pub struct Pathspec {
+  items: [Item], // none for all there is
+}
+
+pub struct Item {
+  given: string, // as it was written
+  path: bytes, // from the top of the working tree. For a folder, it may end in `/`
+  plain: i32, // how much of `path` comes before anything that stands for others
+  wild: Option<Glob>,
+  except: boolean, // to be left out
+  any_case: boolean,
+}
+
+pub let ALL = Pathspec { items: [] }
+
+// How a path is one of those meant. The later ones say more.
+pub enum Match { No, Inside, Above, Pattern, Same }
+
+f rank(one: Match): i32 = match one {
+  Match::No => 0,
+  Match::Inside => 1, // it's in a folder that was named
+  Match::Above => 2, // it's a folder, and what's meant may be in it
+  Match::Pattern => 3,
+  Match::Same => 4,
+}
+
+// Those that `texts` name from the folder `prefix`, which is "" or ends in `/`. `top` is the working tree.
+// If all of them say what to leave out, the rest is all there is in that folder, or everything with `whole`.
+pub f read(
+  texts: [string],
+  prefix: string,
+  top: string,
+  whole: boolean = false,
+): Result<Pathspec, GitError> {
+  let items = for text in texts where text != ":" { item(text, prefix, top)? }
+  if items.length() > 0 && items.all(f(one) = one.except) {
+    let path = if whole { b"" } else { prefix.to_bytes() }
+    let rest = Item {
+      given: ".",
+      path,
+      plain: path.length(),
+      wild: Option::None,
+      except: false,
+      any_case: false,
+    }
+    Pathspec { items: items.push(rest) }
+  } else {
+    Pathspec { items }
+  }
+}
+
+struct Magic {
+  rest: string,
+  top: boolean,
+  except: boolean,
+  any_case: boolean,
+  literal: boolean,
+  paths: boolean,
+}
+
+f item(given: string, prefix: string, top: string): Result<Item, GitError> {
+  if given == "" {
+    fail(GitError::Invalid {
+      why: "empty string is not a valid pathspec. please use . instead if you meant to match all paths",
+    })?
+  }
+  let magic = magic_of(given)?
+  let path = match within(if magic.top { "" } else { prefix }, magic.rest, top) {
+    Result::Ok(path) => path.to_bytes(),
+    Result::Err(_) => Result::Err(GitError::Invalid {
+      why: "${given}: '${given}' is outside repository at '${top}'",
+    })?,
+  }
+  let special = if magic.literal { -1 } else { position(path, pattern::is_special) }
+  Item {
+    given,
+    path,
+    plain: if special < 0 { path.length() } else { special },
+    wild: if special < 0 {
+      Option::None
+    } else {
+      Option::Some(glob::compile(path, paths=magic.paths, any_case=magic.any_case))
+    },
+    except: magic.except,
+    any_case: magic.any_case,
+  }
+}
+
+f position(data: bytes, is_it: f(u8): boolean): i32 {
+  let at = while i < data.length() && !is_it(data[i]) |0i32| |i| i + 1
+  if at == data.length() { -1 } else { at }
+}
+
+// What a `:` at the start says: `:/`, `:!` or `:(top,exclude)`, say.
+f magic_of(given: string): Result<Magic, GitError> {
+  let none = Magic {
+    rest: given,
+    top: false,
+    except: false,
+    any_case: false,
+    literal: false,
+    paths: false,
+  }
+  if given.starts_with(":(") {
+    let end = given.index_of(")")
+    if end < 0 {
+      fail(GitError::Invalid { why: "Missing ')' at the end of pathspec magic in '${given}'" })?
+    }
+    let start = Magic { ...none, rest: given.slice(end + 1) }
+    let magic = for word in given.slice(2, end).split(",") where word
+      != "" |start| |magic| match word {
+      "top" => Magic { ...magic, top: true },
+      "exclude" => Magic { ...magic, except: true },
+      "icase" => Magic { ...magic, any_case: true },
+      "literal" => Magic { ...magic, literal: true },
+      "glob" => Magic { ...magic, paths: true },
+      _ => if word.starts_with("attr:") || word.starts_with("prefix:") {
+        Result::Err(GitError::Unsupported { what: "`${word}` in the pathspec '${given}'" })?
+      } else {
+        Result::Err(GitError::Invalid { why: "Invalid pathspec magic '${word}' in '${given}'" })?
+      },
+    }
+    if magic.literal && magic.paths {
+      fail(GitError::Invalid { why: "${given}: 'literal' and 'glob' are incompatible" })?
+    }
+    magic
+  } else if given.starts_with(":") {
+    let read = while s.at < given.length()
+      && ["/", "!", "^"].contains(given.slice(s.at, s.at + 1)) |{
+      at: 1,
+      magic: none,
+    }| |s| {
+      at: s.at + 1,
+      magic: if given.slice(s.at, s.at + 1) == "/" {
+        Magic { ...s.magic, top: true }
+      } else {
+        Magic { ...s.magic, except: true }
+      },
+    }
+    let next = given.slice(read.at, read.at + 1)
+    if next != ":" && next != "" && "\"#%&',-;<=>@_`~".contains(next) {
+      fail(GitError::Unsupported { what: "Unimplemented pathspec magic '${next}' in '${given}'" })?
+    }
+    Magic { ...read.magic, rest: given.slice(if next == ":" { read.at + 1 } else { read.at }) }
+  } else {
+    none
+  }
+}
+
+// `other`, from the folder `prefix` of the working tree `top`, as a path from its top. A `/` at its end counts.
+pub f within(prefix: string, other: string, top: string): Result<string, GitError> {
+  let outside = GitError::Invalid { why: "'${other}' is outside repository at '${top}'" }
+  let own = if !other.starts_with("/") {
+    prefix + other
+  } else {
+    let whole = path::normalize(other)
+    if whole == top {
+      "."
+    } else if whole.starts_with(if top.ends_with("/") { top } else { top + "/" }) {
+      other.slice(if top.ends_with("/") { top.length() } else { top.length() + 1 })
+    } else {
+      Result::Err(outside)?
+    }
+  }
+  let whole = path::normalize(if own == "" { "." } else { own })
+  if whole == ".." || whole.starts_with("../") || whole.starts_with("/") {
+    Result::Err(outside)?
+  } else if whole == "." {
+    ""
+  } else if ["/", "/.", "/.."].any(f(end) = own.ends_with(end)) && !whole.ends_with("/") {
+    whole + "/"
+  } else {
+    whole
+  }
+}
+
+impl Item {
+  // Whether it's a file or folder by its name, and nothing more.
+  f is_plain(self): boolean = self.wild is Option::None && !self.except && !self.any_case
+
+  f match_of(self, path: bytes, leads: boolean): Match {
+    let (own, length) = (self.path, self.path.length())
+    if length == 0 {
+      Match::Inside
+    } else if self.starts(path, own) && length == path.length() {
+      Match::Same
+    } else if self.starts(path, own) && (own[length - 1] == 47u8 || path[length] == 47u8) {
+      Match::Inside
+    } else if self.is_wild(path) {
+      Match::Pattern
+    } else if !leads {
+      Match::No
+    } else {
+      let end = if path.ends_with(b"/") { path.length() - 1 } else { path.length() }
+      if path.length() < length && own[end] == 47u8 && self.starts(own, path) {
+        Match::Above
+      } else if self.wild is Option::None {
+        Match::No
+      } else {
+        // Anything in it may be, if it starts as the pattern does.
+        if self.starts(path, own.slice(0, self.plain)) { Match::Above } else { Match::No }
+      }
+    }
+  }
+
+  // Whether it's for any of `paths` only as it's in a folder that this names.
+  f is_folder(self, paths: [bytes]): boolean =
+    !paths.any(f(path) = rank(self.match_of(path, false)) > rank(Match::Inside))
+
+  f is_for(self, path: bytes): boolean = !(self.match_of(path, false) is Match::No)
+
+  f is_wild(self, path: bytes): boolean = match self.wild {
+    Option::Some(glob) => self.starts(path, self.path.slice(0, self.plain)) && glob.matches(path),
+    Option::None => false,
+  }
+
+  f starts(self, text: bytes, start: bytes): boolean = if self.any_case {
+    text.length() >= start.length() && glob::same_letters(text.slice(0, start.length()), start)
+  } else {
+    text.starts_with(start)
+  }
+}
+
+impl Pathspec {
+  // The folder that all of what's meant is in: "", or one that ends in `/`.
+  f common(self): bytes {
+    let starts = for item in self.items where !item.except {
+      let plain = if item.any_case { b"" } else { item.path.slice(0, item.plain) }
+      let end = while i > 0 && plain[i - 1] != 47u8 |plain.length()| |i| i - 1
+      plain.slice(0, end)
+    }
+    if starts.length() == 0 {
+      b""
+    } else {
+      for start in starts |starts[0]| |all| {
+        let same = while i < all.length() && i < start.length() && all[i] == start[i] |0i32| |i|
+          i + 1
+        let end = while i > 0 && all[i - 1] != 47u8 |same| |i| i - 1
+        all.slice(0, end)
+      }
+    }
+  }
+
+  // Whether `path`, or something in it, may be one of those meant, by what comes before any pattern.
+  f may_have(self, path: bytes): boolean = self.is_all() || self.items.any(f(item) {
+    let length = if item.plain < path.length() { item.plain } else { path.length() }
+    item.starts(path, item.path.slice(0, length))
+  })
+
+  // Whether one of its items is `path` itself, or something in it, with nothing in that that stands for others.
+  f names(self, path: bytes): boolean = self.items.any(
+    f(item) =
+      !item.except
+        && item.plain >= path.length()
+        && item.starts(item.path, path)
+        && (item.plain == path.length() || item.path[path.length()] == 47u8),
+  )
+
+  f is_all(self): boolean = self.items.length() == 0
+
+  // How `path` is one of those meant. For a folder, `path` ends in `/`, and with `leads` it counts if
+  // something in it may be.
+  f match_of(self, path: bytes, leads: boolean = false): Match = if self.is_all() {
+    Match::Inside
+  } else {
+    let best = for item in self.items where !item.except |Match::No| |best| {
+      let own = item.match_of(path, leads)
+      if rank(own) > rank(best) { own } else { best }
+    }
+    if rank(best) > 0
+      && self.items.any(f(item) = item.except && rank(item.match_of(path, false)) > 0) {
+      Match::No
+    } else {
+      best
+    }
+  }
+
+  // Whether `path` is one of those meant.
+  f matches(self, path: bytes): boolean = self.is_all() || !(self.match_of(path) is Match::No)
+
+  // The same, for one that may be a folder, which ends in `/`: `*.d` is for `a.d/`, and so is `a.d/`.
+  f matches_either(self, path: bytes): boolean =
+    self.matches(path) || path.ends_with(b"/") && self.matches(path.slice(0, path.length() - 1))
+
+  // Those of its items that none of `paths` is one of. If that's all of them, what they say to leave out is for nothing,
+  // too.
+  f idle(self, paths: [bytes]): [Item] {
+    let idle = self.unused(paths)
+    if idle.length() == self.items.count(f(item) = !item.except) { self.items } else { idle }
+  }
+
+  // Those of its items that none of `paths` is one of, but for what they say to leave out.
+  f unused(self, paths: [bytes]): [Item] =
+    for item in self.items where !item.except && !paths.any(f(path) = item.is_for(path)) { item }
+}
+
+test "says what's wrong with a path" {
+  for text in [
+    "",
+    "../x",
+    "a/../../x",
+    "/elsewhere",
+    ":(top",
+    ":(nothing)a",
+    ":(attr:x)a",
+    ":(literal,glob)a",
+    ":#a",
+  ] {
+    assert(read([text], "", "/work/tree") is Result::Err, text)
+  }
+  let path = f(text: string) = read([text], "src/", "/work/tree")?.items[0].path.to_text_lossy()
+  for (text, own) in [
+    ("a", "src/a"),
+    ("./a//b/", "src/a/b/"),
+    ("..", ""),
+    ("a/b/..", "src/a/"),
+    ("../b", "b"),
+    (":/a", "a"),
+    (":(top)a", "a"),
+    ("/work/tree/a", "a"),
+    ("/work/tree", ""),
+    (".", "src/"),
+    (":::a", "src/:a"),
+  ] {
+    assert(path(text)? == own, text)
+  }
+}

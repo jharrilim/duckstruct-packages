@@ -1,0 +1,563 @@
+// Putting what's been changed aside, and bringing it back later.
+use flags::{ FlagError, Flags, Parsed }
+use git::checkout
+use git::error::{ GitError }
+use git::head
+use git::index
+use git::oid::{ Oid }
+use git::pathspec
+use git::repository::{ Repo }
+use git::revision
+use git::stash
+use git::stash::{ Look, Others, Stash }
+use git::tree
+use os
+use root::src::args::{ Usage }
+use root::src::commands::checkout::{ run as go }
+use root::src::commands::diff
+use root::src::commands::log
+use root::src::commands::status
+use root::src::going
+use root::src::merged
+use root::src::out
+use root::src::out::{ Out }
+use root::src::paths
+use root::src::setup::{ Setup }
+
+let HELP = "Usage: dgit stash [push] [-k] [-u | -a | -S] [-q] [-m <message>] [--] [<path>...]
+       dgit stash list [<flags of log>]
+       dgit stash show [-u | --only-untracked] [<flags of diff>] [<stash>]
+       dgit stash apply [--index] [-q] [<stash>]
+       dgit stash pop [--index] [-q] [<stash>]
+       dgit stash drop [-q] [<stash>]
+       dgit stash clear
+       dgit stash branch <name> [<stash>]
+       dgit stash create [<message>]
+       dgit stash store [-m <message>] [-q] <commit>
+
+Puts what's been changed aside, and brings it back later. `dgit stash push --help` says what that takes. A <stash> is a
+number, `0` for the last one, or `stash@{0}`."
+
+pub f run(
+  setup: Setup,
+  args: [string],
+): Task<Result<i32, GitError | FlagError | ProcessError | Usage>> {
+  let (status, out) = done(setup, args, f(line: string) { os::eprint(line) }).await?
+  out.flush()?
+  status
+}
+
+// It gives the status to end with, and what to print. Lines for stderr go to `say`.
+pub f done(
+  setup: Setup,
+  args: [string],
+  say: f(string),
+  out: Out = out::NOTHING,
+): Task<Result<(i32, Out), GitError | FlagError | ProcessError | Usage>> {
+  let first = if args.length() == 0 { "push" } else { args[0] }
+  let rest = args.slice(1)
+  match first {
+    "-h" | "--help" => (0, out.line(HELP)?),
+    "push" => push(setup, rest, say, out).await?,
+    "save" => save(setup, rest, say, out).await?,
+    "list" => {
+      let repo = setup.open().await?
+      if repo.refs.resolve("refs/stash").await? is Option::None {
+        (0, out)
+      } else {
+        let look = ["--walk-reflogs", "--format=%gd: %gs", "--first-parent"]
+        let all = log::shown(setup, look + rest + ["refs/stash", "--"]).await?.out.held
+        (0, out.put(all)?)
+      }
+    },
+    "show" => show(setup, rest, say, out).await?,
+    "apply" | "pop" => apply(setup, first, rest, say, out).await?,
+    "drop" => {
+      let given = with_quiet("drop", "Forgets one that was put aside").parse(rest)?
+      let repo = setup.open().await?
+      match one(repo, given.rest(), say).await? {
+        Option::Some(own) => dropped(repo, own, given.on("quiet"), say, out).await?,
+        Option::None => (1, out),
+      }
+    },
+    "clear" => {
+      if rest.length() > 0 {
+        say("error: git stash clear with arguments is unimplemented")
+        (1, out)
+      } else {
+        stash::drop_all(setup.open().await?).await?
+        (0, out)
+      }
+    },
+    "branch" => if rest.length() == 0 {
+      say("No branch name specified")
+      (129, out)
+    } else {
+      let repo = setup.open().await?
+      match one(repo, rest.slice(1), say).await? {
+        Option::Some(own) => {
+          let out = out.flush()?
+          let status = match go(setup, ["-b", rest[0], own.base.hex()]).await {
+            Result::Ok(status) => status,
+            Result::Err(error) => { say("fatal: ${error.message()}"); 1 },
+          }
+          if status != 0 {
+            (1, out)
+          } else {
+            let (status, out) = applied(setup, own, true, false, say, out).await?
+            if status == 0 && own.at is Option::Some {
+              dropped(repo, own, false, say, out).await?
+            } else {
+              (status, out)
+            }
+          }
+        },
+        Option::None => (1, out),
+      }
+    },
+    "create" => {
+      let repo = setup.open().await?
+      let look = Look { words: rest.join(" ") }
+      match stash::make(repo, paths::top(repo)?, head::find(repo).await?, look).await? {
+        Option::Some(made) => (0, out.line("${made.id}")?),
+        Option::None => (0, out),
+      }
+    },
+    "store" => {
+      let given = with_quiet("store", "Keeps a commit that `create` made")
+        .option("message", "m", "", "What to say of it")
+        .parse(rest)?
+      if given.rest().length() != 1 {
+        if !given.on("quiet") {
+          say("\"git stash store\" requires one <commit> argument")
+        }
+        (1, out)
+      } else {
+        let repo = setup.open().await?
+        let name = given.rest()[0]
+        match revision::find(repo, name).await? {
+          Option::None => {
+            if !given.on("quiet") { say("Cannot update refs/stash with ${name}") }
+            (1, out)
+          },
+          Option::Some(id) => {
+            let words = given.get("message")
+            stash::keep(
+              repo,
+              id,
+              if words == "" { "Created via \"git stash store\"." } else { words },
+            ).await?
+            (0, out)
+          },
+        }
+      }
+    },
+    _ => if first.starts_with("-") {
+      push(setup, args, say, out).await?
+    } else {
+      Result::Err(GitError::Invalid {
+        why: "subcommand wasn't specified; 'push' can't be assumed due to unexpected token '${first}'",
+      })?
+    },
+  }
+}
+
+f with_quiet(name: string, what: string): Flags = Flags::new("dgit stash ${name}", what)
+  .switch("quiet", "q", "Say less")
+  .positional("stash", "Which one: a number, or `stash@{0}`")
+
+// The one that was asked for. If there's none, that's said.
+f one(repo: Repo, names: [string], say: f(string)): Task<Result<Option<Stash>, GitError>> =
+  if names.length() > 1 {
+    let all = for name in names |""| |all| all + " '${name}'"
+    say("Too many revisions specified:${all}")
+    Option::None
+  } else {
+    let name = if names.length() == 0 { "" } else { names[0] }
+    if name == "" && repo.refs.resolve("refs/stash").await? is Option::None {
+      say("No stash entries found.")
+      Option::None
+    } else {
+      match stash::read(repo, name).await {
+        Result::Ok(own) => Option::Some(own),
+        Result::Err(error) => match error {
+          GitError::Invalid { why } where why.ends_with("is not a valid reference") => {
+            say("error: ${why}")
+            Option::None
+          },
+          _ => Result::Err(error)?,
+        },
+      }
+    }
+  }
+
+f dropped(
+  repo: Repo,
+  own: Stash,
+  quiet: boolean,
+  say: f(string),
+  out: Out,
+): Task<Result<(i32, Out), GitError | ProcessError>> = match own.at {
+  Option::Some(at) => {
+    stash::drop(repo, at).await?
+    (0, if quiet { out } else { out.line("Dropped ${own.name} (${own.id})")? })
+  },
+  Option::None => {
+    say("error: '${own.name}' is not a stash reference")
+    (1, out)
+  },
+}
+
+pub f push_flags(): Flags = Flags::new("dgit stash push", "Puts what's been changed aside.")
+  .switch("keep-index", "k", "Leave what's in the index there, and in the files")
+  .switch("no-keep-index", "", "Don't")
+  .switch("staged", "S", "Only what's in the index")
+  .switch("include-untracked", "u", "Files that aren't in the index, too")
+  .switch("no-include-untracked", "", "Not those")
+  .switch("all", "a", "Even those that are ignored")
+  .switch("quiet", "q", "Say nothing")
+  .option("message", "m", "", "What to say of it")
+  .positional("paths", "Only these files, or the folders they're in")
+
+f save(
+  setup: Setup,
+  args: [string],
+  say: f(string),
+  out: Out,
+): Task<Result<(i32, Out), GitError | FlagError | ProcessError | Usage>> {
+  let given = push_flags().parse(args)?
+  let words = if given.rest().length() > 0 {
+    given.rest().join(" ")
+  } else {
+    given.get("message")
+  }
+  put(setup, given, words, [], say, out).await?
+}
+
+f push(
+  setup: Setup,
+  args: [string],
+  say: f(string),
+  out: Out,
+): Task<Result<(i32, Out), GitError | FlagError | ProcessError | Usage>> {
+  let given = push_flags().parse(args)?
+  put(setup, given, given.get("message"), given.rest(), say, out).await?
+}
+
+f put(
+  setup: Setup,
+  given: Parsed,
+  words: string,
+  names: [string],
+  say: f(string),
+  out: Out,
+): Task<Result<(i32, Out), GitError | FlagError | ProcessError | Usage>> {
+  let repo = setup.open().await?
+  let top = paths::top(repo)?
+  let quiet = given.on("quiet")
+  let staged = given.on("staged")
+  let others =
+    if given.on("all") { Others::All }
+    else if given.on("include-untracked") && !given.on("no-include-untracked") { Others::Go }
+    else { Others::Stay }
+  if staged && !(others is Others::Stay) {
+    say("Can't use --staged and --include-untracked or --all at the same time")
+    (1, out)
+  } else {
+    let index = index::open(repo.index, repo.hash).await?
+    let clashes = index.conflicts()
+    let paths = pathspec::read(names, repo.prefix, top, whole=true)?
+    let missing = if others is Others::Stay {
+      paths.idle(for entry in index.entries { entry.path })
+    } else {
+      []
+    }
+    if missing.length() > 0 {
+      for item in missing {
+        say("error: pathspec '${item.given}' did not match any file(s) known to git")
+      }
+      say("Did you forget to 'git add'?")
+      (1, out)
+    } else if clashes.length() > 0 {
+      (1, for path in clashes |out| |out| out.put(path + b": needs merge\n")?)
+    } else {
+      let head = head::find(repo).await?
+      let look = Look { words, paths, others, only_staged: staged }
+      if head.commit is Option::None {
+        if !quiet { say("You do not have the initial commit yet") }
+        (1, out)
+      } else {
+        match stash::make(repo, top, head, look).await? {
+          Option::None => {
+            // (There may be other changes than what's in the index.)
+            let staged = staged
+              && stash::make(repo, top, head, Look {
+                ...look,
+                only_staged: false,
+              }).await? is Option::Some
+            if staged && !quiet { say("No staged changes") }
+            let is_said = quiet || staged
+            (
+              if staged { 1 } else { 0 },
+              if is_said { out } else { out.line("No local changes to save")? },
+            )
+          },
+          Option::Some(made) => {
+            stash::keep(repo, made.id, made.words).await?
+            let out = if quiet {
+              out
+            } else {
+              out.line("Saved working directory and index state ${made.words}")?
+            }
+            let is_fine = if staged {
+              stash::unstage(repo, top, head, made).await?
+            } else {
+              let keeps = given.on("keep-index") && !given.on("no-keep-index")
+              stash::clear(repo, top, head, look, made, keeps).await?
+            }
+            if !is_fine { say("Cannot remove worktree changes") }
+            (if is_fine { 0 } else { 1 }, out)
+          },
+        }
+      }
+    }
+  }
+}
+
+f apply(
+  setup: Setup,
+  name: string,
+  args: [string],
+  say: f(string),
+  out: Out,
+): Task<Result<(i32, Out), GitError | FlagError | ProcessError | Usage>> {
+  let given = with_quiet(name, "Brings back what was put aside")
+    .switch("index", "", "What was in the index, too")
+    .switch("no-index", "", "Not that")
+    .parse(args)?
+  let repo = setup.open().await?
+  let quiet = given.on("quiet")
+  match one(repo, given.rest(), say).await? {
+    Option::None => (1, out),
+    Option::Some(own) => if name == "pop" && own.at is Option::None {
+      say("error: '${own.name}' is not a stash reference")
+      (1, out)
+    } else {
+      let with_index = given.on("index") && !given.on("no-index")
+      let (status, out) = applied(setup, own, with_index, quiet, say, out).await?
+      if name == "apply" {
+        (status, out)
+      } else if status != 0 {
+        (status, out.line("The stash entry is kept in case you need it again.")?)
+      } else {
+        dropped(repo, own, quiet, say, out).await?
+      }
+    },
+  }
+}
+
+f applied(
+  setup: Setup,
+  own: Stash,
+  with_index: boolean,
+  quiet: boolean,
+  say: f(string),
+  out: Out,
+): Task<Result<(i32, Out), GitError | FlagError | ProcessError | Usage>> {
+  let repo = setup.open().await?
+  let top = paths::top(repo)?
+  let clashes = index::open(repo.index, repo.hash).await?.conflicts()
+  if clashes.length() > 0 {
+    let out = for path in clashes |out| |out| out.put(path + b": needs merge\n")?
+    (1, out)
+  } else {
+    let done = stash::apply(repo, top, own, with_index=with_index).await?
+    match done.merged {
+      Option::None => {
+        say("error: conflicts in index. Try without --index.")
+        (1, out)
+      },
+      Option::Some(merged) => {
+        let out = if done.refused != checkout::NOTHING {
+          say(going::in_the_way(done.refused, "merge", "merge").to_text_lossy())
+          out
+        } else {
+          going::say_left(done.left)?
+          merged::told(merged, say, if done.is_same {
+            out.line("Already up to date.")?
+          } else {
+            out
+          })?
+        }
+        if with_index && (!merged.is_clean || done.refused != checkout::NOTHING) {
+          say("Index was not unstashed.")
+        }
+        for path in done.there { say("${path.to_text_lossy()} already exists, no checkout") }
+        if done.there.length() > 0 {
+          say("error: could not restore untracked files from stash")
+        }
+        let out = if quiet {
+          out
+        } else {
+          let out = out.flush()?
+          status::shown(setup, [], status::Telling { out }).await?
+        }
+        (if done.is_fine() { 0 } else { 1 }, out)
+      },
+    }
+  }
+}
+
+f show(
+  setup: Setup,
+  args: [string],
+  say: f(string),
+  out: Out,
+): Task<Result<(i32, Out), GitError | FlagError | ProcessError | Usage>> {
+  let repo = setup.open().await?
+  let own = ["-u", "--include-untracked", "--no-include-untracked", "--only-untracked"]
+  let flags = for arg in args where arg.starts_with("-") && !own.contains(arg) { arg }
+  let names = for arg in args where !arg.starts_with("-") { arg }
+  let asked = for arg in args |""| |last| if own.contains(arg) { arg } else { last }
+  match one(repo, names, say).await? {
+    Option::None => (1, out),
+    Option::Some(own) => {
+      let is_on = f(name: string, usual: boolean) = repo.config.is_on("stash." + name, usual)
+      let look = if flags.length() > 0 {
+        flags
+      } else {
+        (if is_on("showstat", true) { ["--stat"] } else { [] })
+          + (if is_on("showpatch", false) { ["--patch"] } else { [] })
+      }
+      let with_others =
+        asked == "-u"
+          || asked == "--include-untracked"
+          || asked == "" && is_on("showincludeuntracked", false)
+      let entries = f(tree: Option<Oid>): Task<Result<[index::Entry], GitError>> = match tree {
+        Option::Some(tree) => tree::entries(repo.store, tree).await?,
+        Option::None => [],
+      }
+      let pair = if asked == "--only-untracked" {
+        match own.others {
+          Option::Some(tree) => [tree::write(repo.store, []).await?, tree],
+          Option::None => [],
+        }
+      } else if with_others && own.others is Option::Some {
+        let all = entries(Option::Some(own.tree)).await? + entries(own.others).await?
+        [own.base_tree, tree::write(repo.store, all.sort_by(f(entry) = entry.path)).await?]
+      } else {
+        [own.base_tree, own.tree]
+      }
+      if look.length() == 0 || pair.length() == 0 {
+        (0, out)
+      } else {
+        let ids = for id in pair { id.hex() }
+        (0, out.put(diff::text_of(setup, look + ids).await?)?)
+      }
+    },
+  }
+}
+
+use file
+use git::fixture
+use git::oid::{ Hash }
+use root::src::compared
+
+test "puts things aside, and brings them back, as git does" {
+  let steps = [
+    "stash",
+    "stash list",
+    "stash show",
+    "stash pop",
+    ">numbers mine",
+    "stash",
+    "stash list",
+    "stash show",
+    "stash show -p",
+    "stash pop",
+    "!add numbers",
+    ">numbers more",
+    ">new new",
+    "stash push -m words",
+    "stash apply",
+    "!reset -q --hard",
+    "stash apply --index",
+    "!reset -q --hard",
+    "stash pop --index",
+    "stash -u",
+    "stash show -u",
+    "stash show --only-untracked",
+    ">new other",
+    "stash pop",
+    "!clean -fq",
+    "stash pop -q",
+    "stash push numbers",
+    "stash push -k",
+    "stash drop",
+    "stash drop stash@{3}",
+    "stash drop 0",
+    "!reset -q --hard",
+    ">docs/x mine",
+    ">both mine",
+    "!add both",
+    "stash push -S",
+    "stash list",
+    "stash push -- docs",
+    "stash list",
+    "stash clear",
+    "!reset -q --hard",
+    // With a conflict.
+    ">numbers mine",
+    "stash",
+    "!checkout -q left",
+    ">both mine",
+    "stash pop",
+    "!reset -q --hard",
+    "!checkout -q main",
+    ">both mine",
+    "stash",
+    "!checkout -q left",
+    "stash pop",
+    "!reset -q --hard",
+    "stash apply 1",
+    "!reset -q --hard",
+    "stash branch topic",
+    "stash branch topic",
+    "stash list",
+    "stash show",
+    "stash none",
+    "stash push -- none",
+    "stash pop 7",
+    "!checkout -q --orphan alone",
+    "stash",
+  ]
+  with let ours = fixture::parted(Hash::Sha1).await? {
+    with let theirs = fixture::parted(Hash::Sha1).await? {
+      let setup = compared::as_git(ours)
+      let run = f(args: [string]): Task<Result<(i32, Option<string>), Error>> {
+        let (status, out) = done(setup, args.slice(1), f(_: string) {}, out=out::KEPT).await?
+        (status, Option::Some(out.held.to_text_lossy()))
+      }
+      compared::played(ours, theirs, steps, run).await?
+    }
+  }
+}
+
+// (Git 2.43 can't do this itself.)
+test "puts things aside with ids of the other hash, too" {
+  with let made = fixture::parted(Hash::Sha256).await? {
+    let setup = compared::as_git(made)
+    let run = f(args: [string]) =
+      done(setup, args, f(_: string) {}, out=out::KEPT).await?.1.held.to_text_lossy()
+    let status = f() = made.git(["status", "--porcelain"]).await?
+    file::write(made.path + "/numbers", "mine\n").await?
+    file::write(made.path + "/both", "mine\n").await?
+    made.git(["add", "both"]).await?
+    let before = status().await?
+    assert(run([]).await?.starts_with("Saved working directory") && status().await? == "")
+    assert(run(["list"]).await?.starts_with("stash@{0}: WIP on main: "))
+    run(["pop", "--index"]).await?
+    assert(status().await? == before && run(["list"]).await? == "")
+    made.git(["fsck", "--strict", "--no-dangling"]).await?
+  }
+}

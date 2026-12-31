@@ -1,0 +1,325 @@
+// What's in a pack: an entry for each object, one after another.
+//
+// An entry starts with its kind and size. If it's a delta, where its base is comes next: how far back in
+// the pack, or its id. The rest is compressed: the object's data, or the delta.
+use compress::{ Decompressed, Zlib }
+use file
+use root::src::error::{ GitError, damaged, fail, io }
+use root::src::object::{ Kind }
+use root::src::oid::{ Hash, Oid }
+use root::src::store::kept
+use root::src::store::kept::{ Kept }
+use thread::{ shared, Shared }
+
+// A pack's file, and the parts of it that were read last.
+pub struct Entries {
+  path: string,
+  hash: Hash,
+  count: i64, // how many objects it says it has
+  size: i64, // how many bytes it has
+  file: Kept,
+  windows: Shared<Windows>,
+}
+
+// The part at `n` starts `n * WINDOW` bytes into the file. Once there are `MOST_WINDOWS`, they're `older`, and those that
+// are still used come back from there. The others go when it's that many again.
+//
+// Most commands need a few objects from all over the pack, so a piece of it is read first, the one at `n` from
+// `n * PIECE` on, and as long as it has to be. `counts` is how many were read of each window: after a few, it's read
+// whole.
+struct Windows {
+  parts: Map<i64, bytes>,
+  older: Map<i64, bytes>,
+  pieces: Map<i64, bytes>,
+  counts: Map<i64, i32>,
+}
+
+let WINDOW = 1048576i64
+let MOST_WINDOWS = 64
+let PIECE = 32768i64
+let MOST_PIECES = 1024
+let MANY_PIECES = 4
+
+let NOTHING_READ = Windows {
+  parts: [:],
+  older: [:],
+  pieces: [:],
+  counts: [:],
+}
+
+f with_part(windows: Windows, at: i64, data: bytes): Windows = if windows.parts.length()
+  >= MOST_WINDOWS {
+  Windows { ...windows, parts: [at: data], older: windows.parts }
+} else {
+  Windows { ...windows, parts: windows.parts.set(at, data) }
+}
+
+f with_piece(windows: Windows, at: i64, data: bytes): Windows {
+  let { parts, older, pieces, counts } = windows
+  let window = at * PIECE / WINDOW
+  Windows {
+    parts,
+    older,
+    pieces: if pieces.length() >= MOST_PIECES { [at: data] } else { pieces.set(at, data) },
+    counts: counts.set(window, counts.get_or(window, 0) + 1),
+  }
+}
+
+// What has been read that goes from `at` to `end`, and where in that it starts.
+struct Seen { data: bytes, start: i32, is_older: boolean = false }
+
+f seen(windows: Windows, at: i64, end: i64): Option<Seen> {
+  let window = at / WINDOW
+  let start = (at - window * WINDOW) as i32
+  match if end > (window + 1i64) * WINDOW { Option::None } else { windows.parts.get(window) } {
+    Option::Some(data) => Option::Some(Seen { data, start }),
+    Option::None => {
+      let piece = at / PIECE
+      match windows.pieces.get(piece) {
+        Option::Some(data) where piece * PIECE + (data.length() as i64) >= end =>
+          Option::Some(Seen { data, start: (at - piece * PIECE) as i32 }),
+        _ => if end > (window + 1i64) * WINDOW {
+          Option::None
+        } else {
+          match windows.older.get(window) {
+            Option::Some(data) => Option::Some(Seen { data, start, is_older: true }),
+            Option::None => Option::None,
+          }
+        },
+      }
+    },
+  }
+}
+
+// Where the first entry is.
+pub let FIRST = 12i64
+
+// See `Kept` for what `keeps` does.
+pub f open(path: string, hash: Hash, keeps: boolean = false): Task<Result<Entries, GitError>> {
+  let size = io(file::info(path).await)?.size as i64
+  let file = kept::kept(path, keeps, size).await
+  let start = file.read_at(0i64, 12i64).await?
+  if start.length() < 12 || start.slice(0, 4) != b"PACK" { damaged(path, "it isn't a pack")? }
+  let version = start.read_u32_be(4)
+  if version != 2u32 && version != 3u32 { damaged(path, "its version is ${version}")? }
+  Entries {
+    path,
+    hash,
+    count: start.read_u32_be(8) as i64,
+    size,
+    file,
+    windows: shared(NOTHING_READ),
+  }
+}
+
+// What an entry says of itself. `size` is of what's compressed, which starts at `data`.
+pub struct Entry { kind: Option<Kind>, base: Base, size: i64, data: i64 }
+
+// Where a delta's base is.
+pub enum Base { None, At(i64), Id(Oid) }
+
+// The most bytes that can come before an entry's data.
+pub let LONGEST_START = 64i64
+
+// The entry that starts at `start` in `data`, which is `at` in the pack.
+pub f entry_in(
+  data: bytes,
+  start: i32,
+  at: i64,
+  hash: Hash,
+  what: string,
+): Result<Entry, GitError> {
+  let first = byte_at(data, start, what)?
+  // Its size: 4 bits, and then 7 to a byte, the lowest first.
+  let head = while s.more |{
+    size: (first & 15) as i64,
+    at: start + 1,
+    shift: 4,
+    more: first >= 128,
+  }| |s| {
+    let byte = byte_at(data, s.at, what)?
+    if s.shift > 56 { damaged(what, "an object's size doesn't end")? }
+    {
+      size: s.size | (((byte & 127) as i64) << s.shift),
+      at: s.at + 1,
+      shift: s.shift + 7,
+      more: byte >= 128,
+    }
+  }
+  let entry = f(kind: Option<Kind>, base: Base, end: i32) =
+    Entry { kind, base, size: head.size, data: at + ((end - start) as i64) }
+  match (first >> 4) & 7 {
+    1 => entry(Option::Some(Kind::Commit), Base::None, head.at),
+    2 => entry(Option::Some(Kind::Tree), Base::None, head.at),
+    3 => entry(Option::Some(Kind::Blob), Base::None, head.at),
+    4 => entry(Option::Some(Kind::Tag), Base::None, head.at),
+    6 => {
+      // How far back its base is: 7 bits to a byte, the highest first, each but the first with 1 added.
+      let byte = byte_at(data, head.at, what)?
+      let back = while s.more |{
+        value: (byte & 127) as i64,
+        at: head.at + 1,
+        more: byte >= 128,
+      }| |s| {
+        let byte = byte_at(data, s.at, what)?
+        if s.value > 72057594037927935i64 { damaged(what, "a delta's base is too far back")? }
+        {
+          value: ((s.value + 1i64) << 7) | ((byte & 127) as i64),
+          at: s.at + 1,
+          more: byte >= 128,
+        }
+      }
+      if back.value <= 0i64 || back.value > at { damaged(what, "a delta's base is outside it")? }
+      entry(Option::None, Base::At(at - back.value), back.at)
+    },
+    7 => {
+      let end = head.at + hash.width()
+      if end > data.length() { damaged(what, "it ends too early")? }
+      entry(Option::None, Base::Id(Oid { raw: data.slice(head.at, end) }), end)
+    },
+    _ => Result::Err(GitError::Damaged { what, why: "an object is of a kind there isn't" })?,
+  }
+}
+
+// What an entry at `at` starts with: `entry_in` the other way round. Without a `kind`, it's a delta of `base`.
+pub f start_of(kind: Option<Kind>, base: Base, at: i64, size: i64): bytes {
+  let number = match kind {
+    Option::Some(Kind::Commit) => 1,
+    Option::Some(Kind::Tree) => 2,
+    Option::Some(Kind::Blob) => 3,
+    Option::Some(Kind::Tag) => 4,
+    Option::None => if base is Base::At { 6 } else { 7 },
+  }
+  let first = (number << 4) | ((size & 15i64) as i32)
+  let head = while s.left > 0i64 |{ left: size >> 4, last: first, out: b"" }| |s| {
+    left: s.left >> 7,
+    last: (s.left & 127i64) as i32,
+    out: s.out + [(s.last | 128) as u8].to_bytes(),
+  }
+  let start = head.out + [head.last as u8].to_bytes()
+  match base {
+    Base::None => start,
+    Base::Id(id) => start + id.raw,
+    Base::At(place) => {
+      let back = at - place
+      let last = [(back & 127i64) as u8].to_bytes()
+      let done = while s.left > 0i64 |{ left: back >> 7, out: last }| |s| {
+        left: (s.left - 1i64) >> 7,
+        out: [(((s.left - 1i64) & 127i64) | 128i64) as u8].to_bytes() + s.out,
+      }
+      start + done.out
+    },
+  }
+}
+
+f byte_at(data: bytes, at: i32, what: string): Result<i32, GitError> {
+  if at >= data.length() { damaged(what, "it ends too early")? }
+  data[at] as i32
+}
+
+// What's compressed at `at` in `data`, which has to be `size` bytes. It's `None` if `data` ends before it does.
+pub f unpacked(
+  data: bytes,
+  at: i32,
+  size: i64,
+  what: string,
+): Result<Option<Decompressed>, GitError> {
+  if size > 2147483647i64 { fail(GitError::Unsupported { what: "an object of ${size} bytes" })? }
+  match Zlib::decompress_at(data, at as i64, limit=size) {
+    Result::Ok(value) => {
+      if (value.data.length() as i64) != size { damaged(what, "an object isn't the size it says")? }
+      Option::Some(value)
+    },
+    Result::Err(error) => if error.truncated {
+      Option::None
+    } else {
+      Result::Err(GitError::Damaged { what, why: error.message() })?
+    },
+  }
+}
+
+// What compressing `size` bytes can make of them, at most.
+pub f most_packed(size: i64): i64 = size + size / 1000i64 + 128i64
+
+// What an entry holds, and the part of the pack that it was read from, with where in that it starts.
+struct Held { data: bytes, start: i32, read: Decompressed }
+
+impl Entries {
+  // The entry at `at`.
+  f entry(self, at: i64): Task<Result<Entry, GitError>> {
+    if at < FIRST || at >= self.size { damaged(self.path, "an object's place is outside it")? }
+    let (data, start) = self.part(at, LONGEST_START).await?
+    entry_in(data, start, at, self.hash, self.path)?
+  }
+
+  // What the entry holds, with where that was read from.
+  f held(self, entry: Entry): Task<Result<Held, GitError>> {
+    let (data, start) = self.part(entry.data, most_packed(entry.size)).await?
+    match unpacked(data, start, entry.size, self.path)? {
+      Option::Some(read) => Held { data, start, read },
+      // (Few take more than that, but one that does isn't wrong.)
+      Option::None => {
+        let (data, start) = self.part(entry.data, self.size - entry.data).await?
+        match unpacked(data, start, entry.size, self.path)? {
+          Option::Some(read) => Held { data, start, read },
+          Option::None =>
+            Result::Err(GitError::Damaged { what: self.path, why: "it ends too early" })?,
+        }
+      },
+    }
+  }
+
+  // The bytes from `at` up to `end`, where the next entry starts.
+  f raw(self, at: i64, end: i64): Task<Result<bytes, GitError>> {
+    let (data, start) = self.part(at, end - at).await?
+    data.slice(start, start + ((end - at) as i32))
+  }
+
+  // What the entry holds.
+  f data(self, entry: Entry): Task<Result<bytes, GitError>> = self.held(entry).await?.read.data
+
+  // The same, compressed as it is.
+  f packed(self, entry: Entry): Task<Result<bytes, GitError>> {
+    let { data, start, read } = self.held(entry).await?
+    data.slice(start, start + (read.used as i32))
+  }
+
+  // Bytes of the pack that have the `count` from `at` on in them (or fewer, at its end), and where in
+  // them those start.
+  f part(self, at: i64, count: i64): Task<Result<(bytes, i32), GitError>> = match self.file.all {
+    Option::Some(data) => (data, at as i32),
+    Option::None => self.window(at, count).await?,
+  }
+
+  // The same, from the parts of it that are read.
+  f window(self, at: i64, count: i64): Task<Result<(bytes, i32), GitError>> {
+    let end = if at + count > self.size { self.size } else { at + count }
+    let window = at / WINDOW
+    match self.windows.read(f(windows) = seen(windows, at, end)) {
+      Option::Some({ data, start, is_older }) => {
+        if is_older { self.windows.change(f(windows) = (with_part(windows, window, data), true)) }
+        (data, start)
+      },
+      Option::None => if end - at > WINDOW / 2i64 {
+        // It takes most of a window, so it's read by itself.
+        (self.read(at, end - at).await?, 0)
+      } else if end <= (window + 1i64) * WINDOW
+        && self.windows.read(f(windows) = windows.counts.get_or(window, 0)) >= MANY_PIECES {
+        let data = self.read(window * WINDOW, WINDOW).await?
+        self.windows.change(f(windows) = (with_part(windows, window, data), true))
+        (data, (at - window * WINDOW) as i32)
+      } else {
+        let piece = at / PIECE
+        let next = (piece + 1i64) * PIECE
+        let from = piece * PIECE
+        let data = self.read(from, (if end > next { end } else { next }) - from).await?
+        self.windows.change(f(windows) = (with_piece(windows, piece, data), true))
+        (data, (at - from) as i32)
+      },
+    }
+  }
+
+  // The `count` bytes from `at` on, or fewer at its end.
+  f read(self, at: i64, count: i64): Task<Result<bytes, GitError>> =
+    self.file.read_at(at, count).await?
+}

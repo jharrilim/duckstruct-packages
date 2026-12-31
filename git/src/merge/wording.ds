@@ -1,0 +1,367 @@
+// What the message of a merge says by itself: `Merge branch 'topic'`, what's said in the tags that were merged, and the
+// subjects of the commits, if that's asked for.
+use root::src::commit
+use root::src::error::{ GitError }
+use root::src::glob
+use root::src::history
+use root::src::history::{ Choice, History }
+use root::src::object
+use root::src::object::{ Commit, Kind }
+use root::src::oid::{ Oid }
+use root::src::person
+use root::src::person::{ Role }
+use root::src::repository::{ Repo }
+use root::src::revision
+use root::src::text
+use root::src::walk
+use root::src::walk::{ Point, Route }
+
+// Something that's merged. `said` is what it's called, as FETCH_HEAD has it: `branch 'topic' of .`, or of an address.
+pub struct Part { id: Oid, said: bytes }
+
+pub struct Look {
+  into: bytes, // the branch it's for, or `HEAD`
+  own: bytes = b"", // what someone has said themselves, which is in place of the title
+  most: i32 = 0, // how many subjects to give of each
+  names_people: boolean = false, // whether to say who made the commits, for one who edits it to see
+}
+
+// What `name` is called, which leads to `id`.
+pub f part(repo: Repo, name: string, id: Oid): Task<Result<Part, GitError>> {
+  let whole = if name.starts_with("@{-") && name.ends_with("}") {
+    match revision::prior(repo, name).await? {
+      Option::Some(before) => before,
+      Option::None => name,
+    }
+  } else {
+    name
+  }
+  let found = revision::find_ref(repo, whole).await?
+  let (id, place) = match found {
+    Option::Some(found) => (found.id, found.name),
+    Option::None => (id, ""),
+  }
+  let kinds = [
+    ("refs/heads/", "branch"),
+    ("refs/tags/", "tag"),
+    ("refs/remotes/", "remote-tracking branch"),
+  ]
+  match kinds.find(f((start, _)) = place.starts_with(start)) {
+    Option::Some((_, kind)) => Part { id, said: "${kind} '${whole}' of .".to_bytes() },
+    Option::None => {
+      // It may be a commit of a branch that isn't its last: `topic~2`.
+      let (branch, is_early) = before_last(whole)
+      let is_one =
+        branch != whole && repo.refs.resolve("refs/heads/" + branch).await? is Option::Some
+      let is_tag = match repo.store.about(id).await? {
+        Option::Some(about) => about.kind is Kind::Tag,
+        Option::None => false,
+      }
+      let kind = if is_tag { "tag" } else { "commit" }
+      let early = if is_early { " (early part)" } else { "" }
+      Part {
+        id,
+        said: (if is_one {
+          "branch '${branch}'${early} of ."
+        } else {
+          "${kind} '${whole}'"
+        }).to_bytes(),
+      }
+    },
+  }
+}
+
+// `name` without the `^`s, or the `~` and a number, that it ends with, and whether those lead to another commit.
+f before_last(name: string): (string, boolean) {
+  let data = name.to_bytes()
+  let end = while end > 0 && data[end - 1] == 94u8 |data.length()| |end| end - 1
+  if end < data.length() {
+    (name.slice(0, end), true)
+  } else {
+    let start = while i > 0 && data[i - 1] >= 48u8 && data[i - 1] <= 57u8 |data.length()| |i| i - 1
+    if start > 0 && data[start - 1] == 126u8 {
+      let number = name.slice(start)
+      (name.slice(0, start - 1), number == "" || number.chars().any(f(digit) = digit != "0"))
+    } else {
+      (name, false)
+    }
+  }
+}
+
+// Those of one repository, which `place` is the address of, or `.`.
+struct Source {
+  place: bytes,
+  heads: boolean, // whether it's all that's said of it
+  others: boolean,
+  branches: [bytes],
+  remotes: [bytes],
+  tags: [bytes],
+  more: [bytes],
+}
+
+struct Named { name: bytes, id: Oid }
+
+// All of the message. `head` is where the branch is.
+pub f words(repo: Repo, head: Oid, parts: [Part], look: Look): Task<Result<bytes, GitError>> {
+  let named = for part in parts { Named { name: name_of(part.said), id: part.id } }
+  let title = if look.own.length() == 0 && parts.length() > 0 {
+    title(repo, parts, look.into)
+  } else {
+    b""
+  }
+  let tags = tags(repo, named).await?
+  let lists = if look.most > 0 {
+    for one in named { list(repo, head, one, look).await? }
+  } else {
+    []
+  }
+  let start = look.own + title + tags
+  if lists.length() == 0 { start } else { for list in lists |ended(start)| |all| all + list }
+}
+
+let OF = b" of "
+
+// What's called what, and where that is.
+f split(said: bytes): (bytes, bytes) {
+  let at = said.index_of(OF)
+  if at < 0 { (said, b"") } else { (said.slice(0, at), said.slice(at + 4)) }
+}
+
+f after(text: bytes, start: bytes): Option<bytes> =
+  if text.starts_with(start) { Option::Some(text.slice(start.length())) } else { Option::None }
+
+// The name to list its commits under.
+f name_of(said: bytes): bytes {
+  let (what, place) = split(said)
+  let own = if place.length() == 0 {
+    what
+  } else {
+    match (after(what, b"branch "), after(what, b"remote-tracking branch ")) {
+      (Option::Some(name), _) => name,
+      (_, Option::Some(name)) => name,
+      _ => if what.starts_with(b"tag ") { what } else { place },
+    }
+  }
+  if place == b"." || place.length() == 0 || place == own {
+    let end = own.length() - 1
+    if end > 0 && own[0] == 39u8 && own[end] == 39u8 { own.slice(1, end) } else { own }
+  } else {
+    own + OF + place
+  }
+}
+
+f title(repo: Repo, parts: [Part], into: bytes): bytes {
+  let none: [Source] = []
+  let all = for part in parts |none| |all| {
+    let (what, place) = split(part.said)
+    let is_whole = place.length() == 0
+    let place = if is_whole { what } else { place }
+    let (at, all) = match all.position(f(source) = source.place == place) {
+      Option::Some(at) => (at, all),
+      Option::None => (
+        all.length(),
+        all.push(Source {
+          place,
+          heads: false,
+          others: false,
+          branches: [],
+          remotes: [],
+          tags: [],
+          more: [],
+        }),
+      ),
+    }
+    let own = all[at]
+    all.set(at, if is_whole {
+      Source { ...own, heads: true }
+    } else {
+      let own = Source { ...own, others: true }
+      match (
+        after(what, b"branch "),
+        after(what, b"remote-tracking branch "),
+        after(what, b"tag "),
+      ) {
+        (Option::Some(name), _, _) => Source { ...own, branches: own.branches.push(name) },
+        (_, Option::Some(name), _) => Source { ...own, remotes: own.remotes.push(name) },
+        (_, _, Option::Some(name)) => Source { ...own, tags: own.tags.push(name) },
+        _ => Source { ...own, more: own.more.push(what) },
+      }
+    })
+  }
+  let shown = for source in all {
+    if !source.others {
+      source.place
+    } else {
+      let lists = [
+        ("branch", "branches", source.branches),
+        ("remote-tracking branch", "remote-tracking branches", source.remotes),
+        ("tag", "tags", source.tags),
+        ("commit", "commits", source.more),
+      ]
+      let kinds = for (one, many, names) in lists where names.length() > 0 {
+        let count = names.length()
+        if count == 1 {
+          "${one} ".to_bytes() + names[0]
+        } else {
+          "${many} ".to_bytes() + joined(names.slice(0, count - 1)) + b" and " + names[count - 1]
+        }
+      }
+      joined((if source.heads { [b"HEAD"] } else { [] }) + kinds)
+        + (if source.place == b"." { b"" } else { OF + source.place })
+    }
+  }
+  let all = for one in shown |b""| |all| if all.length() == 0 { one } else { all + b"; " + one }
+  let is_known = is_usual(repo, into)
+  b"Merge " + all + (if is_known { b"" } else { b" into " + into }) + b"\n"
+}
+
+f joined(names: [bytes]): bytes =
+  for name in names |b""| |all| if all.length() == 0 { name } else { all + b", " + name }
+
+// Whether merging into the branch is so usual that it isn't said. An empty setting takes back those before it.
+f is_usual(repo: Repo, into: bytes): boolean {
+  let said = repo.config.values("merge.suppressdest")
+  let none: [string] = []
+  let patterns = if said.length() == 0 {
+    ["main", "master"]
+  } else {
+    for one in said |none| |all| if one == "" { none } else { all.push(one) }
+  }
+  patterns.any(f(pattern) = glob::matches(pattern, into.to_text_lossy()))
+}
+
+// What the tags say. With more than one, each is after its name, as a comment.
+f tags(repo: Repo, named: [Named]): Task<Result<bytes, GitError>> {
+  let said = (for { name, id } in named {
+    let object = repo.store.read(id).await?
+    if object.kind is Kind::Tag {
+      let start = object.data.index_of(b"\n\n")
+      let own = if start < 0 { b"" } else { object.data.slice(start + 2) }
+      [(name, ended(own.slice(0, commit::signature_at(own))))]
+    } else {
+      []
+    }
+  }).flatten()
+  let own = if said.length() == 1 {
+    said[0].1
+  } else {
+    for (i, (name, text)) in said.enumerate() |b""| |all|
+      all + (if i == 0 { b"" } else { b"\n" }) + b"# " + name + b"\n" + text
+  }
+  let gap = if said.length() > 1 { b"\n" } else { b"" }
+  if own.length() == 0 { b"" } else { b"\n" + gap + own }
+}
+
+f ended(text: bytes): bytes =
+  if text.length() == 0 || text.ends_with(b"\n") { text } else { text + b"\n" }
+
+struct Count { name: bytes, count: i32 }
+
+f counted(all: [Count], name: bytes): [Count] = match all.position(f(one) = one.name == name) {
+  Option::Some(at) => all.update(at, f(one) = Count { ...one, count: one.count + 1 }),
+  Option::None => all.push(Count { name, count: 1 }),
+}
+
+// The subjects of its commits that `head` hasn't, the latest first.
+f list(repo: Repo, head: Oid, one: Named, look: Look): Task<Result<bytes, GitError>> {
+  match revision::peel(repo.store, one.id, Option::Some(Kind::Commit)).await? {
+    Option::None => b"",
+    Option::Some(id) => {
+      let points = [Point { id, wanted: true }, Point { id: head, wanted: false }]
+      let begun = walk::start(revision::source_of(repo), Route { points }).await?
+      let steps = history::all(History { walk: begun, choice: Choice {} }).await?
+      let own = for step in steps where step.links.parents.length() < 2 { step.id }
+      let read = f(id: Oid): Task<Result<Commit, GitError>> =
+        object::read_commit(repo.store.read_kind(id, Kind::Commit).await?, repo.hash)?
+      let nobody: [Count] = []
+      let start = { by: nobody, via: nobody, is_first: true }
+      let people = if look.names_people {
+        for step in steps |start| |s| {
+          let commit = read(step.id).await?
+          let is_merge = step.links.parents.length() > 1
+          {
+            by: if is_merge { s.by } else { counted(s.by, commit.author.name) },
+            via: if is_merge || s.is_first { counted(s.via, commit.committer.name) } else { s.via },
+            is_first: s.is_first && is_merge,
+          }
+        }
+      } else {
+        start
+      }
+      let comments =
+        credit(repo, "By", people.by, Role::Author)?
+          + credit(repo, "Via", people.via, Role::Committer)?
+      let count = own.length()
+      let subjects = for id in own.slice(0, if count > look.most { look.most } else { count }) {
+        let subject = text::trimmed(read(id).await?.subject())
+        b"  " + (if subject.length() == 0 { id.hex().to_bytes() } else { subject }) + b"\n"
+      }
+      let (total, more) =
+        if count > look.most { (" (${count} commits)", b"  ...\n") } else { ("", b"") }
+      let lines = for subject in subjects |b""| |all| all + subject
+      comments + b"\n* " + one.name + b":" + total.to_bytes() + b"\n" + lines + more
+    },
+  }
+}
+
+// Who made them, if it isn't only us.
+f credit(repo: Repo, how: string, people: [Count], role: Role): Result<bytes, GitError> {
+  let all = people.sort_by(f(one) = one.name).sort_by(f(one) = -one.count)
+  let us = person::find(repo.config, role, strict=false)?.name
+  let shown = f(one: Count): bytes = one.name + " (${one.count})".to_bytes()
+  if all.length() == 0 || all.length() == 1 && all[0].name == us {
+    b""
+  } else {
+    "\n# ${how} ".to_bytes() + (if all.length() == 1 {
+      all[0].name
+    } else if all.length() == 2 {
+      shown(all[0]) + b" and " + shown(all[1])
+    } else {
+      shown(all[0]) + b" and others"
+    })
+  }
+}
+
+use root::src::config::{ Config }
+use root::src::fixture
+use root::src::oid::{ Hash }
+use os
+use root::src::repository
+
+test "says what's merged as git does" {
+  with let made = fixture::parted(Hash::Sha1).await? {
+    for args in [
+      ["tag", "-a", "-m", "The tag\n\nof easy", "T", "easy"],
+      ["update-ref", "refs/remotes/origin/dev", "left"],
+    ] { made.git(args).await? }
+    let repo = repository::find(made.path, Config { all: [] }).await?
+    let head = revision::resolve(repo, "main").await?
+    for (names, into) in [
+      (["left"], "main"),
+      (["left"], "topic"),
+      (["left", "right"], "main"),
+      (["left", "right", "easy"], "other"),
+      (["T"], "main"),
+      (["T", "easy"], "main"),
+      (["origin/dev"], "main"),
+      (["left~1"], "main"),
+      (["cross/one", "cross/two"], "HEAD"),
+    ] {
+      for most in [0, 1, 20] {
+        let parts = for name in names {
+          part(repo, name, revision::resolve(repo, name).await?).await?
+        }
+        let own = words(repo, head, parts, Look { into: into.to_bytes(), most }).await?
+        let input = for one in parts |b""| |all| all + "${one.id}\t\t".to_bytes() + one.said + b"\n"
+        let git = os::run(
+          "git",
+          ["fmt-merge-msg", "--log=${most}", "--into-name", into],
+          cwd=made.path,
+          env=fixture::ALWAYS,
+          input=input,
+        ).await?
+        assert(own == git.stdout, "${names.join(" ")} ${into} ${most}")
+      }
+    }
+  }
+}

@@ -1,0 +1,498 @@
+// Where a repository is, and what it says about itself: finding one, checking that we know all it
+// uses, and making a new one.
+use config
+use config::{ Around, Config }
+use error::{ GitError, fail, io, io_if_there }
+use file
+use file::{ FileKind }
+use fs
+use fs::{ Lock }
+use oid::{ Hash, Oid }
+use os
+use path
+use refs
+use refs::{ Refs, Target }
+use store
+use store::{ Store }
+use text
+
+pub struct Repo {
+  folder: string, // `.git`, or the repository itself if it's bare
+  index: string, // the file with its index
+  work_tree: Option<string>,
+  prefix: string, // where in the working tree it was looked for from: "", or `src/`, say
+  hash: Hash,
+  config: Config,
+  store: Store,
+  refs: Refs,
+  shallow: Map<Oid, boolean>, // commits whose parents were left out when it was fetched
+}
+
+impl Repo {
+  // The path of something in its folder, as seen from the top of the working tree.
+  f shown(self, path: string): string {
+    let (top, start) = match self.work_tree {
+      Option::Some(top) => (top, ""),
+      Option::None => (self.folder, "./"),
+    }
+    match path.strip_prefix(top + "/") {
+      Option::Some(rest) => start + rest,
+      Option::None => path,
+    }
+  }
+
+  // How many digits to show ids with, at least.
+  f digits(self): Task<Result<i32, GitError>> = digits_in(self.config, self.store).await?
+
+  // `id` as it's shown to people, with at least so many digits: with 0, as many as usual.
+  f short(self, id: Oid, least: i32 = 0): Task<Result<string, GitError>> =
+    self.store.short(id, if least > 0 { least } else { self.digits().await? }).await?
+
+  // Whether the folder `path`, which is whole, is in the working tree, and not in `.git`.
+  f is_in_work_tree(self, path: string): boolean = match self.work_tree {
+    Option::Some(top) => is_within(path, top) && !is_within(path, self.folder),
+    Option::None => false,
+  }
+}
+
+f is_within(path: string, folder: string): boolean =
+  path == folder || path.starts_with(folder + "/")
+
+// The repository that `path` is in: its own `.git`, or that of a folder it's in.
+pub f find(path: string, own: Config): Task<Result<Repo, GitError>> {
+  let start = io(os::absolute(path))?
+  let found = found_from(start).await?
+  match found {
+    Option::Some(place) => {
+      let repo = opened(place.folder, place.work_tree, own).await?
+      Repo { ...repo, prefix: prefix_in(repo.work_tree, start) }
+    },
+    Option::None => Result::Err(GitError::NoRepository { path: start })?,
+  }
+}
+
+// Where `path` is in the working tree. It's "" if it isn't.
+f prefix_in(work_tree: Option<string>, path: string): string = match work_tree {
+  Option::Some(top) => {
+    let top = if top.ends_with("/") { top } else { top + "/" }
+    if path.starts_with(top) { path.slice(top.length()) + "/" } else { "" }
+  },
+  Option::None => "",
+}
+
+struct Place { folder: string, work_tree: Option<string> }
+
+f found_from(folder: string): Task<Result<Option<Place>, GitError>> {
+  let inside = path::join(folder, ".git")
+  let named = match kind_of(inside).await? {
+    Option::Some(FileKind::Folder) => if is_repository(inside).await? { inside } else { "" },
+    // A submodule has a file there, which says where its repository is.
+    Option::Some(FileKind::File) => {
+      let content = text::trimmed(io(file::read_bytes(inside).await)?).to_text_lossy()
+      if !content.starts_with("gitdir:") {
+        fail(GitError::Invalid { why: "${inside} doesn't say where the repository is" })?
+      }
+      let other = content.slice(7).trim()
+      if other.starts_with("/") { other } else { path::normalize(path::join(folder, other)) }
+    },
+    _ => "",
+  }
+  if named != "" {
+    Option::Some(Place { folder: named, work_tree: Option::Some(folder) })
+  } else if is_repository(folder).await? {
+    Option::Some(Place { folder, work_tree: Option::None })
+  } else if folder == "/" {
+    Option::None
+  } else {
+    found_from(path::parent(folder)).await?
+  }
+}
+
+f kind_of(path: string): Task<Result<Option<FileKind>, GitError>> =
+  match io_if_there(file::info(path).await)? {
+    Option::Some(info) => Option::Some(info.kind),
+    Option::None => Option::None,
+  }
+
+f is_folder(path: string): Task<Result<boolean, GitError>> =
+  kind_of(path).await? == Option::Some(FileKind::Folder)
+
+// Whether the folder `path` is the top of a working tree of its own, as a submodule's is.
+pub f is_nested(path: bytes): Task<Result<boolean, GitError>> {
+  let folder = folder_in(path.to_text_lossy()).await?
+  folder != "" && (is_repository(folder).await? || file::exists(folder + "/commondir").await)
+}
+
+// The repository of the working tree `path`: its `.git`, or where a file of that name says it is. It's "" if
+// there's no such thing.
+pub f folder_in(path: string): Task<Result<string, GitError>> {
+  let inside = path + "/.git"
+  match io_if_there(file::info(inside).await)? {
+    Option::Some(info) => match info.kind {
+      FileKind::Folder => inside,
+      FileKind::File => {
+        let content = io(file::read_bytes(inside).await)?.to_text_lossy()
+        if content.starts_with("gitdir: ") {
+          let other = content.slice(8).trim()
+          if other.starts_with("/") { other } else { path::normalize(path::join(path, other)) }
+        } else {
+          ""
+        }
+      },
+      _ => "",
+    },
+    Option::None => "",
+  }
+}
+
+// Which hash the repository in `folder` uses.
+pub f hash_of(folder: string): Task<Result<Hash, GitError>> =
+  checked(config::in_file(folder + "/config").await?)?
+
+// Whether this is what git takes for a repository.
+f is_repository(folder: string): Task<Result<boolean, GitError>> =
+  is_folder(folder + "/objects").await?
+    && is_folder(folder + "/refs").await?
+    && file::exists(folder + "/HEAD").await
+
+// The repository whose own folder is `folder`. `own` has the settings of whoever's asking.
+pub f at(folder: string, work_tree: Option<string>, own: Config): Task<Result<Repo, GitError>> {
+  let folder = io(os::absolute(folder))?
+  if !is_repository(folder).await? && !file::exists(folder + "/commondir").await {
+    fail(GitError::NoRepository { path: folder })?
+  }
+  opened(folder, work_tree, own).await?
+}
+
+// The same, once it's known to be a repository.
+f opened(folder: string, work_tree: Option<string>, own: Config): Task<Result<Repo, GitError>> {
+  if file::exists(folder + "/commondir").await {
+    fail(GitError::Unsupported { what: "a linked worktree (${folder})" })?
+  }
+  let first = config::in_file(folder + "/config").await?
+  let hash = checked(first)?
+  let its = if first.is_on("extensions.worktreeconfig", false) {
+    first.with(config::in_file(folder + "/config.worktree", scope="worktree").await?)
+  } else {
+    first
+  }
+  let refs = refs::open(folder, hash)
+  if refs.has_any("refs/replace/").await? {
+    fail(GitError::Unsupported { what: "replacing objects (`git replace`)" })?
+  }
+  let shallow = shallow_in(folder, hash).await?
+  // (A commit graph doesn't know which commits are to have no parents.)
+  let store = Store {
+    ...store::open(folder + "/objects", hash).await?,
+    has_several: its.is_on("core.multipackindex", true),
+    has_graph: shallow.length() == 0 && its.is_on("core.commitgraph", true),
+  }
+  let config = with_included(own.with(its), folder, refs).await?
+  Repo {
+    folder,
+    index: folder + "/index",
+    work_tree: work_tree_of(folder, work_tree, its),
+    prefix: "",
+    hash,
+    config,
+    store,
+    refs,
+    shallow,
+  }
+}
+
+// `config`, with what it includes on conditions that hold here.
+f with_included(config: Config, folder: string, refs: Refs): Task<Result<Config, GitError>> =
+  if config.has_conditions() {
+    config::settled(config, around(folder, refs).await?).await?
+  } else {
+    config
+  }
+
+f around(folder: string, refs: Refs): Task<Result<Around, GitError>> {
+  let branch = match refs.read("HEAD").await? {
+    Option::Some(Target::Name(name)) => match name.strip_prefix("refs/heads/") {
+      Option::Some(branch) => branch,
+      Option::None => "",
+    },
+    _ => "",
+  }
+  Around { folder, branch }
+}
+
+f work_tree_of(folder: string, found: Option<string>, its: Config): Option<string> =
+  match its.get("core.worktree") {
+    Option::Some(other) => if other.starts_with("/") {
+      Option::Some(other)
+    } else {
+      Option::Some(path::normalize(path::join(folder, other)))
+    },
+    Option::None => if its.is_on("core.bare", false) { Option::None } else { found },
+  }
+
+// Which hash a repository with these settings uses. It's an error if it uses something we don't
+// know, as then we'd misread it, or damage it.
+f checked(its: Config): Result<Hash, GitError> {
+  let version = match its.get("core.repositoryformatversion") {
+    Option::Some(value) => value,
+    Option::None => "0",
+  }
+  if version != "0" && version != "1" {
+    fail(GitError::Unsupported { what: "version ${version} of git's repositories" })?
+  }
+  let extensions = its.section("extensions")
+  for { name, value } in extensions {
+    let value = match value { Option::Some(value) => value, Option::None => "true" }
+    let is_known = match name {
+      "noop" | "preciousobjects" | "worktreeconfig" | "relativeworktrees" => true,
+      "objectformat" => version == "1",
+      "refstorage" => version == "1" && value == "files",
+      // In version 0, git takes no notice of any others.
+      "partialclone" => false,
+      _ => version == "0",
+    }
+    if !is_known {
+      fail(GitError::Unsupported { what: "a repository with `extensions.${name}` = ${value}" })?
+    }
+  }
+  match its.get("extensions.objectformat") {
+    Option::Some(name) => match Hash::named(name) {
+      Option::Some(hash) => hash,
+      Option::None => Result::Err(GitError::Unsupported { what: "the hash ${name}" })?,
+    },
+    Option::None => Hash::Sha1,
+  }
+}
+
+// With `settings`, which count over the repository's own.
+pub f with_settings(repo: Repo, settings: Config): Task<Result<Repo, GitError>> {
+  let own = with_included(settings, repo.folder, repo.refs).await?
+  Repo { ...repo, config: repo.config.with(own) }
+}
+
+f digits_in(config: Config, store: Store): Task<Result<i32, GitError>> {
+  let most = store.hash.width() * 2
+  match config.get("core.abbrev") {
+    Option::Some(value) => match value.to_lowercase().to_number() {
+      Option::Some(number) => if number < 4 {
+        4
+      } else if (number as i32) > most {
+        most
+      } else {
+        number as i32
+      },
+      Option::None => if ["no", "off", "false"].contains(value.to_lowercase()) {
+        most
+      } else {
+        store.digits().await?
+      },
+    },
+    Option::None => store.digits().await?,
+  }
+}
+
+f shallow_in(folder: string, hash: Hash): Task<Result<Map<Oid, boolean>, GitError>> {
+  let data = match io_if_there(file::read_bytes(folder + "/shallow").await)? {
+    Option::Some(data) => data,
+    Option::None => b"",
+  }
+  let none: Map<Oid, boolean> = [:]
+  for line in text::lines(data) |none| |all| match Oid::parse(
+    text::trimmed(line).to_text_lossy(),
+    hash,
+  ) {
+    Option::Some(id) => all.set(id, true),
+    Option::None =>
+      Result::Err(GitError::Damaged { what: folder + "/shallow", why: "a line isn't an id" })?,
+  }
+}
+
+// The same, read again, for when objects or refs were moved.
+pub f again(repo: Repo): Task<Result<Repo, GitError>> {
+  let shallow = shallow_in(repo.folder, repo.hash).await?
+  Repo { ...repo, store: repo.store.again(), refs: refs::open(repo.folder, repo.hash), shallow }
+}
+
+// Notes where the repository's history stops: at the commits `shallow`.
+pub f stop_at(repo: Repo, shallow: Map<Oid, boolean>): Task<Result<boolean, GitError>> =
+  fs::locked(repo.folder + "/shallow", f(lock: Lock): Task<Result<boolean, GitError>> {
+    if shallow.length() == 0 {
+      lock.remove().await?
+    } else {
+      let lines = (for { key } in shallow { "${key}\n" }).sort()
+      lock.replace(lines.join("").to_bytes()).await?
+    }
+  }).await?
+
+// Forgets commits that history stopped at and that aren't there any more. It gives those.
+pub f trim_shallow(repo: Repo, tries: boolean = false): Task<Result<[Oid], GitError>> {
+  let gone = for { key } in repo.shallow where !repo.store.has(key).await? { key }
+  if gone.length() > 0 && !tries {
+    stop_at(repo, for id in gone |repo.shallow| |all| all.remove(id)).await?
+  }
+  gone
+}
+
+// Makes a repository in the folder `path`, which it makes too if it isn't there: `false` if there was
+// one already, which is left as it is.
+pub f create(
+  path: string,
+  hash: Hash,
+  branch: string,
+  bare: boolean,
+): Task<Result<boolean, GitError>> {
+  let top = io(os::absolute(path))?
+  let folder = if bare { top } else { path::join(top, ".git") }
+  if !refs::is_valid("refs/heads/" + branch) {
+    fail(GitError::Invalid { why: "a branch can't be called `${branch}`" })?
+  }
+  if is_repository(folder).await? {
+    false
+  } else {
+    for name in ["objects/info", "objects/pack", "refs/heads", "refs/tags", "info", "hooks"] {
+      io(file::make_folder("${folder}/${name}").await)?
+    }
+    let (version, extensions) = match hash {
+      Hash::Sha1 => (0, ""),
+      _ => (1, "[extensions]\n\tobjectformat = ${hash.name()}\n"),
+    }
+    let logs = if bare { "" } else { "\tlogallrefupdates = true\n" }
+    let settings =
+      "[core]\n\trepositoryformatversion = ${version}\n\tfilemode = true\n\tbare = ${bare}\n${logs}"
+    fs::place(folder + "/config", (settings + extensions).to_bytes()).await?
+    fs::place(
+      folder + "/description",
+      b"Unnamed repository; edit this file 'description' to name the repository.\n",
+    ).await?
+    fs::place(
+      folder + "/info/exclude",
+      b"# Patterns here are ignored in this repository only, as in .gitignore.\n",
+    ).await?
+    // This is last, as without it the rest isn't a repository.
+    fs::place(folder + "/HEAD", "ref: refs/heads/${branch}\n".to_bytes()).await?
+    true
+  }
+}
+
+use fixture
+
+let NOBODY = Config { all: [] }
+
+test "finds the repository a folder is in" {
+  with let made = fixture::history(Hash::Sha256).await? {
+    for start in ["", "/src/deep/er", "/.git/objects"] {
+      let repo = find(made.path + start, NOBODY).await?
+      assert(repo.folder == made.path + "/.git" && repo.hash == Hash::Sha256)
+      assert((repo.work_tree is Option::None) == (start == "/.git/objects"))
+      assert(repo.prefix == (if start == "/src/deep/er" { "src/deep/er/" } else { "" }))
+    }
+    assert(find("/", NOBODY).await == Result::Err(GitError::NoRepository { path: "/" }))
+    file::write(made.path + "/bin/.git", "gitdir: ../.git\n").await?
+    let repo = find(made.path + "/bin", NOBODY).await?
+    assert(repo.folder == made.path + "/.git" && repo.work_tree == Option::Some(made.path + "/bin"))
+  }
+}
+
+test "makes repositories that git takes" {
+  with let folder = file::temp_folder("git-").await? {
+    for hash in [Hash::Sha1, Hash::Sha256] {
+      for bare in [false, true] {
+        let path = "${folder.path}/${hash.name()}/${bare}"
+        assert(
+          create(path, hash, "trunk", bare).await? && !create(path, hash, "other", bare).await?,
+        )
+        let said = os::run(
+          "git",
+          ["rev-parse", "--is-bare-repository", "--show-object-format"],
+          cwd=path,
+        ).await?
+        assert(said.text() == "${bare}\n${hash.name()}\n")
+        assert(
+          os::run("git", ["symbolic-ref", "HEAD"], cwd=path).await?.text() == "refs/heads/trunk\n",
+        )
+        let repo = find(path, NOBODY).await?
+        assert(repo.hash == hash && (repo.work_tree is Option::None) == bare)
+      }
+    }
+    assert(create(folder.path + "/x", Hash::Sha1, "a b", false).await is Result::Err)
+  }
+}
+
+test "refuses what it doesn't know" {
+  for (text, is_fine) in [
+    ("[core]\nrepositoryformatversion = 2", false),
+    ("[core]\nrepositoryformatversion = 1\n[extensions]\nduck = 1", false),
+    ("[core]\nrepositoryformatversion = 0\n[extensions]\nduck = 1", true),
+    ("[core]\nrepositoryformatversion = 1\n[extensions]\nrefstorage = reftable", false),
+    ("[core]\nrepositoryformatversion = 1\n[extensions]\nobjectformat = sha512", false),
+    ("[core]\nrepositoryformatversion = 1\n[extensions]\nobjectFormat = sha256\nnoop = 1", true),
+  ] {
+    with let folder = file::temp_folder("git-").await? {
+      create(folder.path, Hash::Sha1, "main", true).await?
+      file::write(folder.path + "/config", text).await?
+      assert((find(folder.path, NOBODY).await is Result::Ok) == is_fine, text)
+    }
+  }
+}
+
+test "includes settings where git does" {
+  with let made = fixture::empty(Hash::Sha1).await? {
+    let git = f(args: [string]): Task<Result<string, ProcessError>> = os::run(
+      "git",
+      args,
+      cwd=made.path + "/pond/Duck",
+      env=fixture::ALWAYS.set("GIT_CONFIG_GLOBAL", made.path + "/own"),
+    ).await?.text()
+    let folder = made.path + "/pond/Duck"
+    file::make_folder(folder).await?
+    file::make_link("pond/Duck", made.path + "/linked").await?
+    os::run("git", ["init", "-q", "-b", "topic/one"], cwd=folder).await?
+    let conditions = [
+      "gitdir:${made.path}/pond/", // a folder it's in
+      "gitdir:${made.path}/pond", // which has to be all of it
+      "gitdir:${made.path}/linked/", // through a link
+      "gitdir:./pond/", // from the file that says it
+      "gitdir:pond/", // anywhere
+      "gitdir:Duck/.git",
+      "gitdir:duck/.git",
+      "gitdir/i:duck/.git",
+      "gitdir:~/",
+      "gitdir:/",
+      "gitdir:*/.git",
+      "gitdir:**/.git",
+      "onbranch:topic/",
+      "onbranch:topic",
+      "onbranch:topic/*",
+      "onbranch:*",
+      "onbranch:**",
+      "hasconfig:remote.*.url:https://example.com/**",
+      "hasconfig:remote.*.url:https://example.com/*",
+      "hasconfig:remote.*.url:https://example.org/",
+      "nothing:known",
+    ]
+    file::write(
+      folder + "/.git/other",
+      "[a]\nx = 0\n[includeIf \"onbranch:topic/\"]\npath = more\n",
+    ).await?
+    file::write(folder + "/.git/more", "[a]\nmore = yes\n").await?
+    let own = for at in 0..conditions.length() |"[a]\nx = none\n"| |own| {
+      file::write("${made.path}/${at}", "[a]\nx = ${at}\n").await?
+      own + "[includeIf \"${conditions[at]}\"]\npath = ${at}\n[a]\nlast = ${at}\n"
+    }
+    file::write(made.path + "/own", own).await?
+    let its =
+      file::read(folder + "/.git/config").await?
+        + "[remote \"origin\"]\nurl = https://example.com/a/b\n[includeIf \"onbranch:**\"]\npath = other\n"
+    file::write(folder + "/.git/config", its).await?
+
+    let repo = find(folder, config::in_file(made.path + "/own").await?).await?
+    for name in ["a.x", "a.last", "a.more"] {
+      let expected = git(["config", "--get-all", name]).await?
+      let got = for value in repo.config.values(name) |""| |all| all + value + "\n"
+      assert(got == expected, name)
+    }
+    // Some hold and some don't, or this shows nothing.
+    let count = repo.config.values("a.x").length()
+    assert(count > 8 && count < conditions.length(), "${count}")
+  }
+}

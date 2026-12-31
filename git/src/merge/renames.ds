@@ -1,0 +1,298 @@
+// Which files one side of a merge moved, and where whole folders went. A merge doesn't need to know of every file that
+// was moved: only of those that the other side changed, and of those that say where a folder went that the other side
+// added files to. The rest isn't looked for, unless it takes no work.
+use root::src::error::{ GitError }
+use hashed
+use root::src::pattern
+use root::src::rename
+use root::src::rename::{ Counted, Guess, Move, Side }
+
+// Why it matters where a file went that's gone: for what's in it, or only for where its folder went.
+pub enum Matters { Content, Folder }
+
+// Why it matters where a folder went that's gone: it doesn't, it does for the folder it was in, or files were added to
+// it.
+pub enum Need { None, Outer, Own }
+
+pub struct Given {
+  gone: [Side], // the files that one side took away, and those that it added, in the order they were found
+  new: [Side],
+  matters: Map<bytes, Matters>, // by path
+  folders: Map<bytes, Need>, // those the side took away
+}
+
+pub struct Found {
+  moves: [Move],
+  folders: Map<bytes,Map<bytes, i32>>, // where the files of each folder that's gone went, and how many to each
+  over: i32 = 0, // if it's more than 0, there were too many files to compare, and this is how many it takes
+}
+
+pub struct Look {
+  least: i32 = 30000, // how much has to be the same: see rename.ds
+  most: i32 = 7000, // it compares at most as many files with as many others as this
+}
+
+// Stands for a folder that isn't known yet. (No path has it.)
+let UNKNOWN = b"/"
+
+struct Finding {
+  moves: [Move],
+  counts: Map<bytes,Map<bytes, i32>>,
+  used: Map<i32, boolean>, // which of those gone have been found
+  taken: Map<i32, boolean>, // and which of the new ones
+}
+
+pub f find(
+  given: Given,
+  look: Look,
+  read: f(Side): Task<Result<bytes, GitError>>,
+): Task<Result<Found, GitError>> {
+  // (A file that's empty isn't like any other.)
+  let empty = given.gone.length() == 0 || given.new.length() == 0 || given.matters.length() == 0
+  if empty {
+    Found { moves: [], folders: [:] }
+  } else {
+    let { gone, new } = given
+    let start = Finding { moves: [], counts: [:], used: [:], taken: [:] }
+    let exact = for move in rename::same_files(gone, new) |start| |s| with_move(given, s, move)
+    let left = for i in 0..gone.length() where !exact.used.has(i) { i }
+    if look.least >= rename::ALL {
+      Found { moves: exact.moves, folders: [:] }
+    } else {
+      let named = by_name(given, exact, left, look, read).await?
+      let left = for i in left where !named.s.used.has(i) && given.matters.has(gone[i].path) { i }
+      let { folders, left } = needed(given, named.s.counts, left)
+      let places = for i in 0..new.length() where !named.s.taken.has(i) { i }
+      let size = (left.length() as i64) * (places.length() as i64)
+      let given = Given { ...given, folders }
+      if size == 0i64 {
+        done(given, named.s, 0)
+      } else if size > (look.most as i64) * (look.most as i64) {
+        done(given, named.s, if left.length() > places.length() {
+          left.length()
+        } else {
+          places.length()
+        })
+      } else {
+        done(given, by_content(given, named, left, places, look, read).await?, 0)
+      }
+    }
+  }
+}
+
+f done(given: Given, s: Finding, over: i32): Found {
+  let none: Map<bytes,Map<bytes, i32>> = [:]
+  let folders = for { key, value } in s.counts |none| |all| match given.folders.get(key) {
+    Option::Some(need) => if need is Need::None { all } else { all.set(key, value) },
+    Option::None => all,
+  }
+  Found { moves: s.moves, folders, over }
+}
+
+f with_move(given: Given, s: Finding, move: Move): Finding = Finding {
+  moves: s.moves.push(move),
+  counts: counted(given, s.counts, given.gone[move.from].path, given.new[move.to].path),
+  used: s.used.set(move.from, true),
+  taken: s.taken.set(move.to, true),
+}
+
+// The folder that `path` is in: "" for the top.
+pub f folder_of(path: bytes): bytes {
+  let length = path.length() - pattern::name_of(path).length()
+  path.slice(0, if length > 0 { length - 1 } else { 0 })
+}
+
+// `counts` with one more for where the file's folder went, and the folders that's in, for as long as the names on the
+// way are the same.
+f counted(
+  given: Given,
+  counts: Map<bytes,Map<bytes, i32>>,
+  old: bytes,
+  new: bytes,
+): Map<bytes,Map<bytes, i32>> {
+  let start = { old, new, is_first: true, goes_on: true, counts }
+  (while s.goes_on |start| |s| {
+    let (from, to) = (folder_of(s.old), folder_of(s.new))
+    match given.folders.get(from) {
+      Option::Some(need) => if s.is_first || pattern::name_of(s.old) == pattern::name_of(s.new) {
+        {
+          old: from,
+          new: to,
+          is_first: false,
+          goes_on: !(need is Need::None) && from != b"" && to != b"",
+          counts: if s.is_first || need is Need::Own {
+            with_one(s.counts, from, to)
+          } else {
+            s.counts
+          },
+        }
+      } else {
+        { ...s, goes_on: false }
+      },
+      Option::None => { ...s, goes_on: false },
+    }
+  }).counts
+}
+
+f with_one(counts: Map<bytes,Map<bytes, i32>>, from: bytes, to: bytes): Map<bytes,Map<bytes, i32>> {
+  let own = match counts.get(from) { Option::Some(own) => own, Option::None => [:] }
+  counts.set(from, own.set(to, own.get_or(to, 0) + 1))
+}
+
+struct Named {
+  s: Finding,
+  gone: Map<i32, Counted>,
+  new: Map<i32, Counted>,
+}
+
+// Finds those that kept their name, without the folders, if no others have it. If others do, it's where their folder
+// seems to have gone.
+f by_name(
+  given: Given,
+  s: Finding,
+  left: [i32],
+  look: Look,
+  read: f(Side): Task<Result<bytes, GitError>>,
+): Task<Result<Named, GitError>> {
+  let { gone, new } = given
+  let nowhere: Map<bytes, i32> = [:]
+  // (-1 is for a name that several have.)
+  let names = f(sides: [Side], which: [i32]) = for i in which |nowhere| |all| {
+    let name = pattern::name_of(sides[i].path)
+    all.set(name, if all.has(name) { -1 } else { i })
+  }
+  let places = for i in 0..new.length() where !s.taken.has(i) { i }
+  let ours = names(gone, left)
+  let theirs = names(new, places)
+  let paths = for i in places |nowhere| |all| all.set(new[i].path, i)
+  let none: Map<bytes, bytes> = [:]
+  let guesses = for { key, value } in s.counts |none| |all| all.set(key, most_likely(value).folder)
+  let enough = look.least + (rename::ALL - look.least) / 2
+  let nothing: Map<i32, Counted> = [:]
+  let start = Named { s, gone: nothing, new: nothing }
+  for from in left where given.matters.has(gone[from].path) |start| |all| {
+    let name = pattern::name_of(gone[from].path)
+    let own = theirs.get_or(name, -2)
+    let to = if own == -2 {
+      -1
+    } else if own >= 0 && ours.get_or(name, -1) >= 0 {
+      own
+    } else {
+      match guesses.get(folder_of(gone[from].path)) {
+        // (With nothing before the `/`, that's no path.)
+        Option::Some(folder) => paths.get_or(folder + b"/" + name, -1),
+        Option::None => -1,
+      }
+    }
+    if to < 0 || all.s.taken.has(to) {
+      all
+    } else {
+      let gone_counts = with_count(all.gone, gone, from, read).await?
+      let new_counts = with_count(all.new, new, to, read).await?
+      let score = rename::score_of(gone_counts.get(from), new_counts.get(to), enough)
+      Named {
+        s: if score >= enough { with_move(given, all.s, Move { from, to, score }) } else { all.s },
+        gone: gone_counts,
+        new: new_counts,
+      }
+    }
+  }
+}
+
+f with_count(
+  counts: Map<i32, Counted>,
+  sides: [Side],
+  i: i32,
+  read: f(Side): Task<Result<bytes, GitError>>,
+): Task<Result<Map<i32, Counted>, GitError>> = if counts.has(i)
+  || sides[i].mode & 0xf000 != 0x8000 {
+  counts
+} else {
+  counts.set(i, rename::count(read(sides[i]).await?))
+}
+
+// Where most went, and by how many that's more than went anywhere else. It's 0 if two are the same.
+pub struct Most { folder: bytes, count: i32, next: i32 }
+
+pub f most_likely(counts: Map<bytes, i32>): Most {
+  let nothing = Most { folder: b"", count: 0, next: 0 }
+  let folders = counts.keys()
+  // (If two are the same, it's the first in git's order.)
+  for folder in if folders.length() > 1 {
+    hashed::in_order(folders)
+  } else {
+    folders
+  } where folder != UNKNOWN |nothing| |most| {
+    let count = counts.get_or(folder, 0)
+    if count > most.count { Most { folder, count, next: most.count } }
+    else if count > most.next { Most { ...most, next: count } }
+    else { most }
+  }
+}
+
+// The files that still have to be found. Once it's sure where a folder went, those that only matter for that don't.
+f needed(
+  given: Given,
+  counts: Map<bytes,Map<bytes, i32>>,
+  left: [i32],
+): { folders: Map<bytes, Need>, left: [i32] } {
+  let need = f(folders: Map<bytes, Need>, path: bytes): Need = match folders.get(path) {
+    Option::Some(need) => need,
+    Option::None => Need::None,
+  }
+  let more = for i in left |counts| |counts| {
+    let start = { folder: folder_of(given.gone[i].path), counts }
+    (while s.folder != b"" && !(need(given.folders, s.folder) is Need::None) |start| |s| {
+      folder: folder_of(s.folder),
+      counts: with_one(s.counts, s.folder, UNKNOWN),
+    }).counts
+  }
+  let folders = for { key, value } in more |given.folders| |all| {
+    let most = most_likely(value)
+    if need(all, key) is Need::Own && most.count > most.next + value.get_or(UNKNOWN, 0) {
+      all.set(key, Need::Outer)
+    } else {
+      all
+    }
+  }
+  let is_needed = f(path: bytes): boolean {
+    let folder = while need(folders, folder) is Need::Outer |folder_of(path)| |folder|
+      folder_of(folder)
+    need(folders, folder) is Need::Own
+  }
+  let left = for i in left where !(
+    given.matters.get(given.gone[i].path) == Option::Some(Matters::Folder)
+  )
+    || is_needed(given.gone[i].path) { i }
+  { folders, left }
+}
+
+// Finds those that are like another, and in what order: see rename.ds.
+f by_content(
+  given: Given,
+  named: Named,
+  left: [i32],
+  places: [i32],
+  look: Look,
+  read: f(Side): Task<Result<bytes, GitError>>,
+): Task<Result<Finding, GitError>> {
+  let { gone, new } = given
+  let ours = for i in left |named.gone| |all| with_count(all, gone, i, read).await?
+  let theirs = for i in places |named.new| |all| with_count(all, new, i, read).await?
+  let nothing: [Guess] = []
+  let guesses = (for to in places {
+    for from in left |nothing| |best| {
+      let score = rename::score_of(ours.get(from), theirs.get(to), look.least)
+      let is_named = pattern::name_of(gone[from].path) == pattern::name_of(new[to].path)
+      rename::kept(best, Guess { from, to, score, is_named })
+    }
+  }).flatten()
+  for { from, to, score } in rename::by_likeness(guesses) |named.s| |s| if score < look.least
+    || score == 0
+    || s.used.has(from)
+    || s.taken.has(to) {
+    s
+  } else {
+    with_move(given, s, Move { from, to, score })
+  }
+}

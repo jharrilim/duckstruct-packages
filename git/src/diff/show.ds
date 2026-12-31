@@ -1,0 +1,415 @@
+// A pair of files as text: its patch, as `git diff` has it, with colors or without.
+use lines
+use patch
+use patch::{ Hunk, Line, Side }
+use root::src::attributes::{ Value }
+use root::src::config::{ Config }
+use root::src::diff
+use root::src::diff::{ File, Pair, Source }
+use root::src::error::{ GitError, fail }
+use root::src::format
+use root::src::object
+use root::src::oid::{ Oid }
+use root::src::status::{ Change }
+use root::src::text
+
+// What to paint each thing with: a terminal's codes.
+pub struct Paints {
+  context: string = "",
+  names: string = "\x1b[1m", // the lines above the hunks
+  places: string = "\x1b[36m", // `@@ -1,3 +1,4 @@`
+  heading: string = "",
+  old: string = "\x1b[31m",
+  new: string = "\x1b[32m",
+  spaces: string = "\x1b[41m", // those that shouldn't be there
+}
+
+pub let RESET = "\x1b[m"
+
+pub f paints(config: Config): Result<Paints, GitError> {
+  let usual = Paints {}
+  let of = f(names: [string], usual: string): Result<string, GitError> {
+    let places = for name in names { "color.diff.${name}" }
+    let older = for name in names { "diff.color.${name}" }
+    match (places + older).find(f(name) = config.get(name) is Option::Some) {
+      Option::Some(name) => match config.get(name) {
+        Option::Some(color) => format::code_of(color)?,
+        Option::None => usual,
+      },
+      Option::None => usual,
+    }
+  }
+  Paints {
+    context: of(["context", "plain"], usual.context)?,
+    names: of(["meta"], usual.names)?,
+    places: of(["frag"], usual.places)?,
+    heading: of(["func"], usual.heading)?,
+    old: of(["old"], usual.old)?,
+    new: of(["new"], usual.new)?,
+    spaces: of(["whitespace"], usual.spaces)?,
+  }
+}
+
+pub struct Manner {
+  look: patch::Look = patch::Look {},
+  before: string = "a/", // what the old names begin with
+  after: string = "b/",
+  paints: Option<Paints> = Option::None, // `None` for no colors
+  whole_ids: boolean = false,
+  as_text: boolean = false, // even files that don't look like text
+  digits: i32 = 0, // of an id, at least: 0 for as many as the settings say
+  prefix: bytes = b"", // the folder to leave out of names
+}
+
+// What's drawn with one paint, and what ends it.
+f painted(code: string, line: bytes): bytes = code.to_bytes() + line + RESET.to_bytes()
+
+// The other way round.
+pub f reversed(pair: Pair): Pair = Pair {
+  ...pair,
+  change: match pair.change {
+    Change::Added => Change::Deleted,
+    Change::Deleted => Change::Added,
+    _ => pair.change,
+  },
+  old: pair.new,
+  new: pair.old,
+}
+
+pub f text_of(
+  source: Source,
+  pair: Pair,
+  manner: Manner,
+): Task<Result<bytes, GitError>> = match pair.change {
+  Change::Clash => b"* Unmerged path " + pair.old.path + b"\n",
+  // It's as if one went and another came.
+  Change::Retyped => {
+    let nothing = File { path: pair.new.path, mode: 0, id: source.repo.hash.zero() }
+    let gone = Pair { change: Change::Deleted, old: pair.old, new: nothing }
+    let added = Pair { change: Change::Added, old: nothing, new: pair.new }
+    one(source, gone, manner).await? + one(source, added, manner).await?
+  },
+  _ => one(source, pair, manner).await?,
+}
+
+pub f quoted(source: Source, path: bytes): bytes =
+  text::quoted(path, whole=!source.repo.config.is_on("core.quotepath", true))
+
+// A path without the folder that's to be left out.
+pub f own(path: bytes, manner: Manner): bytes = if !path.starts_with(manner.prefix) {
+  path
+} else {
+  let rest = path.slice(manner.prefix.length())
+  if manner.prefix.length() > 0 && rest.starts_with(b"/") { rest.slice(1) } else { rest }
+}
+
+// A side's name, with what comes before it.
+pub f name_of(source: Source, start: string, path: bytes, manner: Manner): bytes =
+  quoted(source, start.to_bytes() + own(path, manner))
+
+f one(source: Source, pair: Pair, manner: Manner): Task<Result<bytes, GitError>> {
+  let { old, new } = pair
+  let before = name_of(source, manner.before, old.path, manner)
+  let after = name_of(source, manner.after, new.path, manner)
+  let (old_name, new_name) = (
+    if old.mode == 0 { b"/dev/null" } else { before },
+    if new.mode == 0 { b"/dev/null" } else { after },
+  )
+  let mode = f(file: File) = object::octal(file.mode).pad_start(6, "0").to_bytes()
+  let (old_id, new_id) = (source.id_of(old).await?, source.id_of(new).await?)
+  let percent = pair.score / 600
+  let from = quoted(source, own(old.path, manner))
+  let to = quoted(source, own(new.path, manner))
+  let moved = f(verb: bytes): [bytes] =
+    ["similarity index ${percent}%".to_bytes(), verb + b" from " + from, verb + b" to " + to]
+  let changed = if old.mode == 0 {
+    [b"new file mode " + mode(new)]
+  } else if new.mode == 0 {
+    [b"deleted file mode " + mode(old)]
+  } else if old.mode != new.mode {
+    [b"old mode " + mode(old), b"new mode " + mode(new)]
+  } else {
+    []
+  }
+  let moves = match pair.change {
+    Change::Moved => moved(b"rename"),
+    Change::Copied => moved(b"copy"),
+    _ => [],
+  }
+  let ids = if old_id == new_id {
+    []
+  } else {
+    let same_mode = if old.mode == new.mode { b" " + mode(old) } else { b"" }
+    let both =
+      "index ${short(source, old_id, manner).await?}..${short(source, new_id, manner).await?}"
+    [both.to_bytes() + same_mode]
+  }
+  let paint = f(line: bytes): bytes = match manner.paints {
+    Option::Some(paints) => painted(paints.names, line) + b"\n",
+    Option::None => line + b"\n",
+  }
+  let lines = [b"diff --git " + before + b" " + after] + changed + moves + ids
+  let start = for line in lines |b""| |all| all + paint(line)
+  let is_shown = changed.length() + moves.length() > 0
+  let otherwise = if is_shown { start } else { b"" }
+  if old_id == new_id && source.note(old).await? == source.note(new).await? {
+    otherwise
+  } else {
+    let (ours, theirs) = (source.data(old).await?, source.data(new).await?)
+    let is_binary =
+      !manner.as_text && (is_binary(source, old, ours) || is_binary(source, new, theirs))
+    if ours == theirs {
+      otherwise
+    } else if is_binary {
+      start + b"Binary files " + old_name + b" and " + new_name + b" differ\n"
+    } else {
+      let hunks = patch::hunks(ours, theirs, with_heading(source, old, manner.look))
+      if hunks.length() == 0 {
+        otherwise
+      } else {
+        let named = f(sign: bytes, name: bytes): bytes {
+          // (A name with a space in it has a tab after it, for `patch`.)
+          let tab = if name.contains(b" ") { b"\t" } else { b"" }
+          match manner.paints {
+            Option::Some(paints) => painted(paints.names, sign + name) + tab + b"\n",
+            Option::None => sign + name + tab + b"\n",
+          }
+        }
+        let head = start + named(b"--- ", old_name) + named(b"+++ ", new_name)
+        match manner.paints {
+          Option::Some(paints) => {
+            let rule = rule_for(source, new.path)?
+            head + colored(hunks, paints, rule, empty_end(ours, theirs))
+          },
+          Option::None => head + patch::text_of(hunks),
+        }
+      }
+    }
+  }
+}
+
+f short(
+  source: Source,
+  id: Oid,
+  manner: Manner,
+): Task<Result<string, GitError>> = if manner.whole_ids {
+  id.hex()
+} else {
+  source.repo.short(id, least=manner.digits).await?
+}
+
+// Whether what's in a file isn't text: as its attributes say, or else if there's a 0 byte near its start.
+pub f is_binary(source: Source, file: File, data: bytes): boolean = if file.mode == 0 {
+  false
+} else {
+  let looks_so = data.slice(0, 8000).contains(b"\0")
+  match attribute(source, file.path, "diff") {
+    Option::Some(Value::On) => false,
+    Option::Some(Value::Off) => true,
+    Option::Some(Value::Text(driver)) => match source.repo.config.get("diff.${driver}.binary") {
+      Option::Some("auto") => looks_so,
+      Option::Some(_) => source.repo.config.is_on("diff.${driver}.binary", false),
+      Option::None => looks_so,
+    },
+    Option::None => looks_so,
+  }
+}
+
+f attribute(source: Source, path: bytes, name: string): Option<Value> =
+  match source.attributes.of(path).get(name) {
+    Option::Some(value) => value,
+    Option::None => Option::None,
+  }
+
+// With `diff=name`, the setting `diff.name.xfuncname` may say what lines begin a function.
+pub f with_heading(source: Source, file: File, look: patch::Look): patch::Look = look
+
+// Which spaces shouldn't be there: see `core.whitespace`.
+pub struct Rule {
+  trailing: boolean = true,
+  before_tab: boolean = true,
+  empty_end: boolean = true, // empty lines at the end of the file
+  no_tab: boolean = false, // a line that begins with `tab` spaces or more
+  has_tab: boolean = false, // a tab at the start of a line
+  returns: boolean = false, // whether a `\r` at the end is fine
+  tab: i32 = 8,
+}
+
+let NO_RULE = Rule { trailing: false, before_tab: false, empty_end: false }
+
+f rule_for(source: Source, path: bytes): Result<Rule, GitError> = match attribute(
+  source,
+  path,
+  "whitespace",
+) {
+  Option::Some(Value::On) => Rule { no_tab: true, returns: true },
+  Option::Some(Value::Off) => NO_RULE,
+  Option::Some(Value::Text(words)) => rule_in(words)?,
+  Option::None => match source.repo.config.get("core.whitespace") {
+    Option::Some(words) => rule_in(words)?,
+    Option::None => Rule {},
+  },
+}
+
+f rule_in(words: string): Result<Rule, GitError> {
+  let rule = for word in words.replace(",", " ").words() |Rule {}| |rule| {
+    let is_on = !word.starts_with("-")
+    let name = if is_on { word } else { word.slice(1) }
+    let means = f(whole: string) = name != "" && whole.starts_with(name)
+    if name.starts_with("tabwidth=") {
+      match name.slice(9).to_number() {
+        Option::Some(value) => if value >= 1 && value < 64 {
+          Rule { ...rule, tab: value as i32 }
+        } else {
+          rule
+        },
+        Option::None => rule,
+      }
+    } else if means("trailing-space") {
+      Rule { ...rule, trailing: is_on, empty_end: is_on }
+    } else if means("space-before-tab") {
+      Rule { ...rule, before_tab: is_on }
+    } else if means("indent-with-non-tab") {
+      Rule { ...rule, no_tab: is_on }
+    } else if means("cr-at-eol") {
+      Rule { ...rule, returns: is_on }
+    } else if means("blank-at-eol") {
+      Rule { ...rule, trailing: is_on }
+    } else if means("blank-at-eof") {
+      Rule { ...rule, empty_end: is_on }
+    } else if means("tab-in-indent") {
+      Rule { ...rule, has_tab: is_on }
+    } else {
+      rule
+    }
+  }
+  if rule.no_tab && rule.has_tab {
+    fail(GitError::Invalid { why: "cannot enforce both tab-in-indent and indent-with-non-tab" })?
+  }
+  rule
+}
+
+// From which line on only empty ones are left, in the old text and the new, if there are more of them now. It's 0
+// if not.
+struct Ends { old: i32, new: i32 }
+
+f empty_end(old: bytes, new: bytes): Ends {
+  let count = f(data: bytes): (i32, i32) {
+    let all = lines::split(data)
+    // (Git's count leaves out an empty line that the text starts with.)
+    let last = { i: all.length(), end: data.length() }
+    let left = while s.i > 0 |last| |s| {
+      let line = all[s.i - 1]
+      let end = if line.ends_with(b"\n") { s.end - 1 } else { s.end }
+      if end <= 1 || text::trimmed(line).length() > 0 { break }
+      { i: s.i - 1, end: s.end - line.length() }
+    }
+    (all.length(), all.length() - left.i)
+  }
+  let (old_lines, old_empty) = count(old)
+  let (new_lines, new_empty) = count(new)
+  if new_empty <= old_empty {
+    Ends { old: 0, new: 0 }
+  } else {
+    Ends { old: old_lines - old_empty + 1, new: new_lines - new_empty + 1 }
+  }
+}
+
+// The hunks as `patch::text_of` has them, but painted.
+pub f colored(hunks: [Hunk], paints: Paints, rule: Rule, ends: Ends): bytes =
+  for hunk in hunks |b""| |all| {
+    let places = patch::header(Hunk { ...hunk, heading: b"" })
+    let heading = if hunk.heading.length() == 0 {
+      b""
+    } else {
+      painted(paints.context, b" ") + painted(paints.heading, hunk.heading)
+    }
+    let start = {
+      all: all + painted(paints.places, places) + heading + b"\n",
+      old: hunk.old,
+      new: hunk.new,
+    }
+    (for line in hunk.lines |start| |s| {
+      let end = if line.text.ends_with(b"\n") {
+        b""
+      } else {
+        b"\n" + painted(paints.context, b"\\ No newline at end of file") + b"\n"
+      }
+      match line.side {
+        Side::Both => {
+          all: s.all + whole(paints.context, b" ", line.text) + end,
+          old: s.old + 1,
+          new: s.new + 1,
+        },
+        Side::Old => {
+          ...s,
+          all: s.all + whole(paints.old, b"-", line.text) + end,
+          old: s.old + 1,
+        },
+        Side::New => {
+          let is_end =
+            rule.empty_end
+              && ends.new > 0
+              && ends.old <= s.old
+              && ends.new <= s.new
+              && text::trimmed(line.text).length() == 0
+          let own = if is_end {
+            whole(paints.spaces, b"+", line.text)
+          } else {
+            painted(paints.new, b"+") + checked(line.text, rule, paints)
+          }
+          { ...s, all: s.all + own + end, new: s.new + 1 }
+        },
+      }
+    }).all
+  }
+
+// A line in one color, with its end after that.
+f whole(code: string, sign: bytes, line: bytes): bytes {
+  let newline = if line.ends_with(b"\n") { b"\n" } else { b"" }
+  let own = line.slice(0, line.length() - newline.length())
+  let back = if own.ends_with(b"\r") { b"\r" } else { b"" }
+  let own = own.slice(0, own.length() - back.length())
+  code.to_bytes() + sign + own + RESET.to_bytes() + back + newline
+}
+
+// A new line, with the spaces that shouldn't be there painted.
+f checked(line: bytes, rule: Rule, paints: Paints): bytes {
+  let newline = if line.ends_with(b"\n") { b"\n" } else { b"" }
+  let own = line.slice(0, line.length() - newline.length())
+  let back = if rule.returns && own.ends_with(b"\r") { b"\r" } else { b"" }
+  let own = own.slice(0, own.length() - back.length())
+  let length = own.length()
+  let end = if rule.trailing {
+    while i > 0 && text::is_space(own[i - 1]) |length| |i| i - 1
+  } else {
+    length
+  }
+  let bad = f(from: i32, to: i32) = painted(paints.spaces, own.slice(from, to))
+  let start = while s.i < end && (own[s.i] == text::SPACE || own[s.i] == 9u8) |{
+    i: 0i32,
+    done: 0i32,
+    all: b"",
+  }| |s| {
+    let next = s.i + 1
+    if own[s.i] == text::SPACE {
+      { ...s, i: next }
+    } else if rule.before_tab && s.done < s.i {
+      { i: next, done: next, all: s.all + bad(s.done, s.i) + b"\t" }
+    } else if rule.has_tab {
+      { i: next, done: next, all: s.all + own.slice(s.done, s.i) + bad(s.i, next) }
+    } else {
+      { i: next, done: next, all: s.all + own.slice(s.done, next) }
+    }
+  }
+  let start = if rule.no_tab && start.i - start.done >= rule.tab {
+    { ...start, done: start.i, all: start.all + bad(start.done, start.i) }
+  } else {
+    start
+  }
+  start.all
+    + (if end > start.done { painted(paints.new, own.slice(start.done, end)) } else { b"" })
+    + (if end < length { bad(end, length) } else { b"" })
+    + back
+    + newline
+}

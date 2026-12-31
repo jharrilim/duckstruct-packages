@@ -1,0 +1,353 @@
+use file
+use git::error::{ GitError, io }
+use git::repository::{ Repo }
+use git::revision
+use git::walk::{ Point }
+use os
+use os::{ exit }
+use path
+use root::src::args
+use root::src::args::{ Usage }
+use root::src::asked
+use root::src::out
+use root::src::out::{ Out }
+use root::src::setup::{ Setup }
+
+let HELP = "dgit rev-parse - Gives the ids that revisions name, and says where things are.
+
+Usage: dgit rev-parse [flags] <revision>...
+
+  --verify [-q]            Only one, which has to be there
+  --short[=<digits>]       Short ids
+  --symbolic-full-name     The whole names of refs, not ids: refs/heads/main
+  --abbrev-ref             Their short names: main
+  --symbolic               As they were given
+  --not                    Swap those that are wanted and those that aren't
+  --all, --branches, --tags, --remotes, --glob=<pattern>
+  --default <revision>     What to use if there's none
+  --revs-only, --no-revs, --flags, --no-flags
+                           Leave out what isn't one, or is
+  --git-dir, --absolute-git-dir, --git-common-dir, --git-path <name>
+  --show-toplevel, --show-prefix, --show-cdup
+  --is-inside-work-tree, --is-inside-git-dir, --is-bare-repository, --is-shallow-repository
+  --show-object-format"
+
+enum Name { Id, Given, Whole, Short }
+
+// What's been read so far. `out` is written even if what comes next is wrong, as git does.
+struct Mode {
+  out: Out,
+  name: Name = Name::Id,
+  digits: i32 = 0, // of short ids: 0 for whole ones
+  flip: boolean = false,
+  verify: boolean = false,
+  quiet: boolean = false,
+  otherwise: string = "",
+  revisions: boolean = true, // whether to show them
+  others: boolean = true, // whether to show what aren't
+  flags: boolean = true,
+  plain: boolean = true,
+  single: [Single] = [], // with `verify`, what's been named: it has to be one
+  rest: Rest = Rest::Any,
+}
+
+struct Single { point: Point, name: string }
+
+// What the arguments left can be: anything, files that have to be there, or what comes after `--`.
+enum Rest { Any, Files, All }
+
+// Flags that git acts on, and we don't. It prints any that it doesn't know, for whoever asked to use.
+let NOT_KNOWN = [
+  "--after",
+  "--before",
+  "--bisect",
+  "--disambiguate",
+  "--end-of-options",
+  "--exclude-hidden",
+  "--local-env-vars",
+  "--output-object-format",
+  "--parseopt",
+  "--path-format",
+  "--prefix",
+  "--resolve-git-dir",
+  "--shared-index-path",
+  "--show-object-format",
+  "--show-ref-format",
+  "--since",
+  "--sq",
+  "--sq-quote",
+  "--until",
+]
+
+pub f run(setup: Setup, args: [string]): Task<Result<i32, GitError | ProcessError | Usage>> {
+  if args.length() == 0 {
+    0
+  } else if args == ["-h"] || args == ["--help"] {
+    out::NOTHING.line(HELP)?.flush()?
+    0
+  } else {
+    let repo = setup.open().await?
+    let done = while s.at < args.length() |{ at: 0i32, mode: Mode { out: out::NOTHING } }| |s| {
+      let next = if s.at + 1 < args.length() { args[s.at + 1] } else { "" }
+      let takes_next = s.mode.rest == Rest::Any && ["--default", "--git-path"].contains(args[s.at])
+      let mode = read(setup, repo, s.mode, args[s.at], next, args.slice(s.at).contains("--")).await?
+      { at: s.at + (if takes_next { 2 } else { 1 }), mode }
+    }
+    let mode = done.mode
+    let last = if mode.single.length() == 1 {
+      show(repo, mode, mode.single[0].point, Option::Some(mode.single[0].name)).await?
+    } else if mode.single.length() == 0 {
+      by_default(repo, mode).await?
+    } else {
+      mode
+    }
+    last.out.flush()?
+    if !mode.verify
+      || mode.single.length() == 1
+      || mode.single.length() == 0 && last.otherwise != mode.otherwise {
+      0
+    } else {
+      not_single(mode)?
+    }
+  }
+}
+
+f not_single(mode: Mode): Result<i32, GitError> =
+  if mode.quiet { 1 } else { Result::Err(GitError::Invalid { why: "Needed a single revision" })? }
+
+// Stops with `error`, after what there was to print before it.
+f stopped(mode: Mode, error: GitError): Result<Mode, GitError | ProcessError> {
+  mode.out.flush()?
+  if mode.quiet { exit(1) }
+  Result::Err(error)?
+}
+
+f read(
+  setup: Setup,
+  repo: Repo,
+  mode: Mode,
+  arg: string,
+  next: string,
+  has_dashes: boolean,
+): Task<Result<Mode, GitError | ProcessError | Usage>> {
+  let line = f(text: string) = Mode { ...mode, out: mode.out.line(text)? }
+  let count = f(text: string) = match text.to_number() {
+    Option::Some(count) => if count < 4 { 4 } else { count as i32 },
+    Option::None => Result::Err(Usage { why: "`${text}` isn't a number of digits" })?,
+  }
+  let here = io(os::absolute("."))?
+  let git_folder = if setup.repository != "" {
+    setup.repository
+  } else if repo.folder == path::join(here, ".git") {
+    ".git"
+  } else if repo.folder == here {
+    "."
+  } else {
+    repo.folder
+  }
+  // The same, but always from this folder.
+  let near = if repo.prefix != "" && repo.work_tree == Option::Some(path::parent(repo.folder)) {
+    "../".repeat(repo.prefix.count("/")) + ".git"
+  } else {
+    git_folder
+  }
+  if mode.rest != Rest::Any {
+    file_named(repo, mode, arg).await?
+  } else {
+    match arg {
+      "--" => {
+        let on = if mode.flags || mode.revisions { with_file(repo, mode, arg).await? } else { mode }
+        Mode { ...on, rest: Rest::All }
+      },
+      "--verify" => Mode { ...mode, verify: true, others: false, flags: false },
+      "-q" | "--quiet" => Mode { ...mode, quiet: true },
+      "--short" => Mode {
+        ...mode,
+        digits: repo.digits().await?,
+        verify: true,
+        others: false,
+        flags: false,
+      },
+      "--symbolic" => Mode { ...mode, name: Name::Given },
+      "--symbolic-full-name" => Mode { ...mode, name: Name::Whole },
+      "--abbrev-ref" | "--abbrev-ref=strict" | "--abbrev-ref=loose" => Mode {
+        ...mode,
+        name: Name::Short,
+      },
+      "--not" => Mode { ...mode, flip: !mode.flip },
+      "--default" => Mode { ...mode, otherwise: next },
+      "--revs-only" => Mode { ...mode, others: false },
+      "--no-revs" => Mode { ...mode, revisions: false },
+      "--flags" => Mode { ...mode, plain: false },
+      "--no-flags" => Mode { ...mode, flags: false },
+      "--git-dir" => line(git_folder)?,
+      "--git-common-dir" => line(near)?,
+      "--absolute-git-dir" => line(repo.folder)?,
+      "--git-path" => line(if near == "." { next } else { "${near}/${next}" })?,
+      "--show-toplevel" => match repo.work_tree {
+        Option::Some(top) => line(top)?,
+        Option::None =>
+          stopped(mode, GitError::Invalid { why: "this operation must be run in a work tree" })?,
+      },
+      "--show-prefix" => line(repo.prefix)?,
+      "--show-cdup" => if repo.is_in_work_tree(here) {
+        line("../".repeat(repo.prefix.count("/")))?
+      } else {
+        mode
+      },
+      "--show-superproject-working-tree" => mode,
+      "--is-inside-work-tree" => line("${repo.is_in_work_tree(here)}")?,
+      "--is-inside-git-dir" =>
+        line("${here == repo.folder || here.starts_with(repo.folder + "/")}")?,
+      "--is-bare-repository" =>
+        line("${repo.config.is_on("core.bare", false) && repo.work_tree is Option::None}")?,
+      "--is-shallow-repository" => line("${repo.shallow.length() > 0}")?,
+      "--show-object-format" | "--show-object-format=storage" => line(repo.hash.name())?,
+      _ => if arg.starts_with("--short=") {
+        Mode { ...mode, digits: count(arg.slice(8))?, verify: true, others: false, flags: false }
+      } else if args::stands_for_revisions(arg) {
+        for one in asked::refs_for(repo, arg, false).await? |mode| |mode|
+          show(repo, mode, Point { id: one.id, wanted: true }, Option::Some(one.name)).await?
+      } else if NOT_KNOWN.any(f(name) = arg == name || arg.starts_with(name + "=")) {
+        stopped(mode, GitError::Unsupported { what: "`rev-parse ${arg}`" })?
+      } else if arg.starts_with("-") && arg.length() > 1 {
+        if mode.flags && mode.others { line(arg)? } else { mode }
+      } else {
+        revisions(repo, mode, arg, has_dashes).await?
+      },
+    }
+  }
+}
+
+// `--default`'s revision, if nothing was named before this.
+f by_default(
+  repo: Repo,
+  mode: Mode,
+): Task<Result<Mode, GitError | ProcessError>> = if mode.otherwise == "" {
+  mode
+} else {
+  match revision::find(repo, mode.otherwise).await? {
+    Option::Some(id) =>
+      show(repo, mode, Point { id, wanted: true }, Option::Some(mode.otherwise)).await?,
+    Option::None => Mode { ...mode, otherwise: "" },
+  }
+}
+
+f with_file(repo: Repo, mode: Mode, arg: string): Task<Result<Mode, GitError | ProcessError>> {
+  let mode = by_default(repo, mode).await?
+  if mode.others && mode.plain { Mode { ...mode, out: mode.out.line(arg)? } } else { mode }
+}
+
+// One that isn't a revision. It has to be there, unless it's after `--`.
+f file_named(repo: Repo, mode: Mode, arg: string): Task<Result<Mode, GitError | ProcessError>> {
+  let on = with_file(repo, mode, arg).await?
+  if mode.rest == Rest::All || !(mode.others && mode.plain) || file::exists(arg).await {
+    on
+  } else {
+    let why = if mode.rest == Rest::Files {
+      "${arg}: no such path in the working tree.\nUse 'git <command> -- <path>...' to specify paths that do not exist locally."
+    } else {
+      asked::unknown(repo, arg).await?
+    }
+    stopped(on, GitError::Invalid { why })?
+  }
+}
+
+f revisions(
+  repo: Repo,
+  mode: Mode,
+  arg: string,
+  has_dashes: boolean,
+): Task<Result<Mode, GitError | ProcessError>> = match revision::points(repo, arg).await {
+  Result::Ok(points) => {
+    let is_range = !arg.starts_with("^") && points.length() > 1 && arg.contains("..")
+    let own = if arg.starts_with("^") { arg.slice(1) } else { arg }
+    if is_range {
+      // Git gives the end of a range before its start.
+      let dots = arg.index_of("..")
+      let is_both = arg.slice(dots).starts_with("...")
+      let ends = (
+        if dots == 0 { "HEAD" } else { arg.slice(0, dots) },
+        arg.slice(dots + (if is_both { 3 } else { 2 })),
+      )
+      let end = Option::Some(if ends.1 == "" { "HEAD" } else { ends.1 })
+      let last = points.length() - 1
+      let on = show(repo, mode, points[last], end).await?
+      let on = show(repo, on, points[last - 1], Option::Some(ends.0)).await?
+      for base in points.slice(0, last - 1) |on| |on| show(repo, on, base, Option::None).await?
+    } else if !arg.starts_with("^") && (arg.ends_with("^!") || arg.ends_with("^@")) {
+      // And a commit before the parents that `^!` leaves out.
+      let whole = arg.slice(0, arg.length() - 2)
+      let is_own = arg.ends_with("^!")
+      let first = if is_own {
+        show(repo, mode, points[points.length() - 1], Option::Some(whole)).await?
+      } else {
+        mode
+      }
+      let parents = if is_own { points.slice(0, points.length() - 1) } else { points }
+      (for parent in parents |{ mode: first, at: 1i32 }| |s| {
+        let name = if mode.name == Name::Given || mode.name == Name::Whole {
+          Option::Some("${whole}^${s.at}")
+        } else {
+          Option::None
+        }
+        { mode: show(repo, s.mode, parent, name).await?, at: s.at + 1 }
+      }).mode
+    } else if mode.verify {
+      Mode { ...mode, single: mode.single.push(Single { point: points[0], name: own }) }
+    } else {
+      for point in points |mode| |mode| show(repo, mode, point, Option::Some(own)).await?
+    }
+  },
+  Result::Err(error) => match error {
+    GitError::NotFound =>
+      if mode.verify { stopped(mode, GitError::Invalid { why: "Needed a single revision" })? }
+      else if has_dashes { stopped(mode, GitError::Invalid { why: "bad revision '${arg}'" })? }
+      else {
+        let on = file_named(repo, mode, arg).await?
+        Mode { ...on, rest: Rest::Files }
+      },
+    _ => stopped(mode, error)?,
+  },
+}
+
+// Prints one. Those without a name, such as what two branches have in common, are always ids.
+f show(
+  repo: Repo,
+  mode: Mode,
+  point: Point,
+  name: Option<string>,
+): Task<Result<Mode, GitError | ProcessError>> = if !mode.revisions {
+  mode
+} else {
+  let id = if mode.digits > 0 {
+    repo.store.short(point.id, mode.digits).await?
+  } else {
+    point.id.hex()
+  }
+  let text = match name {
+    Option::None => id,
+    Option::Some(name) => match mode.name {
+      Name::Id => id,
+      Name::Given => name,
+      // What isn't a ref has no name to print.
+      _ => match revision::find_ref(repo, name).await? {
+        Option::Some(one) => {
+          let whole = if one.leads_to != "" { one.leads_to } else { one.name }
+          if mode.name == Name::Whole || whole == "" {
+            whole
+          } else {
+            revision::shortened(repo, whole).await?
+          }
+        },
+        Option::None => "",
+      },
+    },
+  }
+  let sign = if point.wanted != mode.flip { "" } else { "^" }
+  Mode {
+    ...mode,
+    otherwise: "",
+    out: if text == "" { mode.out } else { mode.out.line(sign + text)? },
+  }
+}

@@ -1,0 +1,310 @@
+// Packs: many objects in one file, and beside it an index that says where each is.
+//
+// - `pack-*.pack` starts with "PACK", its version and how many objects it has. Then come the objects,
+//   each its kind and size, for a delta where its base is, and its compressed data.
+// - `pack-*.idx` has the ids in order. Before them is how many start with each byte or a lower one,
+//   and after them each one's checksum and place.
+//
+// Both end in hashes, which this doesn't check: `fsck` is for that.
+use compress::{ crc32 }
+use file
+use root::src::error::{ GitError, damaged, io, need }
+use root::src::object::{ Kind, Object }
+use root::src::oid::{ Hash, Oid }
+use root::src::store::delta
+use root::src::store::entries
+use root::src::store::entries::{ Base, Entries, Entry }
+use root::src::store::kept
+use root::src::store::table
+use root::src::store::table::{ Column, Table }
+use thread::{ shared, Shared }
+
+pub struct Pack {
+  path: string, // its files', without `.pack` or `.idx`
+  hash: Hash,
+  index: PackIndex,
+  entries: Entries,
+  made: Shared<Made>,
+}
+
+// `far` is where the places are that are too far for 4 bytes. Version 1 has none.
+struct PackIndex { version: i32, table: Table, far: i64 }
+
+// Objects of the pack by their places, as they're likely to be the bases of others.
+struct Made { objects: Map<i64, Object>, size: i64 }
+
+let MOST_MADE = 67108864i64
+
+// Git makes no chain of deltas longer than 4095. One that's this long goes round in a circle.
+let LONGEST_CHAIN = 10000
+
+// See `Kept` for what `keeps` does.
+pub f open(path: string, hash: Hash, keeps: boolean = false): Task<Result<Pack, GitError>> {
+  let index = read_index(path + ".idx", hash, keeps).await?
+  let entries = entries::open(path + ".pack", hash, keeps=keeps).await?
+  if entries.count != (index.table.count as i64) {
+    damaged(entries.path, "it hasn't as many objects as its index")?
+  }
+  Pack { path, hash, index, entries, made: shared(Made { objects: [:], size: 0i64 }) }
+}
+
+let MAGIC = b"\xfftOc\x00\x00\x00\x02"
+
+f read_index(path: string, hash: Hash, keeps: boolean): Task<Result<PackIndex, GitError>> {
+  let size = io(file::info(path).await)?.size as i64
+  let file = kept::kept(path, keeps, size).await
+  let start = file.read_at(0i64, 1032i64).await?
+  let version = if start.starts_with(MAGIC) { 2 } else { 1 }
+  let head = if version == 2 { 8 } else { 0 }
+  let width = hash.width()
+  // In version 1, an object's place comes right before its id. In version 2 all the ids come first, then a checksum for
+  // each, then their places.
+  let columns = f(count: i64): (Column, Column) = if version == 1 {
+    let both = Column { at: 1024i64, width: width + 4 }
+    (both, both)
+  } else {
+    let places = Column { at: 1032i64 + count * ((width + 4) as i64), width: 4 }
+    (Column { at: 1032i64, width }, places)
+  }
+  let table = table::open(file, hash, size, start.slice(head, head + 1024), columns)?
+  // After the places, version 2 has those that are too far for 4 bytes.
+  let end = ((head + 1024) as i64) + (table.count as i64) * ((width + 4 * version) as i64)
+  let more = size - end - 2i64 * (width as i64)
+  if more != 0i64 && (version == 1 || more < 0i64 || more % 8i64 != 0i64) {
+    damaged(path, "its parts don't fit together")?
+  }
+  PackIndex { version, table, far: end }
+}
+
+// Where each entry of a pack is, in order, and its checksum, if the index has those. The last one ends at `end`.
+pub struct Layout { places: [i64], sums: [u32], end: i64 }
+
+impl Layout {
+  // Which entry is at `place`: -1 if there's none.
+  f entry_at(self, place: i64): i32 {
+    let (at, _) = while low < high |(0i32, self.places.length())| |(low, high)| {
+      let middle = (low + high) / 2
+      if self.places[middle] < place { (middle + 1, high) } else { (low, middle) }
+    }
+    if at < self.places.length() && self.places[at] == place { at } else { -1 }
+  }
+
+  // Where the entry that's the `at`th ends.
+  f end_of(self, at: i32): i64 = if at + 1 < self.places.length() {
+    self.places[at + 1]
+  } else {
+    self.end
+  }
+}
+
+impl Pack {
+  f layout(self): Task<Result<Layout, GitError>> {
+    let { version, table } = self.index
+    let none: [{ place: i64, sum: u32 }] = []
+    let found = if version == 1 {
+      for row in table.all().await? { { place: place_in(self, row.about).await?, sum: 0u32 } }
+    } else {
+      let data = table.whole().await?
+      let count = table.count
+      let first = 1032 + count * table.width
+      let sums = data.read_u32s_be(first, count)
+      let near = data.read_u32s_be(first + count * 4, count)
+      for at in 0..count |none| |all| {
+        let place = if near[at] < 0x80000000u32 {
+          near[at] as i64
+        } else {
+          place_in(self, near[at].to_be_bytes()).await?
+        }
+        all.push({ place, sum: sums[at] })
+      }
+    }
+    let sorted = found.sort_by(f(one) = one.place)
+    Layout {
+      places: for one in sorted { one.place },
+      sums: if version == 1 { [] } else { for one in sorted { one.sum } },
+      end: self.entries.size - (self.hash.width() as i64),
+    }
+  }
+
+  // The entry that's the `at`th of `layout`, with what it holds as it's compressed there. It's only checked with the
+  // checksum that the index has for it.
+  f copied(self, layout: Layout, at: i32): Task<Result<Raw, GitError>> {
+    let (place, end) = (layout.places[at], layout.end_of(at))
+    let data = self.entries.raw(place, end).await?
+    let what = self.path + ".pack"
+    let entry = entries::entry_in(data, 0, place, self.hash, what)?
+    if data.length() != ((end - place) as i32)
+      || layout.sums.length() > 0 && layout.sums[at] != (crc32(data) as u32) {
+      damaged(what, "an object isn't as its index says")?
+    }
+    Raw { kind: entry.kind, size: entry.size, data: data.slice((entry.data - place) as i32) }
+  }
+
+  f length(self): i32 = self.index.table.count
+
+  // The ids of what's in it, in order.
+  f ids(self): Task<Result<[Oid], GitError>> = for row in self.index.table.all().await? { row.id }
+
+  // Where the object `id` is in the pack, if it is.
+  f find(self, id: Oid): Task<Result<Option<i64>, GitError>> =
+    match self.index.table.find(id).await? {
+      Option::Some(about) => Option::Some(place_in(self, about).await?),
+      Option::None => Option::None,
+    }
+
+  // The ids that start with `prefix`, which is in hex, and has at least 2 digits.
+  f matching(self, prefix: string): Task<Result<[Oid], GitError>> =
+    self.index.table.matching(prefix).await?
+
+  // The object at `place`.
+  f read(self, place: i64): Task<Result<Object, GitError>> {
+    let none: [Step] = []
+    // Down to an object that's whole, or that's been made before...
+    let down = while (s.object is Option::None) |{
+      at: place,
+      deltas: none,
+      object: Option::None,
+    }| |s| {
+      if s.deltas.length() > LONGEST_CHAIN {
+        damaged(self.path + ".pack", "its deltas go in a circle")?
+      }
+      match self.made.read(f(made) = made.objects.get(s.at)) {
+        Option::Some(value) => { ...s, object: Option::Some(value) },
+        Option::None => {
+          let entry = self.entries.entry(s.at).await?
+          let data = self.entries.data(entry).await?
+          match entry.kind {
+            Option::Some(kind) => {
+              let object = Object { kind, data }
+              keep(self, s.at, object)
+              { ...s, object: Option::Some(object) }
+            },
+            Option::None => {
+              ...s,
+              at: base_of(self, entry).await?,
+              deltas: s.deltas.push(Step { at: s.at, delta: data }),
+            },
+          }
+        },
+      }
+    }
+    // ...and back up, making each from the one before.
+    let whole = need(down.object, GitError::NotFound { what: "an object" })?
+    for step in down.deltas.reverse() |whole| |base| {
+      let object = Object { kind: base.kind, data: delta::apply(base.data, step.delta)? }
+      keep(self, step.at, object)
+      object
+    }
+  }
+
+  // The kind and size of the object at `place`, without making it.
+  f about(self, place: i64): Task<Result<About, GitError>> {
+    let first = self.entries.entry(place).await?
+    let size = if first.kind is Option::None {
+      delta::sizes(self.entries.data(first).await?)?.made
+    } else {
+      first.size
+    }
+    let whole = while (s.entry.kind is Option::None) |{ entry: first, steps: 0 }| |s| {
+      if s.steps > LONGEST_CHAIN { damaged(self.path + ".pack", "its deltas go in a circle")? }
+      { entry: self.entries.entry(base_of(self, s.entry).await?).await?, steps: s.steps + 1 }
+    }
+    About { kind: need(whole.entry.kind, GitError::NotFound { what: "an object" })?, size }
+  }
+}
+
+// An entry as it's in a pack: `size` is what `data` has once it isn't compressed. There's no `kind` for a delta.
+pub struct Raw { kind: Option<Kind>, size: i64, data: bytes }
+
+struct Step { at: i64, delta: bytes }
+
+// Where the base of a delta is.
+f base_of(pack: Pack, entry: Entry): Task<Result<i64, GitError>> {
+  let what = pack.entries.path
+  match entry.base {
+    Base::At(place) => place,
+    Base::Id(id) => need(pack.find(id).await?, GitError::Damaged {
+      what,
+      why: "a delta's base, ${id}, isn't in it",
+    })?,
+    Base::None => Result::Err(GitError::Damaged { what, why: "a delta has no base" })?,
+  }
+}
+
+// The place that the index has for an object.
+f place_in(pack: Pack, about: bytes): Task<Result<i64, GitError>> {
+  let { version, table, far } = pack.index
+  let near = about.read_u32_be(0)
+  if version == 1 || near < 0x80000000u32 {
+    near as i64
+  } else {
+    table::far(table.file, far, near, table.size - 2i64 * (table.width as i64)).await?
+  }
+}
+
+pub struct About { kind: Kind, size: i64 }
+
+f keep(pack: Pack, at: i64, object: Object): boolean {
+  let size = object.data.length() as i64
+  if size > MOST_MADE / 8i64 {
+    false
+  } else {
+    pack.made.change(f(made) = if made.size + size > MOST_MADE {
+      (Made { objects: [at: object], size }, true)
+    } else {
+      (Made { objects: made.objects.set(at, object), size: made.size + size }, true)
+    })
+  }
+}
+
+use root::src::fixture
+
+test "reads either version of an index, and places too far for 4 bytes" {
+  with let made = fixture::history(Hash::Sha1).await? {
+    made.git(["gc", "-q"]).await?
+    let folder = made.path + "/.git/objects/pack"
+    let names = file::list(folder).await?
+    let name = (for name in names where name.ends_with(".pack") { name })[0]
+    let path = "${folder}/${name.slice(0, name.length() - 5)}"
+    let usual = open(path, Hash::Sha1).await?
+    // (Any place from 64 on counts as far.)
+    for version in ["1", "2,0x40"] {
+      let other = "${made.path}/other-${version.length()}"
+      file::write_bytes(other + ".pack", file::read_bytes(path + ".pack").await?).await?
+      made.git(["index-pack", "--index-version=${version}", other + ".pack"]).await?
+      let pack = open(other, Hash::Sha1).await?
+      assert(
+        pack.index.version == (if version == "1" { 1 } else { 2 })
+          && pack.ids().await? == usual.ids().await?,
+      )
+      for id in pack.ids().await? {
+        assert(
+          pack.find(id).await? is Option::Some && pack.find(id).await? == usual.find(id).await?,
+        )
+      }
+      // Where each entry ends is known from where the next one starts.
+      let layout = pack.layout().await?
+      assert(layout.places.length() == pack.length())
+      assert(layout.entry_at(0i64) == -1 && layout.entry_at(layout.end) == -1)
+      for (at, place) in layout.places.enumerate() {
+        assert(layout.entry_at(place) == at)
+        let entry = pack.entries.entry(place).await?
+        let raw = pack.copied(layout, at).await?
+        assert(raw.data == pack.entries.packed(entry).await? && raw.size == entry.size)
+      }
+      // Something else in one is noticed, if the index has checksums.
+      let data = file::read_bytes(other + ".pack").await?
+      let middle = data.length() / 2
+      let changed = data.slice(0, middle) + [data[middle] ^ 1u8].to_bytes() + data.slice(middle + 1)
+      file::write_bytes(other + ".pack", changed).await?
+      let again = open(other, Hash::Sha1).await?
+      let damaged = for at in 0..layout.places.length() where again.copied(
+        layout,
+        at,
+      ).await is Result::Err {
+        at
+      }
+      assert(damaged.length() == (if version == "1" { 0 } else { 1 }))
+    }
+  }
+}

@@ -1,0 +1,979 @@
+// How commits are shown: git's own ways, such as `medium`, and formats like `%h %s`.
+use config::{ Config }
+use date
+use date::{ Look }
+use error::{ GitError, fail }
+use hex
+use glob
+use mailmap::{ Mailmap }
+use notes
+use notes::{ Notes }
+use object
+use object::{ Commit, Person }
+use oid::{ Oid }
+use repository::{ Repo }
+use text
+
+pub enum Format {
+  Oneline,
+  Short,
+  Medium,
+  Full,
+  Fuller,
+  Raw,
+  Custom { pieces: [Piece], ends: boolean, is_empty: boolean },
+}
+
+// A part of a format. `before` is `+`, `-` or a space, for a line or a space only if there's something.
+pub enum Piece { Text(bytes), Field { name: string, before: string }, Color(string) }
+
+// How to show commits, and what with.
+pub struct Manner {
+  format: Format,
+  look: Look,
+  color: boolean,
+  short: boolean,
+  now: i64,
+  names: Names,
+  people: Mailmap,
+  paints: Paints = Paints {},
+  notes: Option<Notes> = Option::None,
+  shows_notes: boolean = false, // after each commit, unless it's in a format of one's own
+  move: Option<Move> = Option::None, // for a commit that's shown as the log of a ref has it
+}
+
+// What was done to a ref: `place` is what the ref has for it, `HEAD@{2}` or `refs/heads/main@{0}`, and `short` the same in
+// short.
+pub struct Move { place: string, short: string, by: Person, why: bytes }
+
+// What refs lead to each commit, for `(HEAD -> main, tag: v1.0)`.
+// `is_on_branch` is whether `HEAD` is, in which case that branch comes after it.
+pub struct Names { of: Map<Oid, [Name]>, is_on_branch: boolean = false }
+
+pub struct Name { text: string, kind: NameKind }
+
+// (One that's grafted is where a shallow history stops.)
+pub enum NameKind { Head, Branch, Remote, Tag, Stash, Grafted, Other }
+
+pub let NO_NAMES = Names { of: [:] }
+
+// The format called `name`, or written in it, as `--format` takes it.
+pub f parse(name: string, config: Config, depth: i32 = 0): Result<Format, GitError> = match name {
+  "" => Format::Custom { pieces: [], ends: true, is_empty: true },
+  "oneline" => Format::Oneline,
+  "short" => Format::Short,
+  "medium" => Format::Medium,
+  "full" => Format::Full,
+  "fuller" => Format::Fuller,
+  "raw" => Format::Raw,
+  "reference" => Format::Custom {
+    pieces: pieces("%C(auto)%h (%s, %as)")?,
+    ends: true,
+    is_empty: false,
+  },
+  "email" | "mboxrd" => Result::Err(GitError::Unsupported { what: "the format `${name}`" })?,
+  _ => if name.starts_with("format:") {
+    Format::Custom { pieces: pieces(name.slice(7))?, ends: false, is_empty: name == "format:" }
+  } else if name.starts_with("tformat:") {
+    Format::Custom { pieces: pieces(name.slice(8))?, ends: true, is_empty: name == "tformat:" }
+  } else if name.contains("%") {
+    Format::Custom { pieces: pieces(name)?, ends: true, is_empty: false }
+  } else {
+    match config.get("pretty." + name) {
+      Option::Some(other) => if depth < 5 {
+        parse(other, config, depth + 1)?
+      } else {
+        Result::Err(GitError::Invalid { why: "the format ${name} is defined by itself" })?
+      },
+      Option::None => Result::Err(GitError::Invalid { why: "invalid --pretty format: ${name}" })?,
+    }
+  },
+}
+
+let FIELDS = [
+  "H",
+  "h",
+  "T",
+  "t",
+  "P",
+  "p",
+  "s",
+  "f",
+  "b",
+  "B",
+  "e",
+  "d",
+  "D",
+  "m",
+  "N",
+  "n",
+  "%",
+  "an",
+  "ae",
+  "al",
+  "aN",
+  "aE",
+  "aL",
+  "ad",
+  "aD",
+  "ar",
+  "at",
+  "ai",
+  "aI",
+  "as",
+  "cn",
+  "ce",
+  "cl",
+  "cN",
+  "cE",
+  "cL",
+  "cd",
+  "cD",
+  "cr",
+  "ct",
+  "ci",
+  "cI",
+  "cs",
+  "gD",
+  "gd",
+  "gn",
+  "gN",
+  "ge",
+  "gE",
+  "gs",
+]
+
+// What git has, and we don't. It leaves anything else as it is, and so do we.
+let OTHERS = ["G?", "GG", "GS", "GK", "GF", "GP", "GT", "S", "ah", "ch", "w(", "<", ">", "("]
+
+struct Reading { at: i32, text: string, all: [Piece] }
+
+f pieces(pattern: string): Result<[Piece], GitError> {
+  let chars = pattern.chars()
+  let none: [Piece] = []
+  let from = f(at: i32, count: i32) = chars.slice(at, at + count).join("")
+  let read = while s.at < chars.length() |Reading { at: 0, text: "", all: none }| |s| {
+    let mark = from(s.at + 1, 1)
+    let before = if mark == "+" || mark == "-" || mark == " " { mark } else { "" }
+    let start = s.at + 1 + before.length()
+    let name = if FIELDS.contains(from(start, 2)) { from(start, 2) } else { from(start, 1) }
+    let done = if s.text == "" { s.all } else { s.all.push(Piece::Text(s.text.to_bytes())) }
+    if chars[s.at] != "%" {
+      Reading { ...s, at: s.at + 1, text: s.text + chars[s.at] }
+    } else if OTHERS.contains(from(start, 1)) || OTHERS.contains(from(start, 2)) {
+      Result::Err(GitError::Unsupported { what: "`%${from(start, 2)}` in a format" })?
+    } else if name == "%" {
+      Reading { ...s, at: start + 1, text: s.text + "%" }
+    } else if name == "n" {
+      Reading { ...s, at: start + 1, text: s.text + "\n" }
+    } else if FIELDS.contains(name) {
+      Reading { at: start + name.length(), text: "", all: done.push(Piece::Field { name, before }) }
+    } else if name == "x" && from(start + 1, 2).length() == 2 {
+      match hex::decode(from(start + 1, 2)) {
+        Result::Ok(byte) => Reading { at: start + 3, text: "", all: done.push(Piece::Text(byte)) },
+        Result::Err(_) => Reading { ...s, at: s.at + 1, text: s.text + "%" },
+      }
+    } else if name == "C" {
+      let named =
+        ["red", "green", "blue", "reset"].find(f(color) = from(start + 1, color.length()) == color)
+      match named {
+        Option::Some(color) => Reading {
+          at: start + 1 + color.length(),
+          text: "",
+          all: done.push(Piece::Color(color)),
+        },
+        Option::None => {
+          let rest = chars.slice(start + 1).join("")
+          let close = rest.index_of(")")
+          if !rest.starts_with("(") || close < 0 {
+            Reading { ...s, at: s.at + 1, text: s.text + "%" }
+          } else {
+            let color = rest.slice(1, close)
+            code_of(color)?
+            Reading { at: start + 2 + close, text: "", all: done.push(Piece::Color(color)) }
+          }
+        },
+      }
+    } else {
+      Reading { ...s, at: s.at + 1, text: s.text + "%" }
+    }
+  }
+  if read.text == "" { read.all } else { read.all.push(Piece::Text(read.text.to_bytes())) }
+}
+
+let RESET = "\x1b[m"
+let YELLOW = "\x1b[33m"
+
+// What to paint each thing with.
+pub struct Paints {
+  commit: string = YELLOW,
+  head: string = "\x1b[1;36m",
+  branch: string = "\x1b[1;32m",
+  remote: string = "\x1b[1;31m",
+  tag: string = "\x1b[1;33m",
+  stash: string = "\x1b[1;35m",
+  grafted: string = "\x1b[1;34m",
+}
+let COLORS = ["black", "red", "green", "yellow", "blue", "magenta", "cyan", "white"]
+let ATTRIBUTES = ["", "bold", "dim", "italic", "ul", "blink", "", "reverse", "", "strike"]
+
+f place_of(words: [string], word: string): i32 = match words.position(f(one) = one == word) {
+  Option::Some(at) => at as i32,
+  Option::None => -1i32,
+}
+
+// What a terminal takes for `bold red blue`, say: attributes, the text's color and what's behind it.
+pub f code_of(color: string): Result<string, GitError> {
+  let words = (if color.starts_with("always,") {
+    color.slice(7)
+  } else if color.starts_with("auto,") {
+    color.slice(5)
+  } else {
+    color
+  }).words()
+  let start = { attributes: "", colors: "", count: 0i32 }
+  let read = for word in words |start| |s| {
+    let attribute = place_of(ATTRIBUTES, word)
+    if word == "auto" || word == "reset" { s }
+    else if attribute > 0 { { ...s, attributes: "${s.attributes};${attribute}" } }
+    else {
+      let base = if s.count == 0 { 30 } else { 40 }
+      let bright = word.starts_with("bright")
+      let plain = place_of(COLORS, if bright { word.slice(6) } else { word })
+      let number = match word.to_number() {
+        Option::Some(value) => value as i32,
+        Option::None => -1i32,
+      }
+      let code = if word == "normal" || word == "-1" {
+        ""
+      } else if word == "default" {
+        ";${base + 9}"
+      } else if plain >= 0 {
+        ";${base + plain + (if bright { 60 } else { 0 })}"
+      } else if number >= 0 && number < 8 {
+        ";${base + number}"
+      } else if number >= 8 && number < 16 {
+        ";${base + 52 + number}"
+      } else if number >= 16 && number < 256 {
+        ";${base + 8};5;${number}"
+      } else if word.length() == 7 && word.starts_with("#") {
+        match hex::decode(word.slice(1)) {
+          Result::Ok(c) => ";${base + 8};2;${c[0]};${c[1]};${c[2]}",
+          Result::Err(_) =>
+            Result::Err(GitError::Invalid { why: "invalid color value: ${color}" })?,
+        }
+      } else {
+        Result::Err(GitError::Invalid { why: "invalid color value: ${color}" })?
+      }
+      if s.count == 2 { fail(GitError::Invalid { why: "invalid color value: ${color}" })? }
+      { ...s, colors: s.colors + code, count: s.count + 1 }
+    }
+  }
+  if words.contains("reset") {
+    RESET
+  } else if read.attributes + read.colors == "" {
+    ""
+  } else {
+    "\x1b[${(read.attributes + read.colors).slice(1)}m"
+  }
+}
+
+// Whether it shows what refs lead to a commit, or its note, even when git otherwise wouldn't.
+pub f asks_for_names(format: Format): boolean = has_field(format, "d") || has_field(format, "D")
+
+pub f asks_for_notes(format: Format): boolean = has_field(format, "N")
+
+f has_field(format: Format, field: string): boolean = match format {
+  Format::Custom { pieces } => pieces.any(f(piece) = match piece {
+    Piece::Field { name } => name == field,
+    _ => false,
+  }),
+  _ => false,
+}
+
+// What the settings say to paint things with.
+pub f paints(config: Config): Result<Paints, GitError> {
+  let usual = Paints {}
+  let of = f(name: string, usual: string): Result<string, GitError> = match config.get(name) {
+    Option::Some(color) => code_of(color)?,
+    Option::None => usual,
+  }
+  Paints {
+    commit: of("color.diff.commit", of("diff.color.commit", usual.commit)?)?,
+    head: of("color.decorate.head", usual.head)?,
+    branch: of("color.decorate.branch", usual.branch)?,
+    remote: of("color.decorate.remotebranch", usual.remote)?,
+    tag: of("color.decorate.tag", usual.tag)?,
+    stash: of("color.decorate.stash", usual.stash)?,
+    grafted: of("color.decorate.grafted", usual.grafted)?,
+  }
+}
+
+// The refs that lead to each commit, those to a tag's too. With `whole`, a name is `refs/heads/main`.
+pub f names(repo: Repo, whole: boolean = false): Task<Result<Names, GitError>> {
+  if repo.config.get("log.initialdecorationset") == Option::Some("all") {
+    fail(GitError::Unsupported { what: "`log.initialDecorationSet`" })?
+  }
+  let left_out = repo.config.values("log.excludedecoration")
+  let refs = for one in repo.refs.list().await?.refs where !left_out.any(
+    f(pattern) = covers(pattern, one.name),
+  ) { one }
+  let nothing: [(Oid, Name)] = []
+  let pairs = for one in refs where kind_of(one.name) != NameKind::Other |nothing| |pairs| {
+    let text = if whole { one.name } else { short_name(one.name) }
+    let name = Name { text, kind: kind_of(one.name) }
+    match one.peeled {
+      Option::Some(id) => pairs.push((one.id, name)).push((id, Name { text, kind: NameKind::Tag })),
+      Option::None => if one.is_plain {
+        pairs.push((one.id, name))
+      } else {
+        with_tags(repo, pairs, one.id, name).await?
+      },
+    }
+  }
+  let start: Map<Oid, [Name]> = [:]
+  let all = for (id, name) in pairs |start| |of| with_name(of, id, name)
+  let head = if left_out.any(f(pattern) = covers(pattern, "HEAD")) {
+    Option::None
+  } else {
+    repo.refs.resolve("HEAD").await?
+  }
+  let named = match head {
+    Option::Some(head) => {
+      // `HEAD` and the branch it's on are shown together.
+      let on = if whole { head.leads_to } else { short_name(head.leads_to) }
+      let others = match all.get(head.id) { Option::Some(names) => names, Option::None => [] }
+      let is_there =
+        head.leads_to != ""
+          && others.any(f(name) = name.text == on && name.kind == NameKind::Branch)
+      let rest = for name in others where !is_there
+        || name.text != on
+        || name.kind != NameKind::Branch { name }
+      let head_name = Name { text: "HEAD", kind: NameKind::Head }
+      let own = if is_there {
+        [head_name, Name { text: on, kind: NameKind::Branch }] + rest
+      } else {
+        [head_name] + rest
+      }
+      Names { of: all.set(head.id, own), is_on_branch: is_there }
+    },
+    Option::None => Names { of: all },
+  }
+  let of = for { key } in repo.shallow |named.of| |of|
+    with_name(of, key, Name { text: "grafted", kind: NameKind::Grafted })
+  Names { ...named, of }
+}
+
+// `pairs`, and `name` for the object `id`, and for what that's of if it's a tag.
+f with_tags(
+  repo: Repo,
+  pairs: [(Oid, Name)],
+  id: Oid,
+  name: Name,
+): Task<Result<[(Oid, Name)], GitError>> {
+  let { store, hash } = repo
+  (while s.at is Option::Some |{ pairs, at: Option::Some(id), name }| |s| match s.at {
+    Option::Some(id) => match store.about(id).await? {
+      Option::Some(about) => {
+        pairs: s.pairs.push((id, s.name)),
+        at: if about.kind == object::Kind::Tag {
+          Option::Some(
+            object::read_tag(store.read_kind(id, object::Kind::Tag).await?, hash)?.target,
+          )
+        } else {
+          Option::None
+        },
+        name: Name { ...name, kind: NameKind::Tag },
+      },
+      Option::None => { ...s, at: Option::None },
+    },
+    Option::None => s,
+  }).pairs
+}
+
+// Whether `pattern` is one for the ref `name`: `refs/tags`, `tags/` and `tags/v*` all are for `refs/tags/v1`.
+f covers(pattern: string, name: string): boolean {
+  let whole = if pattern == "HEAD" || pattern.starts_with("refs/") {
+    pattern
+  } else {
+    "refs/" + pattern
+  }
+  let own = match whole.strip_suffix("/") { Option::Some(own) => own, Option::None => whole }
+  if glob::is_pattern(own) {
+    glob::compile(own.to_bytes()).matches(name.to_bytes())
+  } else {
+    name == own || name.starts_with(own + "/")
+  }
+}
+
+// The last ref is shown first.
+f with_name(of: Map<Oid, [Name]>, id: Oid, name: Name): Map<Oid, [Name]> = match of.get(id) {
+  Option::Some(names) => of.set(id, [name] + names),
+  Option::None => of.set(id, [name]),
+}
+
+f kind_of(name: string): NameKind =
+  if name.starts_with("refs/heads/") { NameKind::Branch }
+  else if name.starts_with("refs/remotes/") { NameKind::Remote }
+  else if name.starts_with("refs/tags/") { NameKind::Tag }
+  else if name == "refs/stash" { NameKind::Stash }
+  else { NameKind::Other }
+
+pub f short_name(name: string): string = match ["refs/heads/", "refs/remotes/", "refs/tags/"].find(
+  f(start) = name.starts_with(start),
+) {
+  Option::Some(start) => name.slice(start.length()),
+  Option::None => name,
+}
+
+// `(HEAD -> main, tag: v1.0)`, between `open` and `close`. It's "" if no ref leads to `id`.
+f decorated(manner: Manner, id: Oid, color: boolean, open: string, close: string): string {
+  let { names, paints } = manner
+  let own = match names.of.get(id) { Option::Some(own) => own, Option::None => [] }
+  let paint = f(code: string, text: string) = if color && text != "" {
+    code + text + RESET
+  } else {
+    text
+  }
+  let all = for name in own |{ text: "", at: 0i32 }| |s| {
+    let code = match name.kind {
+      NameKind::Head => paints.head,
+      NameKind::Branch => paints.branch,
+      NameKind::Remote => paints.remote,
+      NameKind::Tag => paints.tag,
+      NameKind::Stash => paints.stash,
+      NameKind::Grafted => paints.grafted,
+      NameKind::Other => "",
+    }
+    let between = if s.at == 0 {
+      paint(paints.commit, open)
+    } else if s.at > 0 && own[s.at - 1].kind == NameKind::Head && names.is_on_branch {
+      paint(paints.commit, " -> ")
+    } else {
+      paint(paints.commit, ", ")
+    }
+    let tag = if name.kind == NameKind::Tag { paint(code, "tag: ") } else { "" }
+    { text: s.text + between + tag + paint(code, name.text), at: s.at + 1 }
+  }
+  if own.length() == 0 { "" } else { all.text + paint(paints.commit, close) }
+}
+
+// The commit `id` as `manner` says, without what separates it from the next.
+pub f write(repo: Repo, manner: Manner, id: Oid, commit: Commit): Task<Result<bytes, GitError>> {
+  let commit = readable(commit)
+  let name = if manner.short { short_id(repo, id).await? } else { id.hex() }
+  let paint = f(text: string) = if manner.color {
+    manner.paints.commit + text + RESET
+  } else {
+    text
+  }
+  let notes = match manner.notes {
+    Option::Some(notes) => if manner.shows_notes { notes.section(repo, id).await? } else { b"" },
+    Option::None => b"",
+  }
+  let names = decorated(manner, id, manner.color, " (", ")")
+  match manner.format {
+    Format::Custom { pieces } => custom(repo, manner, pieces, id, commit).await?,
+    Format::Oneline => {
+      let what = match manner.move {
+        Option::Some({ place, why }) => "${place}: ".to_bytes() + why,
+        Option::None => commit.subject(),
+      }
+      (paint(name) + names + " ").to_bytes() + what + notes
+    },
+    _ => {
+      let first = (paint("commit " + name) + names + "\n").to_bytes()
+      let head = first
+        + (match manner.move {
+          Option::Some({ place, by, why }) =>
+            "Reflog: ${place} (".to_bytes()
+              + by.name
+              + b" <"
+              + by.email
+              + b">)\nReflog message: "
+              + why
+              + b"\n",
+          Option::None => b"",
+        })
+        + headers(repo, manner, commit).await?
+        + b"\n"
+        + indented(commit.message, manner.format)
+      trimmed_end(head) + b"\n" + notes
+    },
+  }
+}
+
+// `text`, of one commit, with what's to come before it or after it. That's an empty line between those
+// that take several, and for a format either the end of its line, or one between two.
+pub f placed(
+  format: Format,
+  text: bytes,
+  is_first: boolean,
+  end: bytes = b"\n",
+): bytes = match format {
+  Format::Oneline => text + end,
+  Format::Custom { ends, is_empty } => if ends {
+    if is_empty { text } else { text + end }
+  } else {
+    if is_first { text } else { end + text }
+  },
+  _ => if is_first { text } else { end + text },
+}
+
+f short_id(repo: Repo, id: Oid): Task<Result<string, GitError>> = repo.short(id).await?
+
+f headers(
+  repo: Repo,
+  manner: Manner,
+  commit: Commit,
+): Task<Result<bytes, GitError>> = if manner.format == Format::Raw {
+  // (`encoding` isn't true any more of one we've changed to UTF-8.)
+  for header in commit.headers where header.name != b"encoding" || !is_latin1(commit) |b""| |all|
+    all + header.name + b" " + indented_value(header.value) + b"\n"
+} else {
+  let parents = if commit.parents.length() < 2 {
+    b""
+  } else {
+    (for id in commit.parents |"Merge:"| |all| "${all} ${short_id(repo, id).await?}").to_bytes()
+      + b"\n"
+  }
+  let (author, committer) = (manner.people.of(commit.author), manner.people.of(commit.committer))
+  let by = f(person: Person) = person.name + b" <" + person.email + b">\n"
+  let when = f(person: Person) = date::shown(person, manner.look, manner.now)
+  parents + (match manner.format {
+    Format::Short => b"Author: " + by(author),
+    Format::Full => b"Author: " + by(author) + b"Commit: " + by(committer),
+    Format::Fuller =>
+      b"Author:     "
+        + by(author)
+        + "AuthorDate: ${when(author)?}\n".to_bytes()
+        + b"Commit:     "
+        + by(committer)
+        + "CommitDate: ${when(committer)?}\n".to_bytes(),
+    _ => b"Author: " + by(author) + "Date:   ${when(author)?}\n".to_bytes(),
+  })
+}
+
+f indented_value(value: bytes): bytes =
+  (for line in value.split(b"\n") |b""| |all| all + b"\n " + line).slice(2)
+
+// The message, each line 4 spaces in. `short` has only its first paragraph.
+f indented(message: bytes, format: Format): bytes {
+  let start = { text: b"", done: false }
+  (for line in message.split(b"\n") |start| |s| {
+    let line = trimmed_end(line)
+    if s.done || line.length() == 0 && s.text.length() == 0 {
+      s
+    } else if line.length() == 0 && format == Format::Short {
+      { ...s, done: true }
+    } else {
+      {
+        ...s,
+        text: s.text
+          + b"    "
+          + (if format == Format::Raw || format == Format::Short {
+            line
+          } else {
+            without_tabs(line)
+          })
+          + b"\n",
+      }
+    }
+  }).text
+}
+
+// Spaces in place of tabs, which go on to the next 8th column.
+f without_tabs(line: bytes): bytes = if text::find(line, 9u8, 0) < 0 {
+  line
+} else {
+  let parts = line.split(b"\t")
+  let last = parts.length() - 1
+  (for part in parts |{ text: b"", at: 0i32 }| |s| {
+    let width = match part.to_text() {
+      Result::Ok(value) => text::columns(value),
+      Result::Err(_) => part.length(),
+    }
+    {
+      text: s.text + part + (if s.at == last { b"" } else { " ".repeat(8 - width % 8).to_bytes() }),
+      at: s.at + 1,
+    }
+  }).text
+}
+
+f trimmed_end(data: bytes): bytes {
+  let end = while i > 0 && text::is_space(data[i - 1]) |data.length()| |i| i - 1
+  data.slice(0, end)
+}
+
+f custom(
+  repo: Repo,
+  manner: Manner,
+  pieces: [Piece],
+  id: Oid,
+  commit: Commit,
+): Task<Result<bytes, GitError>> {
+  let start = { text: b"", auto: false }
+  (for piece in pieces |start| |s| match piece {
+    Piece::Text(text) => { ...s, text: s.text + text },
+    Piece::Color(color) => if !manner.color && !color.starts_with("always,") {
+      s
+    } else if color == "auto" {
+      { text: if s.text.length() > 0 { s.text + RESET.to_bytes() } else { s.text }, auto: true }
+    } else {
+      { text: s.text + code_of(color)?.to_bytes(), auto: false }
+    },
+    Piece::Field { name, before } => {
+      let value = field(repo, manner, name, s.auto, id, commit).await?
+      let start =
+        if before == "-" && value.length() == 0 { without_line_ends(s.text) }
+        else if before == "+" && value.length() > 0 { s.text + b"\n" }
+        else if before == " " && value.length() > 0 { s.text + b" " }
+        else { s.text }
+      { ...s, text: start + value }
+    },
+  }).text
+}
+
+f without_line_ends(data: bytes): bytes {
+  let end = while i > 0 && data[i - 1] == text::NEWLINE |data.length()| |i| i - 1
+  data.slice(0, end)
+}
+
+f field(
+  repo: Repo,
+  manner: Manner,
+  name: string,
+  auto: boolean,
+  id: Oid,
+  commit: Commit,
+): Task<Result<bytes, GitError>> {
+  let paint = f(text: string) =
+    (if auto { manner.paints.commit + text + RESET } else { text }).to_bytes()
+  match name {
+    "H" => paint(id.hex()),
+    "h" => paint(short_id(repo, id).await?),
+    "T" => commit.tree.hex().to_bytes(),
+    "t" => short_id(repo, commit.tree).await?.to_bytes(),
+    "P" => (for id in commit.parents { id.hex() }).join(" ").to_bytes(),
+    "p" => (for id in commit.parents { short_id(repo, id).await? }).join(" ").to_bytes(),
+    "s" => commit.subject(),
+    "f" => file_name(commit.first_line()),
+    "b" => commit.body(),
+    "B" => commit.message,
+    "e" => match commit.header(b"encoding") { Option::Some(value) => value, Option::None => b"" },
+    "d" => decorated(manner, id, auto, " (", ")").to_bytes(),
+    "D" => decorated(manner, id, auto, "", "").to_bytes(),
+    "m" => b">",
+    "N" => match manner.notes {
+      Option::Some(notes) => notes.about(repo, id).await?,
+      Option::None => b"%N",
+    },
+    "gD" | "gd" | "gn" | "gN" | "ge" | "gE" | "gs" => match manner.move {
+      Option::Some(move) => match name {
+        "gD" => move.place.to_bytes(),
+        "gd" => move.short.to_bytes(),
+        "gn" => move.by.name,
+        "ge" => move.by.email,
+        "gN" => manner.people.of(move.by).name,
+        "gE" => manner.people.of(move.by).email,
+        _ => move.why,
+      },
+      Option::None => b"",
+    },
+    _ => {
+      let own = if name.starts_with("a") { commit.author } else { commit.committer }
+      let person = if name.slice(1).to_uppercase() == name.slice(1) {
+        manner.people.of(own)
+      } else {
+        own
+      }
+      let look = f(style: date::Style) = date::shown(own, Look { style }, manner.now)
+      match name.slice(1) {
+        "n" | "N" => person.name,
+        "e" | "E" => person.email,
+        "l" | "L" => person.email.split(b"@")[0],
+        "d" => date::shown(own, manner.look, manner.now)?.to_bytes(),
+        "D" => look(date::Style::Rfc)?.to_bytes(),
+        "r" => look(date::Style::Relative)?.to_bytes(),
+        "t" => look(date::Style::Unix)?.to_bytes(),
+        "i" => look(date::Style::Iso)?.to_bytes(),
+        "I" => look(date::Style::Strict)?.to_bytes(),
+        _ => look(date::Style::Short)?.to_bytes(),
+      }
+    },
+  }
+}
+
+// A line as the name of a file: `Fix a bug.` is `Fix-a-bug`.
+f file_name(line: bytes): bytes {
+  let made = for byte in line.to_array() |{ text: b"", gap: false, last: 0u8 }| |s| {
+    let is_dot = byte == 46u8
+    let is_kept =
+      text::is_digit(byte)
+        || byte >= 65u8 && byte <= 90u8
+        || byte >= 97u8 && byte <= 122u8
+        || is_dot
+        || byte == 95u8
+    if !is_kept { { ...s, gap: true, last: byte } }
+    else if is_dot && s.last == 46u8 { s }
+    else {
+      let between = if s.gap && s.text.length() > 0 { b"-" } else { b"" }
+      { text: s.text + between + [byte].to_bytes(), gap: false, last: byte }
+    }
+  }
+  let end = while i > 0
+    && (made.text[i - 1] == 46u8 || made.text[i - 1] == 45u8) |made.text.length()| |i| i - 1
+  made.text.slice(0, end)
+}
+
+// Whether it's in Latin-1. A commit that isn't in UTF-8 says so. Of the others, this is the only one
+// known here, so the rest are left as they are.
+f is_latin1(commit: Commit): boolean = match commit.header(b"encoding") {
+  Option::Some(name) =>
+    ["iso-8859-1", "iso8859-1", "latin1", "latin-1"].contains(name.to_text_lossy().to_lowercase()),
+  Option::None => false,
+}
+
+// `commit` in UTF-8.
+f readable(commit: Commit): Commit = if !is_latin1(commit) {
+  commit
+} else {
+  let recoded = f(person: Person) = Person {
+    ...person,
+    name: from_latin1(person.name),
+    email: from_latin1(person.email),
+  }
+  Commit {
+    ...commit,
+    author: recoded(commit.author),
+    committer: recoded(commit.committer),
+    headers: for one in commit.headers { object::Header { ...one, value: from_latin1(one.value) } },
+    message: from_latin1(commit.message),
+  }
+}
+
+f from_latin1(data: bytes): bytes = (for byte in data.to_array() |[]| |all| if byte < 128u8 {
+  all.push(byte)
+} else {
+  all.push(0xc0u8 | (byte >> 6)).push(0x80u8 | (byte & 0x3fu8))
+}).to_bytes()
+
+use file
+use fixture
+use fixture::{ Fixture }
+use mailmap
+use oid::{ Hash }
+use os
+use repository
+use revision
+use walk
+use history
+use history::{ Choice, History }
+use walk::{ Point, Route }
+
+let NONE = Config { all: [] }
+
+// Every commit of the fixture that `from` leads to, shown as `git log` does.
+f logged(
+  made: Fixture,
+  repo: Repo,
+  from: string,
+  name: string,
+  color: boolean,
+  people: Mailmap,
+): Task<Result<bytes, GitError>> {
+  let manner = Manner {
+    format: parse(name, repo.config)?,
+    look: date::named("default")?,
+    color,
+    short: false,
+    now: 1700100000i64,
+    names: names(repo).await?,
+    people,
+  }
+  let from = Point { id: revision::resolve_commit(repo, from).await?, wanted: true }
+  let begun = walk::start(revision::source_of(repo), Route { points: [from] }).await?
+  let steps = history::all(History { walk: begun, choice: Choice {} }).await?
+  for at in 0..steps.length() |b""| |text| {
+    let id = steps[at].id
+    let commit =
+      object::read_commit(repo.store.read_kind(id, object::Kind::Commit).await?, repo.hash)?
+    text + placed(manner.format, write(repo, manner, id, commit).await?, at == 0)
+  }
+}
+
+test "shows commits as git does" {
+  for hash in [Hash::Sha1, Hash::Sha256] {
+    with let made = fixture::history(hash).await? {
+      // Odd ones: tabs, blank lines, none at all, Latin-1, a header that goes on, and no name.
+      let tree = made.git(["rev-parse", "HEAD^{tree}"]).await?.trim()
+      let who = "A Duck <duck@example.com> 1700000000 +0130"
+      let after = for (more, message) in [
+        ("", b"\n\n  Tabs\there\t\n\tand\n  there  \n \n\n\nBody\twith\n\n\ttabs\n\n\n"),
+        ("", b""),
+        ("", b"no end"),
+        ("", b"\n\n"),
+        ("encoding ISO-8859-1\n", b"caf\xe9\n\nau lait\xe9\n"),
+        ("encoding X-DUCK\n", b"x\xa4\xa2\n"),
+        (
+          "gpgsig -----BEGIN-----\n \n abc\n -----END-----\n",
+          b"Signed. Or.. so... it/seems (to me)!\n\nyes\n",
+        ),
+        ("", "Wide 鸭\t.\n\n鸭子\tand é\tx\n".to_bytes()),
+      ] |made.git(["rev-parse", "HEAD"]).await?.trim()| |parent| {
+        let head = "tree ${tree}\nparent ${parent}\nauthor ${who}\ncommitter A  Goose <goose@example.com> 1700000100 -0800\n${more}\n"
+        made
+          .git(
+            ["hash-object", "-t", "commit", "-w", "--stdin", "--literally"],
+            input=head.to_bytes() + message,
+          ).await?
+          .trim()
+      }
+      made.git(["branch", "odd", after]).await?
+      made.git(["branch", "other", "v1.0"]).await?
+      made.git(["update-ref", "refs/remotes/origin/main", "main~2"]).await?
+      made.git(["update-ref", "refs/stash", "main~3"]).await?
+      made.git(["update-ref", "refs/notes/x", "main~4"]).await?
+      made.git(["tag", "-a", "-m", "again", "nested", "v1.0"]).await?
+      let map = "New Duck <new@example.com> <duck@example.com>\n"
+      for step in 0..2 {
+        // The second time with a mailmap, and off any branch.
+        if step == 1 {
+          file::write(made.path + "/.mailmap", map).await?
+          made.git(["checkout", "-q", "--detach"]).await?
+        }
+        let people = if step == 1 { mailmap::parse(map.to_bytes()) } else { mailmap::NONE }
+        let repo = repository::find(made.path, NONE).await?
+        for from in ["odd", "topic/one"] {
+          for name in [
+            "oneline",
+            "short",
+            "medium",
+            "full",
+            "fuller",
+            "raw",
+            "reference",
+            "format:",
+            "tformat:",
+            "",
+            "%H",
+            "format:%h %T %t",
+            "%P|%p",
+            "%an %ae %al %aN %aE %aL %ad %aD %ar %at %ai %aI %as",
+            "%cn %ce %cl %cN %cE %cL %cd %cD %cr %ct %ci %cI %cs",
+            "%s",
+            "%f",
+            "%b",
+            "%B",
+            "format:%s%n%b",
+            "%e",
+            "%d",
+            "%D",
+            "%m%%%x41%x00%x",
+            "%q %",
+            "a%+bb",
+            "a%-bb",
+            "a% bb",
+            "%n%n%-d%s",
+            "%+s",
+            "%Cred%h%Creset %C(bold blue)%s%C(reset)%C(auto)%d %H%Cgreen%h",
+            "%C(auto)%h%C(yellow)%h%C(auto,green)%D%C(#ff0010 reverse)%C(12 200)%C(always,ul)x%C(brightred)",
+          ] {
+            for color in [false, true] {
+              let args = [
+                "log",
+                "--color=" + (if color { "always" } else { "never" }),
+                "--pretty=" + name,
+                "--decorate=short",
+              ]
+              let theirs = os::run(
+                "git",
+                args.push(from),
+                cwd=made.path,
+                env=fixture::ALWAYS.set("GIT_TEST_DATE_NOW", "1700100000"),
+              ).await?.stdout
+              let ours = logged(made, repo, from, name, color, people).await?
+              assert(ours == theirs, "${hash.name()} ${step} ${from} `${name}` ${color}")
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+test "a format that's wrong or not known yet is an error" {
+  for name in [
+    "none",
+    "%C(ducky)",
+    "%C(red blue green)",
+    "%G?",
+    "%w(10)x",
+    "%<(10)%s",
+    "%(trailers)",
+    "email",
+  ] { assert(parse(name, NONE) is Result::Err, name) }
+  let own = Config { all: [] }
+    .set("pretty.mine", Option::Some("theirs"))
+    .set("pretty.theirs", Option::Some("%H"))
+    .set("pretty.round", Option::Some("round"))
+  assert(parse("mine", own)? == parse("%H", own)? && parse("round", own) is Result::Err)
+}
+
+test "shows notes, names and colors as git does" {
+  let own = Config { all: [] }
+  for hash in [Hash::Sha1, Hash::Sha256] {
+    with let made = fixture::history(hash).await? {
+      made.git(["notes", "add", "-m", "One\n\n  two"]).await?
+      made.git(["notes", "--ref=other", "add", "-m", "Elsewhere"]).await?
+      // With many notes, they're in folders.
+      let head = made.git(["rev-parse", "HEAD"]).await?.trim()
+      let note = made.git(["notes", "list", "HEAD"]).await?.trim()
+      let inner = made
+        .git(["mktree"], input="100644 blob ${note}\t${head.slice(2)}\n".to_bytes()).await?
+        .trim()
+      let outer = made
+        .git(["mktree"], input="040000 tree ${inner}\t${head.slice(0, 2)}\n".to_bytes()).await?
+        .trim()
+      made.git(["update-ref", "refs/notes/deep", outer]).await?
+      for settings in [
+        [],
+        ["core.notesref=refs/notes/other"],
+        ["core.notesref=refs/notes/deep"],
+        ["core.notesref=refs/notes/none"],
+        ["log.excludedecoration=heads/m*"],
+        ["log.excludedecoration=HEAD", "log.excludedecoration=refs/tags/"],
+        ["color.diff.commit=bold blue", "color.decorate.branch=214", "color.decorate.tag=normal"],
+      ] {
+        let given = for text in settings |own| |all| {
+          let equals = text.index_of("=")
+          all.set(text.slice(0, equals), Option::Some(text.slice(equals + 1)))
+        }
+        let repo = repository::with_settings(repository::find(made.path, own).await?, given).await?
+        for name in ["medium", "oneline", "%h%d[%N]"] {
+          let args =
+            (for text in settings { ["-c", text] }).flatten()
+              + ["log", "-1", "--color=always", "--decorate", "--notes", "--format=${name}"]
+          let manner = Manner {
+            format: parse(name, repo.config)?,
+            look: date::named("default")?,
+            color: true,
+            short: false,
+            now: 0i64,
+            names: names(repo).await?,
+            people: mailmap::NONE,
+            paints: paints(repo.config)?,
+            notes: Option::Some(notes::shown(repo).await?),
+            shows_notes: true,
+          }
+          let id = revision::resolve_commit(repo, "HEAD").await?
+          let commit =
+            object::read_commit(repo.store.read_kind(id, object::Kind::Commit).await?, repo.hash)?
+          let got = placed(manner.format, write(repo, manner, id, commit).await?, true)
+          let expected = made.git(args).await?.to_bytes()
+          assert(got == expected, "${settings.join(" ")} ${name}")
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,208 @@
+// Moving files in the index and the working tree, as `git mv` does.
+use error::{ GitError, io }
+use file
+use file::{ FileKind }
+use index
+use index::{ Entry, Index }
+use object
+use pattern
+use repository::{ Repo }
+use worktree
+
+let NOT_ONE = "the index has a file there, and it's a folder"
+
+pub struct Move {
+  from: bytes,
+  to: bytes,
+  inside: boolean = false, // it's in a folder that's moved as a whole
+  over: boolean = false, // it takes the place of another file
+}
+
+// What came of each path we were asked to move: a move, or why there's none.
+pub enum Checked { Fine(Move), Wrong { from: bytes, to: bytes, why: string } }
+
+// How to move `sources` to `to`, all from the top of the working tree. If that ends in `/`, it's to be a folder.
+// With `forced`, a file may take another's place. With `strict`, it's an error if one of them can't be moved.
+pub f plan(
+  top: string,
+  index: Index,
+  sources: [bytes],
+  to: bytes,
+  forced: boolean,
+  strict: boolean,
+): Task<Result<[Checked], GitError>> {
+  let is_folder = to.length() == 0 || kind_of(top, to).await == Option::Some(FileKind::Folder)
+  if !is_folder && sources.length() != 1 {
+    Result::Err(GitError::Invalid {
+      why: "destination '${to.to_text_lossy()}' is not a directory",
+    })?
+  }
+  let into = if to.length() == 0 || to.ends_with(b"/") { to } else { to + b"/" }
+  let none: [Checked] = []
+  let taken: Map<bytes, boolean> = [:]
+  let start = { all: none, inside: none, taken }
+  let done = for from in sources |start| |s| {
+    let aim = if is_folder { into + pattern::name_of(from) } else { to }
+    let checked = check(top, index, from, aim, forced, s.taken).await?
+    let all = s.all.push(checked)
+    match checked {
+      Checked::Wrong => { ...s, all },
+      Checked::Fine(move) => {
+        // What's in a folder has to be there to be moved, too.
+        let inside = for entry in inside_of(index, from) {
+          let its_aim = move.to + entry.path.slice(from.length())
+          match check(top, index, entry.path, its_aim, forced, s.taken).await? {
+            Checked::Fine(its) => Checked::Fine(Move { ...its, inside: true }),
+            Checked::Wrong { why } => Checked::Wrong { from: entry.path, to: its_aim, why },
+          }
+        }
+        { all, inside: s.inside + inside, taken: s.taken.set(move.to, true) }
+      },
+    }
+  }
+  let all = done.all + done.inside
+  let is_wrong = f(one: Checked) = match one {
+    Checked::Wrong { why } => strict || why == NOT_ONE,
+    Checked::Fine => false,
+  }
+  match all.find(is_wrong) {
+    Option::Some(Checked::Wrong { from, to, why }) => {
+      let ends = "source=${from.to_text_lossy()}, destination=${to.to_text_lossy()}"
+      Result::Err(GitError::Invalid {
+        why: if why == NOT_ONE {
+          "Directory ${from.to_text_lossy()} is in index and no submodule?"
+        } else {
+          "${why}, ${ends}"
+        },
+      })?
+    },
+    _ => all,
+  }
+}
+
+f kind_of(top: string, path: bytes): Task<Option<FileKind>> =
+  match file::info(worktree::place(top, path), follow_links=false).await {
+    Result::Ok(info) => Option::Some(info.kind),
+    Result::Err(_) => Option::None,
+  }
+
+// What the index has in the folder `path`.
+f inside_of(index: Index, path: bytes): [Entry] {
+  let first = index.place(path + b"/")
+  let end = while i < index.entries.length()
+    && index.entries[i].path.starts_with(path + b"/") |first| |i| i + 1
+  index.entries.slice(first, end)
+}
+
+f check(
+  top: string,
+  index: Index,
+  from: bytes,
+  to: bytes,
+  forced: boolean,
+  taken: Map<bytes, boolean>,
+): Task<Result<Checked, GitError>> {
+  let is_folder_now = f(kind: Option<FileKind>) = kind == Option::Some(FileKind::Folder)
+  let kind = if from.length() == 0 { Option::None } else { kind_of(top, from).await }
+  let there = kind_of(top, to).await
+  let stages = index.stages(from)
+  let why = if kind is Option::None {
+    "bad source"
+  } else if to == from || to.starts_with(from + b"/") {
+    "can not move directory into itself"
+  } else if is_folder_now(kind) {
+    if there is Option::Some {
+      "destination already exists"
+    } else if stages.length() > 0 {
+      if stages[0].mode != object::SUBMODULE {
+        NOT_ONE
+      } else if index.get(b".gitmodules") is Option::Some {
+        Result::Err(GitError::Unsupported {
+          what: "moving the submodule `${from.to_text_lossy()}`",
+        })?
+      } else {
+        ""
+      }
+    } else if !index.has_folder(from) {
+      "source directory is empty"
+    } else {
+      ""
+    }
+  } else if stages.length() == 0 {
+    "not under version control"
+  } else if stages[0].stage > 0 {
+    "conflicted"
+  } else if there is Option::Some {
+    if !forced { "destination exists" }
+    else if is_folder_now(there) { "Cannot overwrite" }
+    else { "" }
+  } else if taken.has(to) {
+    "multiple sources for the same target"
+  } else if to.ends_with(b"/") {
+    "destination directory does not exist"
+  } else {
+    ""
+  }
+  if why == "" {
+    Checked::Fine(Move { from, to, over: there is Option::Some })
+  } else {
+    Checked::Wrong { from, to, why }
+  }
+}
+
+// Does `moves`, and gives what becomes of the index. Without `strict`, one that fails is left as it was.
+pub f all(
+  repo: Repo,
+  top: string,
+  index: Index,
+  moves: [Move],
+  strict: boolean,
+): Task<Result<Index, GitError>> {
+  let nothing: Map<bytes, [Entry]> = [:]
+  let failed: [bytes] = []
+  let start = { changes: nothing, failed }
+  let done = for move in moves |start| |s| {
+    let moved = if move.inside {
+      if s.failed.any(f(folder) = move.from.starts_with(folder + b"/")) {
+        Result::Ok(false)
+      } else {
+        Result::Ok(true)
+      }
+    } else {
+      match file::rename(worktree::place(top, move.from), worktree::place(top, move.to)).await {
+        Result::Ok(_) => Result::Ok(true),
+        Result::Err(error) => if strict {
+          Result::Err(GitError::Invalid {
+            why: "renaming '${move.from.to_text_lossy()}' failed: ${if error is FileError::NotFound {
+              "No such file or directory"
+            } else {
+              error.message()
+            }}",
+          })
+        } else {
+          Result::Ok(false)
+        },
+      }
+    }
+    if !moved? {
+      { ...s, failed: s.failed.push(move.from) }
+    } else {
+      match index.get(move.from) {
+        Option::Some(entry) => {
+          let away = s.changes.set(move.from, [])
+          { ...s, changes: away.set(move.to, [Entry { ...entry, path: move.to }]) }
+        },
+        Option::None => s, // a folder: what's in it has moves of its own
+      }
+    }
+  }
+  let after = index.with(done.changes)
+  // Moving a file changes when it was last changed, though not what's in it.
+  let moved = for entry in after.entries where done.changes.has(entry.path) { entry }
+  let current = worktree::compare(repo, top, after, moved).await?
+  let fresh = for i in 0..moved.length() |nothing| |all| match current[i].seen {
+    Option::Some(seen) => all.set(moved[i].path, [Entry { ...moved[i], seen }]),
+    Option::None => all,
+  }
+  if fresh.length() == 0 { after } else { after.with(fresh) }
+}

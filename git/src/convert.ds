@@ -1,0 +1,408 @@
+// What git changes in a file as it adds it, and changes back as it checks it out: the ends of its lines, and
+// `$Id$`. Settings and `.gitattributes` say which files. Those that filters change, such as LFS's, and those
+// kept in another encoding are refused, as we'd keep something else than git would.
+use attributes::{ Attributes, Value }
+use config::{ Config }
+use error::{ GitError, fail }
+use object
+use object::{ Kind }
+use oid::{ Hash }
+use text
+
+pub struct Change {
+  ends: Ends,
+  ident: boolean, // whether `$Id$` is given the file's id
+  refused: string, // the attribute that says to change it in a way we don't know, or ""
+  strict: Strict,
+}
+
+// How a file's lines end in the working tree. In a repository, they end in `\n` unless it's `Kept`. With
+// `Guess`, files that don't look like text are left as they are.
+enum Ends { Kept, Lf, CrLf, GuessLf, GuessCrLf }
+
+// What to do when a file wouldn't get the ends it has now back: see `core.safecrlf`.
+enum Strict { Quiet, Warn, Refuse }
+
+pub let NONE = Change { ends: Ends::Kept, ident: false, refused: "", strict: Strict::Quiet }
+
+// What git does with the file `path`.
+pub f for_path(config: Config, attributes: Attributes, path: bytes): Change {
+  let said = attributes.of(path)
+  let value = f(name: string): Option<Value> =
+    match said.get(name) { Option::Some(value) => value, Option::None => Option::None }
+  let filter = match value("filter") {
+    Option::Some(Value::Text(name)) => if ["clean", "smudge", "process"].any(
+      f(kind) = match config.get("filter.${name}.${kind}") {
+        Option::Some(command) => command != "",
+        Option::None => false,
+      },
+    ) {
+      "filter=${name}"
+    } else {
+      ""
+    },
+    _ => "",
+  }
+  let encoding = match value("working-tree-encoding") {
+    Option::Some(Value::Text(name)) => if ["utf-8", "utf8"].contains(name.to_lowercase()) {
+      ""
+    } else {
+      "working-tree-encoding=${name}"
+    },
+    _ => "",
+  }
+  Change {
+    ends: ends_for(config, value("text"), value("crlf"), value("eol")),
+    ident: value("ident") == Option::Some(Value::On),
+    refused: if filter != "" { filter } else { encoding },
+    strict: match config.get("core.safecrlf") {
+      Option::None => Strict::Warn,
+      Option::Some(value) => if value.to_lowercase() == "warn" {
+        Strict::Warn
+      } else if config.is_on("core.safecrlf", false) {
+        Strict::Refuse
+      } else {
+        Strict::Quiet
+      },
+    },
+  }
+}
+
+// `crlf` is what `text` was called once.
+f ends_for(config: Config, text: Option<Value>, crlf: Option<Value>, eol: Option<Value>): Ends {
+  let setting = f(name: string) =
+    match config.get(name) { Option::Some(value) => value.to_lowercase(), Option::None => "" }
+  let is_input = setting("core.autocrlf") == "input"
+  let is_auto = !is_input && config.is_on("core.autocrlf", false)
+  let is_crlf = is_auto || !is_input && setting("core.eol") == "crlf"
+  let kind = if kind_of(text) == "" { kind_of(crlf) } else { kind_of(text) }
+  let eol = match eol { Option::Some(Value::Text(name)) => name, _ => "" }
+  if kind == "binary" {
+    Ends::Kept
+  } else if kind == "auto" {
+    if eol == "lf" || eol != "crlf" && !is_crlf { Ends::GuessLf } else { Ends::GuessCrLf }
+  } else if eol == "lf" {
+    Ends::Lf
+  } else if eol == "crlf" {
+    Ends::CrLf
+  } else if kind == "input" {
+    Ends::Lf
+  } else if kind == "text" {
+    if is_crlf { Ends::CrLf } else { Ends::Lf }
+  } else if is_auto {
+    Ends::GuessCrLf
+  } else if is_input {
+    Ends::GuessLf
+  } else {
+    Ends::Kept
+  }
+}
+
+f kind_of(value: Option<Value>): string = match value {
+  Option::Some(Value::On) => "text",
+  Option::Some(Value::Off) => "binary",
+  Option::Some(Value::Text(name)) => if name == "input" || name == "auto" { name } else { "" },
+  Option::None => "",
+}
+
+// What's in a file, as far as the ends of its lines go.
+struct Counts { crlf: i32, lf: i32, cr: i32, zeros: i32, shown: i32, unseen: i32 }
+
+f counts(data: bytes): Counts {
+  let start = Counts { crlf: 0, lf: 0, cr: 0, zeros: 0, shown: 0, unseen: 0 }
+  let length = data.length()
+  let all = for byte in data.to_array() |{ c: start, before: 0u8 }| |s| {
+    let c = s.c
+    let next = if byte == 10u8 {
+      if s.before == 13u8 {
+        Counts { ...c, crlf: c.crlf + 1, cr: c.cr - 1 }
+      } else {
+        Counts { ...c, lf: c.lf + 1 }
+      }
+    } else if byte == 13u8 {
+      Counts { ...c, cr: c.cr + 1 }
+    } else if byte == 0u8 {
+      Counts { ...c, zeros: c.zeros + 1, unseen: c.unseen + 1 }
+    } else if byte == 127u8
+      || byte < 32u8 && byte != 8u8 && byte != 9u8 && byte != 12u8 && byte != 27u8 {
+      Counts { ...c, unseen: c.unseen + 1 }
+    } else {
+      Counts { ...c, shown: c.shown + 1 }
+    }
+    { c: next, before: byte }
+  }
+  // (Old files for DOS end in this character.)
+  if length > 0 && data[length - 1] == 26u8 {
+    Counts { ...all.c, unseen: all.c.unseen - 1 }
+  } else {
+    all.c
+  }
+}
+
+f is_binary(c: Counts): boolean = c.cr > 0 || c.zeros > 0 || c.shown / 128 < c.unseen
+
+f is_guess(ends: Ends): boolean = ends is Ends::GuessLf || ends is Ends::GuessCrLf
+
+// Whether a file with these gets `\r\n` as it's checked out.
+f gets_crlf(ends: Ends, c: Counts): boolean =
+  c.lf > 0
+    && (ends is Ends::CrLf || ends is Ends::GuessCrLf && c.cr == 0 && c.crlf == 0 && !is_binary(c))
+
+pub struct Added {
+  data: bytes,
+  warning: string, // that the ends of its lines will be others the next time it's checked out, or ""
+}
+
+// What to keep of the file `path`, which has `data` in it. `indexed` is what the index has of it now, if
+// anything.
+pub f to_git(
+  change: Change,
+  path: bytes,
+  data: bytes,
+  indexed: Option<bytes> = Option::None,
+): Result<Added, GitError> {
+  if change.refused != "" {
+    fail(GitError::Unsupported {
+      what: "adding `${path.to_text_lossy()}` with `${change.refused}`",
+    })?
+  }
+  let plain = if change.ends is Ends::Kept || data.length() == 0 {
+    Added { data, warning: "" }
+  } else {
+    with_lf(change, path, data, indexed)?
+  }
+  if change.ident { Added { ...plain, data: without_ids(plain.data) } } else { plain }
+}
+
+f with_lf(
+  change: Change,
+  path: bytes,
+  data: bytes,
+  indexed: Option<bytes>,
+): Result<Added, GitError> {
+  let c = counts(data)
+  if is_guess(change.ends) && is_binary(c) {
+    Added { data, warning: "" }
+  } else {
+    // A guess leaves a file alone that's already kept with such ends.
+    let is_kept_so = is_guess(change.ends) && match indexed {
+      Option::Some(old) => {
+        let its = counts(old)
+        its.crlf > 0 && !is_binary(its)
+      },
+      Option::None => false,
+    }
+    let changes = c.crlf > 0 && !is_kept_so
+    let after = if changes { Counts { ...c, lf: c.lf + c.crlf, crlf: 0 } } else { c }
+    let back = if gets_crlf(change.ends, after) {
+      Counts { ...after, crlf: after.crlf + after.lf, lf: 0 }
+    } else {
+      after
+    }
+    let (from, to) = if c.crlf > 0 && back.crlf == 0 {
+      ("CRLF", "LF")
+    } else if c.lf > 0 && back.lf == 0 {
+      ("LF", "CRLF")
+    } else {
+      ("", "")
+    }
+    if from != "" && change.strict is Strict::Refuse {
+      fail(GitError::Invalid {
+        why: "${from} would be replaced by ${to} in ${path.to_text_lossy()}",
+      })?
+    }
+    Added {
+      data: if changes { text::replaced(data, b"\r\n", b"\n") } else { data },
+      warning: if from == "" || change.strict is Strict::Quiet {
+        ""
+      } else {
+        "in the working copy of '${path.to_text_lossy()}', ${from} will be replaced by ${to} the next time Git touches it"
+      },
+    }
+  }
+}
+
+// What would be kept of `data` if it was checked out and then added again.
+pub f renormalized(change: Change, path: bytes, data: bytes, hash: Hash): Result<bytes, GitError> {
+  let quiet = Change { ...change, strict: Strict::Quiet }
+  to_git(quiet, path, to_file(quiet, path, data, hash)?)?.data
+}
+
+// What to put in the file `path`, for what's kept of it.
+pub f to_file(change: Change, path: bytes, data: bytes, hash: Hash): Result<bytes, GitError> {
+  if change.refused != "" {
+    fail(GitError::Unsupported {
+      what: "checking out `${path.to_text_lossy()}` with `${change.refused}`",
+    })?
+  }
+  let named = if change.ident { with_ids(data, hash) } else { data }
+  if (change.ends is Ends::CrLf || change.ends is Ends::GuessCrLf)
+    && gets_crlf(change.ends, counts(named)) {
+    // (Some lines may have them already.)
+    text::replaced(text::replaced(named, b"\r\n", b"\n"), b"\n", b"\r\n")
+  } else {
+    named
+  }
+}
+
+let DOLLAR = 36u8
+
+// With `$Id$` for each `$Id: ... $`.
+f without_ids(data: bytes): bytes = if !data.contains(b"$Id:") {
+  data
+} else {
+  let read = while s.at >= 0 |{ at: text::find(data, DOLLAR, 0), from: 0i32, out: b"" }| |s| {
+    let next = s.at + 1
+    let end = if data.slice(next, next + 3) == b"Id:" {
+      text::find(data, DOLLAR, next + 3)
+    } else {
+      -1
+    }
+    if end < 0 || text::find(data.slice(next, end), text::NEWLINE, 0) >= 0 {
+      { ...s, at: text::find(data, DOLLAR, next) }
+    } else {
+      {
+        at: text::find(data, DOLLAR, end + 1),
+        from: end + 1,
+        out: s.out + data.slice(s.from, next) + b"Id$",
+      }
+    }
+  }
+  read.out + data.slice(read.from)
+}
+
+// With the id that `data` has for each `$Id$`.
+f with_ids(data: bytes, hash: Hash): bytes = if !data.contains(b"$Id") {
+  data
+} else {
+  let id = "Id: ${object::id_of(hash, Kind::Blob, data)} $".to_bytes()
+  let read = while s.at >= 0 |{ at: text::find(data, DOLLAR, 0), from: 0i32, out: b"" }| |s| {
+    let next = s.at + 1
+    let end = if data.slice(next, next + 3) == b"Id$" {
+      next + 2
+    } else if data.slice(next, next + 3) == b"Id:" {
+      let end = text::find(data, DOLLAR, next + 3)
+      // One with more words in it is another program's.
+      let inside = if end < 0 { b" " } else { data.slice(next + 4, end - 1) }
+      if inside.contains(b" ") || inside.contains(b"\n") || data.slice(next, end).contains(b"\n") {
+        -1
+      } else {
+        end
+      }
+    } else {
+      -1
+    }
+    if end < 0 {
+      { ...s, at: text::find(data, DOLLAR, next) }
+    } else {
+      {
+        at: text::find(data, DOLLAR, end + 1),
+        from: end + 1,
+        out: s.out + data.slice(s.from, next) + id,
+      }
+    }
+  }
+  read.out + data.slice(read.from)
+}
+
+use attributes
+use file
+use fixture
+use index
+use repository
+
+test "changes what git does, both ways" {
+  with let made = fixture::empty(Hash::Sha1).await? {
+    let top = made.path
+    let texts = [
+      b"plain\n",
+      b"a\r\nb\r\n",
+      b"a\r\nb\n",
+      b"a\rb\n",
+      b"$Id: 1 $\n$Id$ $Id: a b $",
+      b"$Id: x\n$ $Id:y$\r\n",
+      b"\0a\nb\r\n",
+      b"a\n\x1a",
+      b"",
+      b"none",
+      b"\x01\n\x02\r\n",
+      b"$Id$",
+    ]
+    let paths = for i in 0..texts.length() { "file${i}" }
+    for i in 0..texts.length() { file::write_bytes(top + "/" + paths[i], texts[i]).await? }
+    let ids = for data in texts { object::id_of(Hash::Sha1, Kind::Blob, data).hex() }
+    made.git(["hash-object", "-w", "--no-filters"] + paths).await?
+    let settings = [
+      "",
+      "core.autocrlf=input",
+      "core.autocrlf=true",
+      "core.eol=crlf",
+      "core.eol=lf",
+      "core.safecrlf=true",
+    ]
+    let all = [
+      "",
+      "* text=auto",
+      "* text",
+      "* -text",
+      "* eol=lf",
+      "* eol=crlf",
+      "* text=auto eol=crlf",
+      "* text=auto eol=lf",
+      "* crlf=input",
+      "* -crlf",
+      "* text=other",
+      "# text\n* ident",
+      "* binary\n* ident",
+      "* text ident\nfile* !text",
+      "* text\nf*e? -text",
+      "[attr]lines text eol=crlf\nfile? lines",
+      "\"fi\\154e*\" eol=crlf\n!file -text",
+    ]
+    let asked = (for i in 0..texts.length() { "${ids[i]} ${paths[i]}\n" }).join("").to_bytes()
+    for given in settings {
+      let flags: [string] = if given == "" { [] } else { ["-c", given] }
+      let equals = given.index_of("=")
+      let config = if given == "" {
+        config::NONE
+      } else {
+        config::NONE.set(given.slice(0, equals), Option::Some(given.slice(equals + 1)))
+      }
+      for attributes in all {
+        file::write(top + "/.gitattributes", attributes + "\n").await?
+        let repo =
+          repository::with_settings(repository::find(top, config::NONE).await?, config).await?
+        let read = attributes::read(repo, top, index::EMPTY, [b""]).await?
+        let kept = made.git(flags + ["hash-object"] + paths).await?.trim().split("\n")
+        let shown =
+          made.git(flags + ["cat-file", "--batch", "--filters"], input=asked).await?.to_bytes()
+        let ours = for i in 0..texts.length() |b""| |out| {
+          let what = "${given}, ${attributes}, for ${texts[i].to_text_lossy()}"
+          let change = for_path(repo.config, read, paths[i].to_bytes())
+          // (`hash-object` doesn't mind if the ends would be others, as it keeps nothing.)
+          let added =
+            to_git(Change { ...change, strict: Strict::Quiet }, paths[i].to_bytes(), texts[i])?
+          assert(object::id_of(Hash::Sha1, Kind::Blob, added.data).hex() == kept[i], what)
+          let own = to_file(change, paths[i].to_bytes(), texts[i], Hash::Sha1)?
+          // (The size git gives is from before.)
+          out + "${ids[i]} blob ${texts[i].length()}\n".to_bytes() + own + b"\n"
+        }
+        assert(ours == shown, "${given}, ${attributes}")
+      }
+    }
+  }
+}
+
+test "refuses what filters and encodings change" {
+  let config = config::NONE.set("filter.x.clean", Option::Some("tr a b"))
+  let of = f(attributes: string): Result<Added, GitError> {
+    let words = attributes::for_all(attributes.to_bytes())
+    to_git(for_path(config, words, b"a"), b"a", b"text")
+  }
+  assert(of("* filter=x") is Result::Err && of("* working-tree-encoding=UTF-16") is Result::Err)
+  assert(
+    of("* filter=y") is Result::Ok
+      && of("b filter=x") is Result::Ok
+      && of("* -filter") is Result::Ok,
+  )
+}

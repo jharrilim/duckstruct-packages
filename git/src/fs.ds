@@ -1,0 +1,224 @@
+// Writing files so that nobody ever sees half of one, and so that two programs don't change one at once.
+use error::{ GitError, io, io_if_there }
+use file
+use file::{ FileKind, Info, Listed, OpenMode }
+use path
+use random
+use thread::{ shared, Shared }
+use time
+
+// What `work` gives for each of `all`, in order. It does several at once, as nearly all of the time goes to
+// waiting for files.
+pub f each<T, R>(all: [T], work: f(T): Task<Result<R, GitError>>): Task<Result<[R], GitError>> {
+  let done = for group in all.chunks(64) {
+    let tasks = for one in group { work(one) }
+    for result in tasks.await { result? }
+  }
+  done.flatten()
+}
+
+// What's at each of `paths`, which may be links. (In lots, as each is put together while the one before is looked for. Each
+// is enough for several threads to look.)
+pub f infos(paths: [bytes]): Task<[Result<Info, FileError>]> {
+  let tasks = for some in paths.chunks(4096) { file::infos(some, follow_links=false) }
+  tasks.await.flatten()
+}
+
+// Writes `data` to a new file and moves it to `to`, in place of what's there. The file has `mode`,
+// less the umask.
+pub f place(to: string, data: bytes, mode: string = "666"): Task<Result<boolean, GitError>> {
+  let beside = path::join(path::parent(to), "tmp_${random::uuid()}")
+  let written = write_new(beside, data, file::default_mode(mode).await).await
+  let moved = match written {
+    Result::Ok(_) => file::rename(beside, to).await,
+    Result::Err(error) => Result::Err(error),
+  }
+  // (If it failed, what was written so far is of no use. There may be none, so this may fail.)
+  if moved is Result::Err {
+    let _ = file::remove(beside).await
+  }
+  io(moved)?
+}
+
+f write_new(path: string, data: bytes, mode: string): Task<Result<boolean, FileError>> =
+  with let out = file::open(path, OpenMode::New, permissions=mode).await? {
+    out.write(data).await?
+    // (Otherwise a power cut could leave the file's new name without what's in it.)
+    out.sync_to_disk().await?
+  }
+
+// The file `path`, which only we may change now. Its new content goes in `path.lock`, which git makes too
+// before it changes one.
+pub struct Lock { path: string }
+
+impl Lock {
+  // Puts `data` in place of what's there.
+  f replace(self, data: bytes): Task<Result<boolean, GitError>> {
+    self.fill(data).await?
+    self.keep().await?
+  }
+
+  // Puts `data` in `path.lock`, for others to see before it's kept.
+  f fill(self, data: bytes): Task<Result<boolean, GitError>> {
+    // (Some other program may have put another file there.)
+    with let out = io(file::open(self.path + ".lock", OpenMode::Write).await)? {
+      io(out.write(data).await)?
+      io(out.sync_to_disk().await)?
+    }
+    true
+  }
+
+  // Puts `path.lock` in place of what's there.
+  f keep(self): Task<Result<boolean, GitError>> =
+    io(file::rename(self.path + ".lock", self.path).await)?
+
+  // Takes the file away.
+  f remove(self): Task<Result<boolean, GitError>> {
+    io_if_there(file::remove(self.path).await)?
+    true
+  }
+}
+
+// The files that are there only while we work: locks, and what isn't all there yet.
+let none: [string] = []
+let held: Shared<[string]> = shared(none)
+
+pub f ours(path: string): boolean = held.change(f(all) = (all.push(path), true))
+
+pub f not_ours(path: string): boolean =
+  held.change(f(all) = (for one in all where one != path { one }, true))
+
+// A folder that's being filled, which was empty or, with `is_all`, wasn't there at all.
+pub struct Made { path: string, is_all: boolean }
+
+let none_made: [Made] = []
+let filling: Shared<[Made]> = shared(none_made)
+
+// Has a folder be as it was if the program is told to stop, until it's to be kept.
+pub f made(one: Made): boolean = filling.change(f(all) = (all.push(one), true))
+
+pub f keep(one: Made): boolean =
+  filling.change(f(all) = (for other in all where other != one { other }, true))
+
+// Has the folder be as it was.
+pub f undo(one: Made): Task<boolean> {
+  if one.is_all {
+    file::remove_all(one.path).await is Result::Ok
+  } else {
+    let names = match file::list(one.path).await {
+      Result::Ok(names) => names,
+      Result::Err(_) => [],
+    }
+    for name in names { let _ = file::remove_all("${one.path}/${name}").await }
+    true
+  }
+}
+
+// Takes all of those away, for when the program is told to stop. Otherwise nobody could change what's locked.
+pub f let_go(): Task<boolean> {
+  for path in held.get() { let _ = file::remove(path).await }
+  for one in filling.get() { undo(one).await }
+  true
+}
+
+// Does `work` while the file `path` is locked, and gives what that gives. It's an error if another
+// program has locked it.
+pub f locked<T, E>(path: string, work: f(Lock): Task<Result<T, E>>): Task<Result<T, GitError | E>> {
+  let beside = path + ".lock"
+  match file::open(beside, OpenMode::New, permissions=file::default_mode("666").await).await {
+    Result::Ok(made) => made.close(),
+    Result::Err(error) => if error is FileError::Exists {
+      Result::Err(GitError::Locked { path })?
+    } else {
+      Result::Err(GitError::File { error })?
+    },
+  }
+  ours(beside)
+  let done = work(Lock { path }).await
+  // (It's gone already if the file was replaced.)
+  let _ = file::remove(beside).await
+  not_ours(beside)
+  done?
+}
+
+// Where the folder or file `path`, which is whole, really is: the same, with no links on the way.
+pub f real(path: string): Task<string> {
+  let start = { at: "", rest: path.split("/"), links: 0i32 }
+  let end = while s.rest.length() > 0 |start| |s| {
+    let (name, rest) = (s.rest[0], s.rest.slice(1))
+    let next = "${s.at}/${name}"
+    if name == "" || name == "." { { ...s, rest } }
+    else if name == ".." { { ...s, at: path::parent(s.at), rest } }
+    else {
+      match file::read_link(next).await {
+        Result::Ok(other) => if s.links > 40 {
+          { ...s, at: next, rest }
+        } else {
+          {
+            at: if other.starts_with("/") { "" } else { s.at },
+            rest: other.split("/") + rest,
+            links: s.links + 1,
+          }
+        },
+        Result::Err(_) => { ...s, at: next, rest },
+      }
+    }
+  }
+  if end.at == "" { "/" } else { end.at }
+}
+
+test "gives what comes of each in order" {
+  let double = f(number: i32): Task<Result<i32, GitError>> {
+    time::sleep(((number * 7) % 5) as f64).await
+    if number < 0 { Result::Err(GitError::NotFound { what: "it" })? }
+    number * 2
+  }
+  let all = for i in 0..150 { i }
+  assert(each(all, double).await? == for i in all { i * 2 })
+  let none: [i32] = []
+  assert(each(none, double).await? == none)
+  assert(each([1, -1, 2], double).await is Result::Err)
+}
+
+test "only one at a time can change a file" {
+  with let folder = file::temp_folder("git-").await? {
+    let path = folder.path + "/index"
+    let change = f(data: bytes) = locked(path, f(lock: Lock): Task<Result<i32, GitError>> {
+      // Nobody else can meanwhile.
+      let other = locked(path, f(_: Lock): Task<Result<i32, GitError>> {
+        file::exists(path).await
+        Result::Ok(1)
+      }).await
+      assert(match other {
+        Result::Err(error) => error is GitError::Locked,
+        Result::Ok(_) => false,
+      })
+      assert(held.get() == [path + ".lock"])
+      lock.replace(data).await?
+      5
+    }).await
+    assert(change(b"one").await? == 5 && change(b"two").await? == 5)
+    assert(file::read(path).await? == "two" && !file::exists(path + ".lock").await)
+    assert(held.get() == [])
+
+    // What fails leaves it as it was.
+    let failed = locked(path, f(_: Lock): Task<Result<i32, GitError>> {
+      io(file::read_bytes(path + "/none").await)?
+      1
+    }).await
+    assert(match failed { Result::Err(error) => error is GitError::File, Result::Ok(_) => false })
+    assert(file::read(path).await? == "two" && !file::exists(path + ".lock").await)
+  }
+}
+
+test "leaves no locks if it's stopped" {
+  with let folder = file::temp_folder("git-").await? {
+    let path = folder.path + "/index"
+    locked(path, f(_: Lock): Task<Result<boolean, GitError>> {
+      assert(file::exists(path + ".lock").await)
+      let_go().await
+      assert(!file::exists(path + ".lock").await)
+      Result::Ok(true)
+    }).await?
+  }
+}

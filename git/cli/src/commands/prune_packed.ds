@@ -1,0 +1,28 @@
+use flags::{ FlagError, Flags }
+use git::error::{ GitError }
+use git::store::loose
+use git::store::packs
+use root::src::args::{ Usage }
+use root::src::setup::{ Setup }
+
+pub f flags(): Flags =
+  Flags::new("dgit prune-packed", "Takes away files of objects that are in packs, too.")
+    .switch("dry-run", "n", "Only say what would go")
+    .switch("quiet", "q", "Don't say how far it's got")
+
+pub f run(
+  setup: Setup,
+  args: [string],
+): Task<Result<i32, GitError | FlagError | ProcessError | Usage>> {
+  let given = flags().parse(args)?
+  if given.rest().length() > 0 { Result::Err(Usage { why: "it takes no names" })? }
+  let repo = setup.open().await?
+  let tries = given.on("dry-run")
+  let gone = packs::without_doubles(repo.store, tries).await?
+  if tries {
+    for id in gone {
+      print("rm -f ${repo.shown(loose::path_of(repo.store.folders[0], id))}")
+    }
+  }
+  0
+}

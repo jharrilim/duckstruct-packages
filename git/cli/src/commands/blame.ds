@@ -1,0 +1,677 @@
+// `dgit blame`: who last changed each line of a file.
+use file
+use flags::{ FlagError, Flags, Parsed }
+use git::blame
+use git::blame::{ Order, Piece, Place, Reach, Unsaved }
+use git::date
+use git::date::{ Look, Style }
+use git::diff
+use git::diff::lines
+use git::diff::lines::{ Spaces }
+use git::diff::patch
+use git::diff::show
+use git::error::{ GitError, fail, io }
+use git::history
+use git::history::{ Choice, History }
+use git::index
+use git::mailmap::{ Mailmap }
+use git::object
+use git::object::{ Kind, Person }
+use git::oid::{ Oid }
+use git::pathspec
+use git::ranges
+use git::repository::{ Repo }
+use git::revision
+use git::status
+use git::text
+use git::tree
+use git::walk
+use git::walk::{ Point, Route }
+use os
+use root::src::args::{ Usage }
+use root::src::commits
+use root::src::out
+use root::src::out::{ Out }
+use root::src::setup::{ Setup }
+use time::{ DateTime }
+
+pub f flags(): Flags =
+  Flags::new("dgit blame", "Shows which commit last changed each line of a file, and who made it.")
+    .many("lines", "L", "Only some lines: `3,7`, `/pattern/,+5`, `10,-3` or `:function`")
+    .switch("ignore-spaces", "w", "Lines that differ only in spaces are the same")
+    .many("moved", "M", "Find lines that were moved within the file, too: `-M`, or `-M20`")
+    .many(
+      "copied",
+      "C",
+      "And lines from files that the same commit changed. Twice, from any if the file was new. Three times, from any",
+    )
+    .option("contents", "", "\0", "As if this was in the file: `-` is for what comes in")
+    .option("since", "", "", "Put lines that are older down to the first commit before this date")
+    .option("after", "", "", "The same as --since")
+    .switch("first-parent", "", "Follow only the first parent of a merge")
+    .switch("minimal", "", "Look longer for the fewest changes")
+    .switch("porcelain", "p", "For programs to read")
+    .switch("line-porcelain", "", "The same, with everything about its commit for each line")
+    .switch(
+      "incremental",
+      "",
+      "The same, but in the order in which it's found, and without the lines",
+    )
+    .switch("compatible", "c", "As `git annotate` shows it")
+    .switch("raw-time", "t", "Times as they're in commits")
+    .switch("whole", "l", "Whole ids")
+    .switch("short", "s", "Without names and dates")
+    .switch("show-email", "e", "Addresses, not names")
+    .switch("no-show-email", "", "Names, whatever `blame.showEmail` is")
+    .switch(
+      "show-name",
+      "f",
+      "The name of the file in each commit, even if it's never been another",
+    )
+    .switch("show-number", "n", "Which line it was in each commit")
+    .switch("blank", "b", "No id for commits that lines may be older than")
+    .switch("root", "", "Show a commit without parents as any other")
+    .option("date", "", "", "How to show dates, as in `log`. It's `iso` unless told otherwise")
+    .option("abbrev", "", "", "How long ids are to be, at least")
+    .switch("no-abbrev", "", "Whole ids")
+    .switch("progress", "", "It doesn't show how far it's got")
+    .switch("no-progress", "", "The same")
+    .positional("file", "The file, after a commit to look at it in, if it isn't the working tree")
+
+pub f run(
+  setup: Setup,
+  args: [string],
+): Task<Result<i32, GitError | FlagError | ProcessError | Usage>> {
+  shown(setup, args, out::NOTHING).await?.flush()?
+  0
+}
+
+// `-M` and `-C` may have a number, and that they're there says something too, so `-wM5` is made `-w --moved=5` here.
+f prepared(args: [string]): [string] {
+  let own = args.take_while(f(arg) = arg != "--")
+  let all = for arg in own {
+    let letters = if arg.starts_with("-") && !arg.starts_with("--") {
+      arg.slice(1).chars()
+    } else {
+      []
+    }
+    let at = while at < letters.length() && !["M", "C", "L"].contains(letters[at]) |0i32| |at|
+      at + 1
+    if at >= letters.length() || letters[at] == "L" {
+      [arg]
+    } else {
+      let before = if at > 0 { [arg.slice(0, at + 1)] } else { [] }
+      let name = if letters[at] == "M" { "--moved=" } else { "--copied=" }
+      before.push(name + arg.slice(at + 2))
+    }
+  }
+  all.flatten() + args.slice(own.length())
+}
+
+// What to look at, and from where on.
+struct Asked { path: string, words: [string] }
+
+// What's to be shown of a commit.
+struct About {
+  author: Person,
+  committer: Person,
+  summary: bytes,
+}
+
+pub f shown(
+  setup: Setup,
+  args: [string],
+  out: Out,
+): Task<Result<Out, GitError | FlagError | ProcessError | Usage>> {
+  let given = flags().parse(prepared(args))?
+  let repo = setup.open().await?
+  let config = repo.config
+  let asked = asked_in(repo, given).await?
+  let top = match repo.work_tree { Option::Some(top) => top, Option::None => "" }
+  let path = pathspec::within(repo.prefix, asked.path, top)?.to_bytes()
+  let words = asked.words
+  let points = (for word in words { points_of(repo, word).await? }).flatten()
+  let heads = for point in points where point.wanted { point.id }
+  let head = match heads.length() {
+    0 => revision::resolve_commit(repo, "HEAD").await?,
+    1 => heads[0],
+    _ => Result::Err(GitError::Invalid {
+      why: "More than one commit to dig from ${words[0]} and ${words[1]}?",
+    })?,
+  }
+  let contents = given.get("contents")
+  let data = if contents == "\0" {
+    Option::None
+  } else if contents == "-" {
+    Option::Some(os::stdin().read_to_end().await?)
+  } else {
+    Option::Some(io(file::read_bytes(contents).await)?)
+  }
+  let is_here = heads.length() == 0 || data is Option::Some
+  let name = path.to_text_lossy()
+  let unsaved = if is_here {
+    if data is Option::None && repo.work_tree is Option::None {
+      fail(GitError::Invalid { why: "this operation must be run in a work tree" })?
+    }
+    match blame::here(repo, head, path, data).await? {
+      Option::Some(unsaved) => Option::Some(unsaved),
+      Option::None => Result::Err(GitError::Invalid { why: "no such path '${name}' in HEAD" })?,
+    }
+  } else {
+    Option::None
+  }
+  let source = revision::source_of(repo)
+  let text = match unsaved {
+    Option::Some(unsaved) => unsaved.data,
+    Option::None => {
+      let step = walk::step_at(source, head).await?
+      match tree::at(repo.store, step.links.tree, path).await? {
+        Option::Some(entry) where !entry.is_folder() && entry.mode != object::SUBMODULE =>
+          repo.store.read_kind(entry.id, Kind::Blob).await?,
+        _ => Result::Err(GitError::Invalid { why: "no such path ${name} in ${words[0]}" })?,
+      }
+    },
+  }
+  let all = lines::split(text)
+  let index = index::open(repo.index, repo.hash).await?
+  let own = diff::File { path, mode: object::FILE, id: repo.hash.zero() }
+  let pair = diff::Pair { change: status::Change::Modified, old: own, new: own }
+  let attributes = diff::attributes_for(repo, top, index, [pair]).await?
+  let look = show::with_heading(diff::Source { repo, top, index, attributes }, own, patch::Look {})
+  let is_heading = f(line: bytes): boolean = (look.heading)(line) is Option::Some
+  let asked = given.all("lines")
+  let ranges = match ranges::read(
+    if asked.length() == 0 { [""] } else { asked },
+    all,
+    name,
+    is_heading,
+  )? {
+    Option::Some(ranges) => ranges,
+    Option::None => Result::Err(Usage { why: "-L ${asked.join(" -L ")} makes no sense" })?,
+  }
+  let since = match [given.get("since"), given.get("after")].find(f(text) = text != "") {
+    Option::Some(text) => Option::Some(date::parse(text, date::now())?),
+    Option::None => Option::None,
+  }
+  let is_cut = since is Option::Some || points.any(f(point) = !point.wanted)
+  let inside = if is_cut {
+    let route = Route {
+      points: (if heads.length() == 0 { [Point { id: head, wanted: true }] } else { [] }) + points,
+      first_parent: given.on("first-parent"),
+      since,
+    }
+    let walk = walk::start(source, route).await?
+    let none: Map<Oid, boolean> = [:]
+    let steps = history::all(History { walk, choice: Choice {} }).await?
+    Option::Some(for step in steps |none| |all| all.set(step.id, true))
+  } else {
+    Option::None
+  }
+  let copies = given.all("copied")
+  let copied = for text in copies { score_in(text, 40) }
+  let moves = for text in given.all("moved") { score_in(text, 20) }
+  let last = f(scores: [i32], otherwise: i32) = match scores.length() {
+    0 => otherwise,
+    _ => if scores[scores.length() - 1] > 0 { scores[scores.length() - 1] } else { otherwise },
+  }
+  let order = Order {
+    source,
+    lines: lines::Look {
+      spaces: if given.on("ignore-spaces") { Spaces::None } else { Spaces::Kept },
+      is_least: given.on("minimal"),
+      by_indent: config.is_on("diff.indentheuristic", true),
+    },
+    first_parent: given.on("first-parent"),
+    roots: given.on("root") || config.is_on("blame.showroot", false),
+    inside,
+    moved: if moves.length() + copies.length() > 0 {
+      Option::Some(last(moves, 20))
+    } else {
+      Option::None
+    },
+    copied: if copies.length() > 0 { Option::Some(last(copied, 40)) } else { Option::None },
+    reach: match copies.length() {
+      0 | 1 => Reach::Changed,
+      2 => Reach::AllForNew,
+      _ => Reach::All,
+    },
+  }
+  let id = if is_here { repo.hash.zero() } else { head }
+  let pieces = blame::run(repo, order, id, path, ranges, unsaved).await?
+  let people = commits::people(repo).await?
+  let now = date::now()
+  let made_up = {
+    let (who, email) = if data is Option::Some {
+      ("External file (--contents)", "external.file")
+    } else {
+      ("Not Committed Yet", "not.committed.yet")
+    }
+    let zone = DateTime::local((now as f64) * 1000).offset
+    let person = Person {
+      name: who.to_bytes(),
+      email: email.to_bytes(),
+      time: now,
+      offset: zone,
+      zone: date::zone(zone).to_bytes(),
+    }
+    let from = if data is Option::None {
+      name
+    } else if contents == "-" {
+      "standard input"
+    } else {
+      contents
+    }
+    About {
+      author: person,
+      committer: person,
+      summary: "Version of ${name} from ${from}".to_bytes(),
+    }
+  }
+  let nothing: Map<Oid, About> = [:]
+  let about = for piece in pieces |nothing| |about| {
+    let id = piece.place.commit
+    if about.has(id) {
+      about
+    } else if id == repo.hash.zero() {
+      about.set(id, made_up)
+    } else {
+      about.set(id, about_commit(repo, id, people).await?)
+    }
+  }
+  let view = View { repo, given, path, lines: all, about, now }
+  if given.on("incremental") {
+    in_steps(view, pieces, out)?
+  } else {
+    let pieces = blame::joined(pieces)
+    if given.on("porcelain") || given.on("line-porcelain") {
+      for_programs(view, pieces, out)?
+    } else {
+      for_people(view, pieces, out).await?
+    }
+  }
+}
+
+// `50`, or 0 if it isn't a number.
+f score_in(text: string, otherwise: i32): i32 {
+  let digits = text.chars().take_while(f(c) = c >= "0" && c <= "9").join("")
+  match digits.slice(0, 9).to_number() {
+    Option::Some(number) => if number > 0 { number as i32 } else { otherwise },
+    Option::None => otherwise,
+  }
+}
+
+// Which of the words is the file: the last, unless it's a commit, or the first after `--`.
+f asked_in(repo: Repo, given: Parsed): Task<Result<Asked, GitError | Usage>> {
+  let words = given.rest()
+  let usage = Usage { why: "it takes one file, after a commit if you like" }
+  match given.after_dashes() {
+    Option::Some(after) => {
+      let before = words.slice(0, words.length() - after.length())
+      if after.length() == 1 {
+        Asked { path: after[0], words: before }
+      } else if after.length() == 2 && before.length() == 0 {
+        Asked { path: after[0], words: [after[1]] }
+      } else {
+        Result::Err(usage)?
+      }
+    },
+    Option::None => {
+      let last = words.length() - 1
+      if last < 0 { Result::Err(usage)? }
+      if last == 1 && revision::find(repo, words[1]).await? is Option::Some {
+        Asked { path: words[0], words: [words[1]] }
+      } else {
+        Asked { path: words[last], words: words.slice(0, last) }
+      }
+    },
+  }
+}
+
+// The commits that `word` stands for.
+f points_of(repo: Repo, word: string): Task<Result<[Point], GitError>> {
+  let bad = GitError::Invalid { why: "bad revision '${word}'" }
+  let points = match revision::points(repo, word).await {
+    Result::Ok(points) => points,
+    Result::Err(GitError::NotFound) => Result::Err(bad)?,
+    Result::Err(error) => Result::Err(error)?,
+  }
+  for point in points {
+    match revision::peel(repo.store, point.id, Option::Some(Kind::Commit)).await? {
+      Option::Some(id) => Point { ...point, id },
+      Option::None => Result::Err(GitError::Invalid { why: "Non commit ${word}?" })?,
+    }
+  }
+}
+
+f about_commit(repo: Repo, id: Oid, people: Mailmap): Task<Result<About, GitError>> {
+  let commit = object::read_commit(repo.store.read_kind(id, Kind::Commit).await?, repo.hash)?
+  let message = commit.message
+  let start = while i < message.length() && message[i] == text::NEWLINE |0i32| |i| i + 1
+  let summary = message.slice(start, text::line_end(message, start))
+  About {
+    author: people.of(commit.author),
+    committer: people.of(commit.committer),
+    summary: if summary.length() == 0 { "(${id})".to_bytes() } else { summary },
+  }
+}
+
+struct View {
+  repo: Repo,
+  given: Parsed,
+  path: bytes,
+  lines: [bytes],
+  about: Map<Oid, About>,
+  now: i64,
+}
+
+impl View {
+  f of(self, id: Oid): Result<About, GitError> = match self.about.get(id) {
+    Option::Some(about) => about,
+    Option::None => Result::Err(GitError::NotFound { what: "the commit ${id}" })?,
+  }
+
+  f line(self, at: i32): bytes =
+    if self.lines[at].ends_with(b"\n") { self.lines[at] } else { self.lines[at] + b"\n" }
+
+  // Everything about the commit that some lines are put down to.
+  f all_of(self, piece: Piece): Result<bytes, GitError> {
+    let { author, committer, summary } = self.of(piece.place.commit)?
+    let who = f(what: string, person: Person): bytes =
+      "${what} ".to_bytes()
+        + person.name
+        + "\n${what}-mail <".to_bytes()
+        + person.email
+        + ">\n${what}-time ${person.time}\n${what}-tz ".to_bytes()
+        + person.zone
+        + b"\n"
+    who("author", author)
+      + who("committer", committer)
+      + b"summary "
+      + summary
+      + b"\n"
+      + (if piece.is_edge { b"boundary\n" } else { b"" })
+  }
+
+  // The files they're from, and that they weren't in yet.
+  f names_of(self, piece: Piece): bytes {
+    let before = match piece.before {
+      Option::Some(place) =>
+        "previous ${place.commit} ".to_bytes() + text::quoted(place.path) + b"\n",
+      Option::None => b"",
+    }
+    before + b"filename " + text::quoted(piece.place.path) + b"\n"
+  }
+}
+
+let NONE_YET: Map<Oid, boolean> = [:]
+
+// What's found, as it's found.
+f in_steps(view: View, pieces: [Piece], out: Out): Result<Out, GitError | ProcessError> =
+  (for piece in pieces |{
+    out,
+    told: NONE_YET,
+  }| |s| {
+    let { at, count, place, from } = piece
+    let first = "${place.commit} ${from + 1} ${at + 1} ${count}\n".to_bytes()
+    let about = if s.told.has(place.commit) { b"" } else { view.all_of(piece)? }
+    let name = view.names_of(piece)
+    { out: s.out.put(first + about + name)?, told: s.told.set(place.commit, true) }
+  }).out
+
+f for_programs(view: View, pieces: [Piece], out: Out): Result<Out, GitError | ProcessError> {
+  let is_long = view.given.on("line-porcelain")
+  // Which commits have lines from more than one file: then it's said each time which.
+  let paths: Map<Oid, bytes> = [:]
+  let found = for { place } in pieces |{ paths, several: NONE_YET }| |s| match s.paths.get(
+    place.commit,
+  ) {
+    Option::Some(path) => if path == place.path {
+      s
+    } else {
+      { ...s, several: s.several.set(place.commit, true) }
+    },
+    Option::None => { ...s, paths: s.paths.set(place.commit, place.path) },
+  }
+  (for piece in pieces |{ out, told: NONE_YET }| |s| {
+    let { at, count, place, from } = piece
+    let name = view.names_of(piece)
+    let is_told = s.told.has(place.commit)
+    let about = if !is_told || is_long {
+      view.all_of(piece)? + name
+    } else if found.several.has(place.commit) {
+      name
+    } else {
+      b""
+    }
+    let text = for i in 0..count |b""| |all| {
+      let first = "${place.commit} ${from + i + 1} ${at + i + 1}".to_bytes()
+      let rest = if i == 0 {
+        " ${count}\n".to_bytes() + about
+      } else if is_long {
+        b"\n" + about
+      } else {
+        b"\n"
+      }
+      all + first + rest + b"\t" + view.line(at + i)
+    }
+    { out: s.out.put(text)?, told: s.told.set(place.commit, true) }
+  }).out
+}
+
+// How many columns dates take at most, in each style.
+f width_of(look: Look): Result<i32, GitError> = match look.style {
+  Style::Rfc => 31i32,
+  Style::Iso | Style::Strict => 25i32,
+  Style::Raw => 16i32,
+  Style::Unix => 10i32,
+  Style::Short => 10i32,
+  Style::Relative => 22i32,
+  Style::Normal => 30i32,
+  Style::Pattern { text } => {
+    let person = Person { name: b"", email: b"", time: 0i64, offset: 0, zone: b"+0000" }
+    date::shown(person, look, 0i64)?.length()
+  },
+}
+
+f for_people(view: View, pieces: [Piece], out: Out): Task<Result<Out, GitError | ProcessError>> {
+  let { repo, given, now } = view
+  let config = repo.config
+  let is_blank = given.on("blank") || config.is_on("blame.blankboundary", false)
+  let has_email =
+    given.on("show-email") || !given.on("no-show-email") && config.is_on("blame.showemail", false)
+  let said = match [given.get("date"), "\0"].find(f(text) = text != "") {
+    Option::Some("\0") => match config.get("blame.date") {
+      Option::Some(name) => name,
+      Option::None => "iso",
+    },
+    Option::Some(name) => name,
+    Option::None => "iso",
+  }
+  let look = date::named(said)?
+  let ids = view.about.keys()
+  let whole = repo.hash.width() * 2
+  let abbrev = given.get("abbrev")
+  let size = if given.on("whole") || given.on("no-abbrev") || abbrev == "0" {
+    whole
+  } else {
+    let least = if abbrev == "" {
+      for id in ids |0i32| |most| {
+        let size = repo.short(id).await?.length()
+        if size > most { size } else { most }
+      }
+    } else {
+      let own = match abbrev.to_number() {
+        Option::Some(number) => number as i32,
+        Option::None => Result::Err(GitError::Invalid {
+          why: "option `abbrev' expects a numerical value",
+        })?,
+      }
+      if own < 4 { 4 } else { own }
+    }
+    // (One more, for the `^` that some have.)
+    if least + 1 > whole { whole } else { least + 1 }
+  }
+  let most = f(numbers: [i32]): i32 =
+    for number in numbers |0i32| |most| if number > most { number } else { most }
+  let digits = f(number: i32): i32 = "${number}".length()
+  let named = f(person: Person): bytes =
+    if has_email { b"<" + person.email + b">" } else { person.name }
+  let columns = f(name: bytes): i32 = text::columns(name.to_text_lossy())
+  let name_width = most(for { value } in view.about { columns(named(value.author)) })
+  let path_width = most(for piece in pieces { piece.place.path.length() })
+  let has_paths = given.on("show-name") || pieces.any(f(piece) = piece.place.path != view.path)
+  let line_width = digits(most(for piece in pieces { piece.at + piece.count }))
+  let from_width = digits(most(for piece in pieces { piece.from + piece.count }))
+  let date_width = width_of(look)?
+  let is_old = given.on("compatible")
+  let padded = f(size: i32): bytes = " ".repeat(if size < 0 { 0 } else { size }).to_bytes()
+  let when = f(person: Person): Result<bytes, GitError> = if given.on("raw-time") {
+    "${person.time} ".to_bytes() + person.zone
+  } else {
+    let text = date::shown(person, look, now)?
+    let date = text.to_bytes() + padded(date_width - text::columns(text))
+    padded(10 - date.length()) + date
+  }
+  for piece in pieces |out| |out| {
+    let { at, count, place, from } = piece
+    let { author } = view.of(place.commit)?
+    let id = "${place.commit}"
+    let id = if piece.is_edge && is_blank {
+      padded(size)
+    } else if piece.is_edge && !is_old {
+      "^${id.slice(0, size - 1)}".to_bytes()
+    } else {
+      id.slice(0, size).to_bytes()
+    }
+    let name = named(author)
+    let date = when(author)?
+    let text = for i in 0..count |b""| |all| {
+      let number = "${at + i + 1}"
+      let before = if is_old {
+        b"\t(" + padded(10 - name.length()) + name + b"\t" + date + "\t${number})".to_bytes()
+      } else {
+        let path = if has_paths {
+          b" " + place.path + padded(path_width - place.path.length())
+        } else {
+          b""
+        }
+        let line = if given.on("show-number") {
+          " ${"${from + i + 1}".pad_start(from_width)}".to_bytes()
+        } else {
+          b""
+        }
+        let who = if given.on("short") {
+          b" "
+        } else {
+          b" (" + name + padded(name_width - columns(name)) + b" " + date + b" "
+        }
+        path + line + who + "${number.pad_start(line_width)}) ".to_bytes()
+      }
+      all + id + before + view.line(at + i)
+    }
+    out.put(text)?
+  }
+}
+
+use git::fixture
+use git::oid::{ Hash }
+use root::src::compared
+
+// Files that are changed, moved and merged, with lines that go from one to the other. `$1` is a commit's time and name.
+let HISTORY = "
+did() { git add -A; GIT_AUTHOR_DATE=\"$1 +0230\" GIT_COMMITTER_DATE=\"$1 -0100\" git commit -q --author=\"$2 <$3>\" -m \"$4\"; }
+mkdir -p src/deep
+{ echo '/* what it is */'; echo; for i in 1 2 3 4 5 6; do echo \"int number$i(void)\"; echo '{'; echo \"\treturn $i;\"; echo '}'; echo; done; } >src/one.c
+printf 'first\\nsecond\\nlast' >src/other.c
+did 1600000000 'Ann Ü' ann@example.org 'Start'
+sed -i 's/return 2/return 22/; s/number5/five/' src/one.c
+did 1600000100 'Someone Else' else@example.org 'Change two lines
+and go on
+
+With a body.'
+git switch -q -c side HEAD~1
+sed -i 's/return 6/return 66/' src/one.c; echo ' and more' >>src/other.c
+did 1600090000 Bo bo@example.org 'On the side'
+git switch -q main
+git mv src/one.c src/deep/two.c; sed -i '1s/what/how/' src/deep/two.c
+did 1600100000 'Ann Ü' ann@example.org 'Move it'
+GIT_AUTHOR_DATE='1600200000 +0000' GIT_COMMITTER_DATE='1600200000 +0000' git merge -q --no-edit side
+sed -n 13,17p src/deep/two.c >moved; sed -i 13,17d src/deep/two.c; cat moved >>src/deep/two.c; rm moved
+sed -n 3,11p src/deep/two.c >>src/other.c
+sed 's/^\t/  /' src/deep/two.c >src/new.c
+did 1600300000 Bo bo@example.org 'Move some, and copy others'
+sed -i 's/number3/three /; 2d' src/deep/two.c; sed -n 1,9p src/new.c >>src/deep/two.c
+"
+
+test "shows what git does" {
+  let cases = [
+    "src/deep/two.c",
+    "HEAD src/deep/two.c",
+    "HEAD~1 -- src/deep/two.c",
+    "src/deep/two.c HEAD",
+    "HEAD~2..HEAD src/deep/two.c",
+    "--since=1600095000 src/deep/two.c",
+    "-L3,+4 -L/five/,/}/ src/deep/two.c",
+    "-L:number1 -s src/deep/two.c",
+    "-L30,10 -n -f HEAD src/deep/two.c",
+    "-e -l src/other.c",
+    "-c src/other.c",
+    "-c -e -t src/deep/two.c",
+    "-t -b src/other.c",
+    "--root -s src/other.c",
+    "--first-parent src/deep/two.c",
+    "--date=short src/new.c",
+    "--date=rfc src/new.c",
+    "--date=format:%H src/new.c",
+    "--abbrev=12 src/new.c",
+    "-w src/new.c",
+    "-p src/deep/two.c",
+    "--line-porcelain HEAD src/deep/two.c",
+    "--incremental HEAD src/deep/two.c",
+    "-M src/deep/two.c",
+    "-M5 -s -n src/deep/two.c",
+    "-C src/new.c",
+    "-wC -f -n src/other.c",
+    "-C -C10 -s -n src/new.c",
+    "-w -C -C -C -p HEAD src/new.c",
+    "-p --contents HERE/src/new.c src/other.c",
+    "-L99 src/new.c",
+    "-L2x src/new.c",
+    "nothing",
+    "HEAD~3 src/new.c",
+    "src",
+  ]
+  for hash in [Hash::Sha1, Hash::Sha256] {
+    with let made = fixture::empty(hash).await? {
+      let prepared = os::run("sh", ["-e", "-c", HISTORY], cwd=made.path, env=fixture::ALWAYS).await?
+      assert(prepared.ok(), prepared.stderr.to_text_lossy())
+      for case in cases {
+        let args = case.replace("HERE", made.path).split(" ")
+        let (is_done, theirs) = compared::tried(made, [], ["blame"] + args).await
+        // (What isn't committed is from now on.)
+        let same_time = f(text: string): string = (for line in text.lines() {
+          if line.contains("Not Committed Yet") || line.contains("External file") {
+            line.split(" 20")[0]
+          } else if line.contains("-time ")
+            && !line.contains(" 16000")
+            && !line.contains(" 16001")
+            && !line.contains(" 16002")
+            && !line.contains(" 16003")
+            && !line.contains(" 16004") {
+            "now"
+          } else {
+            line
+          }
+        }).join("\n")
+        match shown(compared::setup_for(made), args, out::KEPT).await {
+          Result::Ok(out) => {
+            assert(is_done, case)
+            let ours = out.held.to_text_lossy()
+            assert(same_time(ours) == same_time(theirs), "${case}\n${ours}\n${theirs}")
+          },
+          Result::Err(error) => assert(!is_done, "${case}: ${error.message()}"),
+        }
+      }
+    }
+  }
+}

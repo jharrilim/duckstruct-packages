@@ -1,0 +1,88 @@
+// What's going on while a pack is on its way: what the server says for people to read, and how much has come.
+use git::remote::incoming::{ News }
+use os
+use thread::{ shared }
+
+// Shows it as it goes, on what `write` writes to. What the server says is after `remote: `.
+pub f to(write: f(bytes)): f(News) {
+  let held = shared(b"")
+  f(news: News) = match news {
+    News::Said(data) => {
+      let text = held.change(f(before) {
+        let all = before + data
+        let end = last_break(all)
+        (all.slice(end), all.slice(0, end))
+      })
+      if text.length() > 0 { write(shown(text)) }
+    },
+    News::Came { size, is_all } => {
+      if size > 0i64 {
+        write("Receiving: ${sized(size)}${if is_all { ", done.\n" } else { "\r" }}".to_bytes())
+      }
+    },
+    News::Sent { count, of, size } => {
+      let end = if count == of { ", done.\n" } else { "\r" }
+      write("Sending: ${count} of ${of} objects, ${sized(size)}${end}".to_bytes())
+    },
+  }
+}
+
+// What to do with it: nothing, unless there's a terminal to show it on or it's `asked` for.
+pub f usual(quiet: boolean, asked: boolean): Option<f(News)> = if asked
+  || !quiet && os::stderr().is_tty() {
+  Option::Some(to(f(text: bytes) { let _ = os::stderr().write_bytes(text) }))
+} else {
+  Option::None
+}
+
+// The same for a push. What the server says is always shown, as that may be what a hook there has to say.
+pub f pushing(shows: boolean): f(News) {
+  let all = to(f(text: bytes) { let _ = os::stderr().write_bytes(text) })
+  f(news: News) = if shows || news is News::Said { all(news) }
+}
+
+f sized(size: i64): string {
+  let in_tenths = f(unit: i64): string = "${size / unit}.${size % unit * 10i64 / unit}"
+  if size < 1024i64 {
+    "${size} bytes"
+  } else if size < 1048576i64 {
+    "${in_tenths(1024i64)} KiB"
+  } else {
+    "${in_tenths(1048576i64)} MiB"
+  }
+}
+
+f is_break(byte: u8): boolean = byte == 10u8 || byte == 13u8
+
+// Where the last whole line ends.
+f last_break(data: bytes): i32 = (while (s > 0 && !is_break(data[s - 1])) |data.length()| |s| s - 1)
+
+// (A server could do things to the terminal with some characters, so those are shown as `^[`.)
+f shown(text: bytes): bytes {
+  let start = { out: b"", is_new: true }
+  let done = for byte in text |start| |s| {
+    let first = if s.is_new { b"remote: " } else { b"" }
+    let own = if byte < 32u8 && byte != 9u8 && !is_break(byte) {
+      b"^" + [byte + 64u8].to_bytes()
+    } else {
+      [byte].to_bytes()
+    }
+    { out: s.out + first + own, is_new: is_break(byte) }
+  }
+  done.out
+}
+
+test "shows whole lines, and nothing that a terminal would act on" {
+  let said = shared(b"")
+  let hear = to(f(text: bytes) { said.change(f(all) = (all + text, true)) })
+  hear(News::Said(b"Counting: 1\rCoun"))
+  assert(said.get() == b"remote: Counting: 1\r")
+  hear(News::Said(b"ting: 2, done.\nA \x1b[2J\n\nrest"))
+  assert(
+    said.get() == b"remote: Counting: 1\rremote: Counting: 2, done.\nremote: A ^[[2J\nremote: \n",
+  )
+  said.set(b"")
+  hear(News::Came { size: 1572864i64, is_all: false })
+  hear(News::Came { size: 3000i64, is_all: true })
+  assert(said.get() == b"Receiving: 1.5 MiB\rReceiving: 2.9 KiB, done.\n")
+}

@@ -1,0 +1,109 @@
+use flags::{ FlagError, Flags }
+use git::error::{ GitError }
+use git::head
+use root::src::args::{ Usage }
+use root::src::commands::checkout::{ guess, guesses, way_of, with_flags }
+use root::src::going
+use root::src::going::{ Way }
+use root::src::listed
+use root::src::out
+use root::src::out::{ Out }
+use root::src::paths
+use root::src::setup::{ Setup }
+
+pub f flags(): Flags =
+  with_flags(Flags::new("dgit switch", "Goes to another branch, with the files it has.")
+    .option("create", "c", "", "Make this branch, and go to it")
+    .option("force-create", "C", "", "The same, even if it's there already: then it's moved")
+    .switch("discard-changes", "", "Throw away what's been changed"))
+    .switch("no-progress", "", "Don't say how far it is, which it never does")
+    .positional(
+      "name",
+      "The branch, or `-` for the last one. For a new one, it's where that starts",
+    )
+
+pub f run(
+  setup: Setup,
+  args: [string],
+): Task<Result<i32, GitError | FlagError | ProcessError | Usage>> {
+  let (status, out) = done(setup, args).await?
+  out.flush()?
+  status
+}
+
+f bad<T>(why: string): Result<T, GitError> = Result::Err(GitError::Invalid { why })
+
+pub f done(
+  setup: Setup,
+  args: [string],
+  out: Out = out::NOTHING,
+): Task<Result<(i32, Out), GitError | FlagError | ProcessError | Usage>> {
+  let args = listed::joined(args)
+  let given = flags().parse(args)?
+  let repo = setup.open().await?
+  let top = paths::top(repo)?
+  let words = for word in given.rest() { if word == "-" { "@{-1}" } else { word } }
+  let from = head::find(repo).await?
+  let own = way_of(repo, given, args, words, given.get("create"), given.get("force-create"), true)?
+  if words.length() > 1 { bad("only one reference expected")? }
+  let (to, own) = if words.length() == 0 {
+    (Option::None, own)
+  } else {
+    let found = head::place(repo, words[0]).await?
+    if found is Option::Some {
+      (found, own)
+    } else {
+      let may_guess = own.new == "" && given.get("track") == "" && guesses(repo, given, args)
+      let theirs = if may_guess { guess(repo, words[0], false).await? } else { "" }
+      if theirs == "" { bad("invalid reference: ${words[0]}")? }
+      (head::place(repo, theirs).await?, Way { ...own, new: words[0] })
+    }
+  }
+  going::can_make(repo, own).await?
+  if given.on("discard-changes") && own.merges {
+    bad("'--discard-changes' cannot be used with '--merge'")?
+  }
+  let way = Way { ...own, forced: own.forced || given.on("discard-changes") }
+  going::go(repo, top, from, to, way, out=out).await?
+}
+
+use git::fixture
+use git::fixture::{ Fixture }
+use git::oid::{ Hash }
+use root::src::compared
+
+test "goes to branches, and makes them, as git does" {
+  for hash in [Hash::Sha1, Hash::Sha256] {
+    with let ours = fixture::branched(hash).await? {
+      with let theirs = fixture::branched(hash).await? {
+        let setup = compared::as_git(ours)
+        let run = f(args: [string]) = done(setup, args.slice(1), out=out::KEPT).await
+        let steps = [
+          ("", "", ["side"]),
+          ("", "", ["-"]),
+          ("", "", ["main"]),
+          ("", "", []),
+          ("", "", ["nowhere"]),
+          ("", "", ["v1.9"]),
+          ("", "", ["--detach", "v1.9"]),
+          ("", "", ["--detach"]),
+          ("", "", ["-c", "new"]),
+          ("", "", ["-c", "new", "main"]),
+          ("", "", ["-C", "new", "main~1"]),
+          ("", "", ["dev"]),
+          ("", "", ["-c", "own", "-t", "origin/main"]),
+          ("", "", ["-c", "own", "--detach"]),
+          ("", "", ["--no-guess", "gone"]),
+          ("again", "changed\n", ["feat/one"]),
+          ("", "", ["-c", "with-changes"]),
+          ("a", "changed\n", ["--discard-changes", "side"]),
+          ("", "", ["--orphan", "first"]),
+          ("", "", ["-c", "second"]),
+          ("", "", ["main"]),
+        ]
+        let steps = for (name, text, args) in steps { (name, text, ["switch"] + args) }
+        compared::same_after(ours, theirs, steps, run).await?
+      }
+    }
+  }
+}

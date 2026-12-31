@@ -1,0 +1,140 @@
+// Making a commit.
+use config::{ Config }
+use error::{ GitError, fail }
+use object
+use object::{ Commit, Header, Kind, Person }
+use oid::{ Oid }
+use store::{ Store }
+use text
+
+pub struct New {
+  tree: Oid,
+  parents: [Oid],
+  author: Person,
+  committer: Person,
+  message: bytes,
+  encoding: string = "", // of the message, if it isn't UTF-8: see `i18n.commitEncoding`
+  extra: [Header] = [], // more headers
+}
+
+// The encoding that messages are to have, or "" for UTF-8.
+pub f encoding_of(config: Config): string = match config.get("i18n.commitencoding") {
+  Option::Some(name) => if ["utf-8", "utf8", ""].contains(name.to_lowercase()) { "" } else { name },
+  Option::None => "",
+}
+
+let OWN = [b"tree", b"parent", b"author", b"committer", b"encoding", b"gpgsig", b"gpgsig-sha256"]
+
+// The headers of `commit` that another in its place is to have as well. A signature would be wrong.
+pub f extra_of(commit: Commit): [Header] =
+  for header in commit.headers where !OWN.contains(header.name) { header }
+
+// Keeps the commit, and gives its id. All it names has to be there.
+pub f write(store: Store, new: New): Task<Result<Oid, GitError>> {
+  needs(store, new.tree, Kind::Tree).await?
+  for parent in new.parents { needs(store, parent, Kind::Commit).await? }
+  if new.message.contains(b"\0") {
+    fail(GitError::Invalid { why: "a NUL byte in commit log message not allowed." })?
+  }
+  store.write(Kind::Commit, content(new)).await?
+}
+
+f needs(store: Store, id: Oid, kind: Kind): Task<Result<boolean, GitError>> {
+  let is_one = match store.about(id).await? {
+    Option::Some(about) => about.kind == kind,
+    Option::None => Result::Err(GitError::Invalid { why: "${id} is not a valid object" })?,
+  }
+  if !is_one {
+    Result::Err(GitError::Invalid { why: "${id} is not a valid '${kind.name()}' object" })?
+  }
+  true
+}
+
+pub f content(new: New): bytes {
+  let line = f(name: string, value: bytes) = name.to_bytes() + b" " + value + b"\n"
+  let parents = for parent in new.parents |b""| |all| all + line("parent", parent.hex().to_bytes())
+  line("tree", new.tree.hex().to_bytes())
+    + parents
+    + line("author", object::write_person(new.author))
+    + line("committer", object::write_person(new.committer))
+    + (if new.encoding == "" { b"" } else { line("encoding", new.encoding.to_bytes()) })
+    + (for {
+      name,
+      value,
+    } in new.extra |b""| |all| all + name + b" " + text::replaced(value, b"\n", b"\n ") + b"\n")
+    + b"\n"
+    + (if new.encoding == "" { text::as_utf8(new.message) } else { new.message })
+}
+
+let SIGNATURES = ["PGP SIGNATURE", "PGP MESSAGE", "SIGNED MESSAGE", "SSH SIGNATURE"]
+
+// Where a signature starts, or the end if there's none.
+pub f signature_at(text: bytes): i32 {
+  let is_start = f(at: i32): boolean =
+    SIGNATURES.any(f(one) = text.slice(at).starts_with("-----BEGIN ${one}-----\n".to_bytes()))
+  let end = while at < text.length() && !is_start(at) |0i32| |at| text::line_end(text, at) + 1
+  if end > text.length() { text.length() } else { end }
+}
+
+// A signed tag that was merged is kept in the commit: the headers for those of `ids` that are one.
+pub f kept_tags(store: Store, ids: [Oid]): Task<Result<[Header], GitError>> = (for id in ids {
+  let object = store.read(id).await?
+  if object.kind is Kind::Tag && signature_at(object.data) < object.data.length() {
+    let data = object.data
+    let end = if data.ends_with(b"\n") { data.length() - 1 } else { data.length() }
+    [Header { name: b"mergetag", value: data.slice(0, end) }]
+  } else {
+    []
+  }
+}).flatten()
+
+use error::{ need }
+use fixture
+use oid::{ Hash }
+use store
+
+test "makes the commits git does" {
+  for hash in [Hash::Sha1, Hash::Sha256] {
+    with let made = fixture::history(hash).await? {
+      let store = store::open(made.path + "/.git/objects", hash).await?
+      let person = f(name: string, zone: i32, shown: string) = Person {
+        name: "A ${name}".to_bytes(),
+        email: "${name.to_lowercase()}@example.com".to_bytes(),
+        time: 1700100000i64,
+        offset: zone,
+        zone: shown.to_bytes(),
+      }
+      let ids = for name in made.git(["rev-parse", "main^{tree}", "main", "side"]).await?.lines() {
+        need(Oid::parse(name, hash), GitError::NotFound { what: name })?
+      }
+      let (tree, main, side) = (ids[0], ids[1], ids[2])
+      let new = New {
+        tree,
+        parents: [main, side],
+        author: person("Duck", 90, "+0130"),
+        committer: person("Goose", -480, "-0800"),
+        message: b"Caf\xe9\n",
+      }
+      for (parents, message, encoding) in [
+        ([main, side], b"Caf\xe9\n", ""),
+        ([main], b"", ""),
+        ([main].slice(1), b"no end", ""),
+        ([side], b"Caf\xe9\n", "latin1"),
+      ] {
+        let args =
+          ["-c", "i18n.commitEncoding=${if encoding == "" { "utf-8" } else { encoding }}"]
+            + ["commit-tree", tree.hex()]
+            + (for parent in parents { ["-p", parent.hex()] }).flatten()
+        let theirs = made.git(args, input=message).await?.trim()
+        let ours = write(store, New { ...new, parents, message, encoding }).await?
+        assert(ours.hex() == theirs)
+      }
+      // What they're made of has to be there, and be what it's taken for.
+      assert(write(store, New { ...new, tree: main }).await is Result::Err)
+      assert(write(store, New { ...new, parents: [tree] }).await is Result::Err)
+      assert(write(store, New { ...new, parents: [hash.zero()] }).await is Result::Err)
+      assert(write(store, New { ...new, message: b"a\0b" }).await is Result::Err)
+      made.git(["fsck", "--strict", "--no-dangling"]).await?
+    }
+  }
+}

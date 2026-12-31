@@ -1,0 +1,290 @@
+// A text's changes with some lines around them, as a patch has them.
+use lines
+use lines::{ Change }
+use root::src::text
+
+pub enum Side { Both, Old, New }
+
+pub struct Line {
+  side: Side,
+  text: bytes, // with its newline, which a text's last line may not have
+}
+
+// Some lines of the old text, from the line `old` on (the first is 1), and what they are in the new one. If
+// there are none of one, that's the number of the line before.
+pub struct Hunk {
+  old: i32,
+  old_count: i32,
+  new: i32,
+  new_count: i32,
+  heading: bytes, // the last line before it that seems to begin a function or so, or ""
+  lines: [Line],
+}
+
+pub struct Look {
+  context: i32 = 3, // how many lines to have around each change
+  between: i32 = 0, // how many more there may be between two changes that are still in the same hunk
+  whole: boolean = false, // whether to have the whole of each function that a change is in
+  lines: lines::Look = lines::Look {},
+  heading: f(bytes): Option<bytes> = usual_heading, // what a line that begins a function is shown as
+}
+
+// A line that starts with a letter, `_` or `$`, cut to 80 bytes.
+pub f usual_heading(line: bytes): Option<bytes> {
+  let starts = line.length() > 0 && {
+    let first = line[0]
+    first >= 65u8 && first <= 90u8
+      || first >= 97u8 && first <= 122u8
+      || first == 95u8
+      || first == 36u8
+  }
+  if starts {
+    let end = while i > 0 && text::is_space(line[i - 1]) |if line.length() > 80 {
+      80
+    } else {
+      line.length()
+    }| |i| i - 1
+    Option::Some(line.slice(0, end))
+  } else {
+    Option::None
+  }
+}
+
+// The texts to compare, and their lines and changes.
+pub struct Compared { old: [bytes], new: [bytes], changes: [Change] }
+
+pub f compare(old: bytes, new: bytes, look: Look = Look {}): Compared {
+  // Without any lines around, git first leaves out the end that's the same.
+  let same = if look.context == 0 && !look.whole { same_end(old, new) } else { 0 }
+  let old = lines::split(old.slice(0, old.length() - same))
+  let new = lines::split(new.slice(0, new.length() - same))
+  Compared { old, new, changes: lines::changes(old, new, look.lines) }
+}
+
+let PIECE = 1024
+
+// How much of the end is the same, in whole pieces, and then up to the first whole line.
+f same_end(old: bytes, new: bytes): i32 {
+  let (one, other) = (old.length(), new.length())
+  let shorter = if one < other { one } else { other }
+  let same = while same + PIECE <= shorter
+    && old.slice(one - same - PIECE, one - same)
+      == new.slice(other - same - PIECE, other - same) |0i32| |same| same + PIECE
+  let start = one - same
+  let line = while i < one && (i == start || old[i - 1] != text::NEWLINE) |start| |i| i + 1
+  one - line
+}
+
+pub f hunks(old: bytes, new: bytes, look: Look = Look {}): [Hunk] =
+  hunks_of(compare(old, new, look), look)
+
+pub f hunks_of(compared: Compared, look: Look): [Hunk] {
+  let { old, new, changes } = compared
+  let none: [Hunk] = []
+  let start = { at: 0i32, hunks: none, searched: -1i32, heading: b"" }
+  (while s.at < changes.length() |start| |s| {
+    let part = next_part(changes, s.at, look)
+    if part.first < 0 {
+      { ...s, at: changes.length() }
+    } else {
+      let { first, last, from, to } = reach(compared, part, look)
+      let (one, other) = (changes[first], changes[last])
+      let new_from = one.new - (one.old - from)
+      let new_from = if new_from > 0 { new_from } else { 0 }
+      let new_to = other.new + other.added + (to - other.old - other.gone)
+      let new_to = if new_to < new.length() { new_to } else { new.length() }
+      let heading = heading_at(old, from - 1, s.searched, s.heading, look)
+      let hunk = Hunk {
+        old: if to > from { from + 1 } else { from },
+        old_count: to - from,
+        new: if new_to > new_from { new_from + 1 } else { new_from },
+        new_count: new_to - new_from,
+        heading,
+        lines: lines_of(compared, first, last, new_from, new_to),
+      }
+      { at: last + 1, hunks: s.hunks.push(hunk), searched: from - 1, heading }
+    }
+  }).hunks
+}
+
+// The last heading in the lines from `at` back to just after `end`, or else `otherwise`.
+f heading_at(lines: [bytes], at: i32, end: i32, otherwise: bytes, look: Look): bytes {
+  let start: Option<bytes> = Option::None
+  let found = (while s.at > end && s.at >= 0 && s.found is Option::None |{ at, found: start }| |s|
+    { at: s.at - 1, found: (look.heading)(lines[s.at]) }).found
+  match found { Option::Some(heading) => heading, Option::None => otherwise }
+}
+
+// The changes for the next hunk: from `first` to `last`. It's -1 if there are no more.
+struct Part { first: i32, last: i32 }
+
+// Those with few enough lines between them go together. Minor ones are only shown if they're among others.
+f next_part(changes: [Change], at: i32, look: Look): Part {
+  let end_of = f(change: Change) = change.old + change.gone
+  let count = changes.length()
+  let first = (while s.i < count && changes[s.i].is_minor |{ i: at, first: at }| |s| {
+    let next = s.i + 1
+    let is_far = next == count || changes[next].old - end_of(changes[s.i]) >= look.context
+    { i: next, first: if is_far { next } else { s.first } }
+  }).first
+  if first >= count {
+    Part { first: -1, last: -1 }
+  } else {
+    let most = 2 * look.context + look.between
+    let last = (while !s.is_done |{
+      i: first + 1,
+      last: first,
+      minor: 0i32,
+      is_done: first + 1 >= count,
+    }| |s| {
+      let change = changes[s.i]
+      let distance = change.old - end_of(changes[s.i - 1])
+      let next = { ...s, i: s.i + 1, is_done: s.i + 1 >= count }
+      let is_near = distance < look.context
+      if distance > most {
+        { ...s, is_done: true }
+      } else if is_near && (!change.is_minor || s.last == s.i - 1) {
+        { ...next, last: s.i, minor: 0 }
+      } else if is_near {
+        { ...next, minor: s.minor + change.added }
+      } else if s.last != s.i - 1 && change.old + s.minor - end_of(changes[s.last]) > most {
+        { ...s, is_done: true }
+      } else if !change.is_minor {
+        { ...next, last: s.i, minor: 0 }
+      } else {
+        { ...next, minor: s.minor + change.added }
+      }
+    }).last
+    Part { first, last }
+  }
+}
+
+// A hunk's changes, and its lines of the old text: from `from` up to `to`.
+struct Reach { first: i32, last: i32, from: i32, to: i32 }
+
+f reach(compared: Compared, part: Part, look: Look): Reach {
+  let { old, new, changes } = compared
+  let (one, other) = (changes[part.first], changes[part.last])
+  let from = if one.old > look.context { one.old - look.context } else { 0 }
+  let left = [
+    look.context,
+    old.length() - other.old - other.gone,
+    new.length() - other.new - other.added,
+  ].sort()[0]
+  Reach { first: part.first, last: part.last, from, to: other.old + other.gone + left }
+}
+
+f lines_of(compared: Compared, first: i32, last: i32, from: i32, to: i32): [Line] {
+  let { old, new, changes } = compared
+  let none: [Line] = []
+  let add = f(all: [Line], side: Side, lines: [bytes], from: i32, to: i32) =
+    for i in from..to |all| |all| all.push(Line { side, text: lines[i] })
+  let done = for change in changes.slice(first, last + 1) |{ at: from, all: none }| |s| {
+    let kept = add(s.all, Side::Both, new, s.at, change.new)
+    let gone = add(kept, Side::Old, old, change.old, change.old + change.gone)
+    let end = change.new + change.added
+    { at: end, all: add(gone, Side::New, new, change.new, end) }
+  }
+  add(done.all, Side::Both, new, done.at, to)
+}
+
+let NO_NEWLINE = b"\n\\ No newline at end of file\n"
+
+// The hunks as text, as `git diff` has them after the names of the files.
+pub f text_of(hunks: [Hunk]): bytes = for hunk in hunks |b""| |all| {
+  let start = all + header(hunk) + b"\n"
+  for line in hunk.lines |start| |all| {
+    let sign = match line.side { Side::Both => b" ", Side::Old => b"-", Side::New => b"+" }
+    all + sign + line.text + (if line.text.ends_with(b"\n") { b"" } else { NO_NEWLINE })
+  }
+}
+
+pub f header(hunk: Hunk): bytes {
+  let part = f(start: i32, count: i32) = if count == 1 { "${start}" } else { "${start},${count}" }
+  let heading = if hunk.heading.length() > 0 { b" " + hunk.heading } else { b"" }
+  "@@ -${part(hunk.old, hunk.old_count)} +${part(hunk.new, hunk.new_count)} @@".to_bytes() + heading
+}
+
+use root::src::fixture
+use root::src::fixture::{ Dice }
+use root::src::oid::{ Hash }
+
+let WORDS = [
+  "f one {",
+  "f two {",
+  "  let a = 1",
+  "  let b = 2",
+  "  if a {",
+  "    a",
+  "  }",
+  "}",
+  "}",
+  "",
+  "",
+  "\tb  ",
+  "word",
+]
+
+// A text of some of these lines, and another made from it: some lines gone, some new, and some with other spaces.
+f texts(dice: Dice): { old: string, new: string, dice: Dice } {
+  let (count, dice) = dice.throw(60)
+  let start = { old: "", new: "", dice }
+  let all = for _ in 0..count |start| |s| {
+    let (which, dice) = s.dice.throw(WORDS.length())
+    let (kind, dice) = dice.throw(12)
+    let (other, dice) = dice.throw(WORDS.length())
+    let line = WORDS[which] + "\n"
+    let new =
+      if kind == 0 { "" }
+      else if kind == 1 { line + WORDS[other] + "\n" }
+      else if kind == 2 { " " + line }
+      else { line }
+    { old: s.old + line, new: s.new + new, dice }
+  }
+  let (end, dice) = all.dice.throw(4)
+  let without = f(text: string) = if text == "" { "" } else { text.slice(0, text.length() - 1) }
+  {
+    old: if end == 0 { without(all.old) } else { all.old },
+    new: if end == 1 { without(all.new) } else { all.new },
+    dice,
+  }
+}
+
+test "makes the patches git does" {
+  with let made = fixture::empty(Hash::Sha1).await? {
+    let options = [
+      ([], Look {}),
+      (["-U0"], Look { context: 0 }),
+      (["-U1", "--inter-hunk-context=2"], Look { context: 1, between: 2 }),
+      (["-w"], Look { lines: lines::Look { spaces: lines::Spaces::None } }),
+      (["--ignore-blank-lines"], Look { lines: lines::Look { minor: true } }),
+      (
+        ["--minimal", "--no-indent-heuristic"],
+        Look {
+          lines: lines::Look { is_least: true, by_indent: false },
+        },
+      ),
+    ]
+    for i in 0..60 |Dice { seed: 7 }| |dice| {
+      let pair = texts(dice)
+      file::write(made.path + "/old", pair.old).await?
+      file::write(made.path + "/new", pair.new).await?
+      let (flags, look) = options[i % options.length()]
+      // (It ends with 1 if they're different.)
+      let out = os::run(
+        "git",
+        ["diff", "--no-index", "--no-color"] + flags + ["old", "new"],
+        cwd=made.path,
+        env=fixture::ALWAYS,
+      ).await?.stdout
+      let start = out.index_of(b"\n@@ ")
+      let expected = if start < 0 { b"" } else { out.slice(start + 1) }
+      let ours = text_of(hunks(pair.old.to_bytes(), pair.new.to_bytes(), look))
+      assert(ours.to_text_lossy() == expected.to_text_lossy(), "${i} ${flags.join(" ")}")
+      pair.dice
+    }
+  }
+}
+
+use file
+use os

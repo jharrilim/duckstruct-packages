@@ -1,0 +1,805 @@
+use flags::{ FlagError, Flags, Parsed }
+use git::config::{ Config }
+use git::config::edit
+use git::config::edit::{ Change }
+use git::error::{ GitError }
+use git::object::{ Kind }
+use git::oid::{ Oid }
+use git::refspec::{ Refspec }
+use git::remote
+use git::remote::{ Looked, Standing, Tags }
+use git::remote::known
+use git::remote::known::{ New }
+use git::repository::{ Repo }
+use git::revision
+use git::walk
+use os
+use regex::{ Regex }
+use root::src::args::{ Usage }
+use root::src::ask
+use root::src::commands::fetch
+use root::src::out
+use root::src::out::{ Out }
+use root::src::setup::{ Setup }
+
+let HELP = "dgit remote - Shows and changes what the settings say of other repositories.
+
+Usage: dgit remote [-v]                                        All of them, with -v where they are, too
+       dgit remote [-v] show [-n] <name>...                    What one has, and what goes where
+       dgit remote add [<flags>] <name> <address>
+       dgit remote rename <old> <new>
+       dgit remote remove <name>
+       dgit remote get-url [--push] [--all] <name>
+       dgit remote set-url [--push] <name> <new> [<old>]
+       dgit remote set-url [--push] --add <name> <address>
+       dgit remote set-url [--push] --delete <name> <address>
+       dgit remote set-branches [--add] <name> <branch>...     What to fetch from it
+       dgit remote set-head <name> (-a | -d | <branch>)        What its name alone stands for
+       dgit remote prune [-n] <name>...                        Remove our refs for those it doesn't have any more
+       dgit remote [-v] update [-p] [<name>...]                Fetch from all of them, or from these"
+
+pub f run(
+  setup: Setup,
+  args: [string],
+): Task<Result<i32, GitError | FlagError | ProcessError | Usage>> {
+  let (status, out) = done(setup, args).await?
+  out.flush()?
+  status
+}
+
+f bad<T>(why: string): Result<T, GitError> = Result::Err(GitError::Invalid { why })
+
+pub f done(
+  setup: Setup,
+  args: [string],
+  out: Out = out::NOTHING,
+): Task<Result<(i32, Out), GitError | FlagError | ProcessError | Usage>> {
+  let flags = args.take_while(f(arg) = arg == "-v" || arg == "--verbose")
+  let args = args.slice(flags.length())
+  let verbose = flags.length() > 0
+  let first = if args.length() == 0 { "" } else { args[0] }
+  let rest = args.slice(if args.length() == 0 { 0 } else { 1 })
+  match first {
+    "-h" | "--help" => (0, out.line(HELP)?),
+    "" => list(setup.open().await?, verbose, out)?,
+    "show" => show(setup, rest, verbose, out).await?,
+    "add" => add(setup, rest, out).await?,
+    "rename" => rename(setup, rest, out).await?,
+    "remove" | "rm" => remove(setup, rest, out).await?,
+    "get-url" => get_url(setup, rest, out).await?,
+    "set-url" => set_url(setup, rest, out).await?,
+    "set-branches" => set_branches(setup, rest, out).await?,
+    "set-head" => set_head(setup, rest, out).await?,
+    "prune" => prune(setup, rest, out).await?,
+    "update" => update(setup, rest, verbose, out).await?,
+    _ => Result::Err(Usage {
+      why: if first.starts_with("-") {
+        "unknown option: ${first}"
+      } else {
+        "`${first}` isn't something `dgit remote` does. See `dgit remote --help`."
+      },
+    })?,
+  }
+}
+
+// It couldn't be done: git has its own status for each of these.
+f failed(why: string, status: i32, out: Out): (i32, Out) {
+  os::eprint("error: ${why}")
+  (status, out)
+}
+
+f unknown(name: string, out: Out): (i32, Out) = failed("No such remote '${name}'", 2, out)
+
+// What it's given besides flags has to be as many as `least`, and no more than `most`.
+f named(given: Parsed, least: i32, most: i32, what: string): Result<[string], Usage> {
+  let all = given.rest()
+  if all.length() < least || all.length() > most {
+    Result::Err(Usage { why: "it takes ${what}" })?
+  }
+  all
+}
+
+let MANY = 1000000
+
+f list(repo: Repo, verbose: boolean, out: Out): Result<(i32, Out), ProcessError> {
+  let names = remote::names(repo.config).sort_by(f(name) = name)
+  let done = for name in names |out| |out| if verbose {
+    let all = known::addresses(repo.config, name)
+    let first = if all.fetch.length() == 0 {
+      "${name}\t"
+    } else {
+      "${name}\t${all.fetch[0]} (fetch)"
+    }
+    for one in all.push |out.line(first)?| |out| out.line("${name}\t${one} (push)")?
+  } else {
+    out.line(name)?
+  }
+  (0, done)
+}
+
+f add(
+  setup: Setup,
+  args: [string],
+  out: Out,
+): Task<Result<(i32, Out), GitError | FlagError | ProcessError | Usage>> {
+  // (`--mirror` alone is for both ways, and takes nothing after it.)
+  let given = Flags::new("dgit remote add", "Gives another repository a name in the settings.")
+    .switch("fetch", "f", "Fetch from it right away")
+    .switch("tags", "", "Fetch all its tags, always")
+    .switch("no-tags", "", "Fetch none, not even those of what's fetched")
+    .many("track", "t", "A branch to fetch, instead of all of them")
+    .option("master", "m", "", "The branch that its name alone stands for")
+    .optional(
+      "mirror",
+      "",
+      "",
+      "both",
+      "Have its refs here as they're called there: `fetch` or `push`",
+    )
+    .positional("name", "What to call it")
+    .positional("address", "Where it is")
+    .parse(args)?
+  let names = named(given, 2, 2, "a name and an address")?
+  let (name, mirror) = (names[0], given.get("mirror"))
+  let repo = setup.open().await?
+  if !["", "both", "fetch", "push"].contains(mirror) {
+    Result::Err(Usage { why: "unknown mirror argument: ${mirror}" })?
+  }
+  if mirror == "both" {
+    os::eprint("warning: --mirror is dangerous and deprecated; please\n\t use --mirror=fetch or --mirror=push instead")
+  }
+  let branches = given.all("track")
+  if mirror != "" && given.get("master") != "" {
+    bad("specifying a master branch makes no sense with --mirror")?
+  }
+  if mirror == "push" && branches.length() > 0 {
+    bad("specifying branches to track makes sense only with fetch mirrors")?
+  }
+  if known::is_there(repo.config, name) {
+    failed("remote ${name} already exists.", 3, out)
+  } else {
+    let tags = for arg in args |Tags::Follow| |tags| match arg {
+      "--tags" => Tags::All,
+      "--no-tags" => Tags::None,
+      _ => tags,
+    }
+    known::add(repo, New {
+      name,
+      address: names[1],
+      branches,
+      tags,
+      takes: mirror == "both" || mirror == "fetch",
+      gives: mirror == "both" || mirror == "push",
+    }).await?
+    let out = if given.on("fetch") { now(out.line("Updating ${name}")?)? } else { out }
+    let status = if given.on("fetch") {
+      fetched(setup, [name], "Could not fetch ${name}").await
+    } else {
+      0
+    }
+    if status == 0 && given.get("master") != "" {
+      let branch = given.get("master")
+      if !known::set_head(repo, name, branch, why="remote add", may_wait=true).await? {
+        bad("Could not setup master '${branch}'")?
+      }
+    }
+    (status, out)
+  }
+}
+
+// Written before what comes next is.
+f now(out: Out): Result<Out, ProcessError> = if out.is_kept { out } else { out.flush()? }
+
+// Fetches as `dgit fetch` does with `args`. If it can't, it says so, and gives another status.
+f fetched(setup: Setup, args: [string], why: string): Task<i32> {
+  let wrong = match fetch::run(setup, args).await {
+    Result::Ok(status) => if status == 0 { "" } else { "error: ${why}" },
+    Result::Err(error) => "fatal: ${error.message()}\nerror: ${why}",
+  }
+  if wrong != "" { os::eprint(wrong) }
+  if wrong == "" { 0 } else { 1 }
+}
+
+f rename(
+  setup: Setup,
+  args: [string],
+  out: Out,
+): Task<Result<(i32, Out), GitError | FlagError | ProcessError | Usage>> {
+  let given = Flags::new("dgit remote rename", "Calls one something else, with its refs.")
+    .switch("progress", "", "Say how far it is. (It never does, so far)")
+    .switch("no-progress", "", "Don't")
+    .positional("old", "What it's called")
+    .positional("new", "What to call it")
+    .parse(args)?
+  let names = named(given, 2, 2, "the old name and the new one")?
+  let (old, new) = (names[0], names[1])
+  let repo = setup.open().await?
+  if !known::is_there(repo.config, old) {
+    failed("No such remote: '${old}'", 2, out)
+  } else if known::is_there(repo.config, new) {
+    failed("remote ${new} already exists.", 3, out)
+  } else {
+    for spec in known::rename(repo, old, new).await? {
+      os::eprint("warning: Not updating non-default fetch refspec\n\t${spec}\n\tPlease update the configuration manually if necessary.")
+    }
+    (0, out)
+  }
+}
+
+f remove(
+  setup: Setup,
+  args: [string],
+  out: Out,
+): Task<Result<(i32, Out), GitError | FlagError | ProcessError | Usage>> {
+  let given = Flags::new("dgit remote remove", "Takes one out of the settings, with its refs.")
+    .positional("name", "What it's called")
+    .parse(args)?
+  let name = named(given, 1, 1, "one name")?[0]
+  let repo = setup.open().await?
+  if !known::is_there(repo.config, name) {
+    failed("No such remote: '${name}'", 2, out)
+  } else {
+    let left = known::remove(repo, name).await?
+    if left.length() == 1 {
+      os::eprint("Note: A branch outside the refs/remotes/ hierarchy was not removed;\nto delete it, use:")
+    }
+    if left.length() > 1 {
+      os::eprint("Note: Some branches outside the refs/remotes/ hierarchy were not removed;\nto delete them, use:")
+    }
+    for branch in left { os::eprint("  git branch -d ${branch}") }
+    (0, out)
+  }
+}
+
+f get_url(
+  setup: Setup,
+  args: [string],
+  out: Out,
+): Task<Result<(i32, Out), GitError | FlagError | ProcessError | Usage>> {
+  let given = Flags::new("dgit remote get-url", "Says where one is.")
+    .switch("push", "", "Where to push to")
+    .switch("all", "", "All its addresses, not only the first")
+    .positional("name", "What it's called")
+    .parse(args)?
+  let name = named(given, 1, 1, "one name")?[0]
+  let repo = setup.open().await?
+  if !known::is_there(repo.config, name) {
+    unknown(name, out)
+  } else {
+    let all = known::addresses(repo.config, name)
+    let own = if given.on("push") { all.push } else { all.fetch }
+    let own = if own.length() == 0 { [name] } else { own }
+    let shown = if given.on("all") { own } else { own.slice(0, 1) }
+    (0, for one in shown |out| |out| out.line(one)?)
+  }
+}
+
+f set_url(
+  setup: Setup,
+  args: [string],
+  out: Out,
+): Task<Result<(i32, Out), GitError | FlagError | ProcessError | Usage>> {
+  let given = Flags::new("dgit remote set-url", "Says where one is from now on.")
+    .switch("push", "", "Where to push to")
+    .switch("add", "", "Add another address")
+    .switch("delete", "", "Take out those that match")
+    .positional("name", "What it's called")
+    .positional("address", "The new address, or a pattern for those to take out")
+    .positional("old", "A pattern for the one that it's in place of")
+    .parse(args)?
+  let (adds, deletes) = (given.on("add"), given.on("delete"))
+  if adds && deletes { bad("--add --delete doesn't make sense")? }
+  let most = if adds || deletes { 2 } else { 3 }
+  let words = named(given, 2, most, "a name and an address")?
+  let (name, pushes) = (words[0], given.on("push"))
+  let repo = setup.open().await?
+  let key = "remote.${name}.${if pushes { "pushurl" } else { "url" }}"
+  let pattern = if deletes { words[1] } else if words.length() == 3 { words[2] } else { "" }
+  if !known::is_there(repo.config, name) {
+    unknown(name, out)
+  } else {
+    let regex = compiled(pattern)?
+    let matches = f(address: string): boolean = match regex {
+      Option::Some(regex) => regex.is_match(address),
+      Option::None => true,
+    }
+    let own = repo.config.values(key)
+    if pattern != "" && !deletes && !own.any(matches) { bad("No such URL found: ${pattern}")? }
+    if deletes && !pushes && own.length() > 0 && own.all(matches) {
+      bad("Will not delete all non-push URLs")?
+    }
+    let change =
+      if adds { Change::Add(words[1]) }
+      else if deletes { Change::UnsetAll }
+      else { Change::Set(words[1]) }
+    match known::readdress(repo, name, change, pushes=pushes, matches=matches).await? {
+      edit::Outcome::Done => (0, out),
+      edit::Outcome::None => bad("could not unset '${key}'")?,
+      edit::Outcome::Several =>
+        bad("could not set '${key}' to '${words[1]}', as it has several values")?,
+    }
+  }
+}
+
+f compiled(pattern: string): Result<Option<Regex>, GitError> = if pattern == "" {
+  Option::None
+} else {
+  match Regex::compile(pattern) {
+    Result::Ok(regex) => Option::Some(regex),
+    Result::Err(_) => bad("Invalid old URL pattern: ${pattern}")?,
+  }
+}
+
+f set_branches(
+  setup: Setup,
+  args: [string],
+  out: Out,
+): Task<Result<(i32, Out), GitError | FlagError | ProcessError | Usage>> {
+  let given = Flags::new("dgit remote set-branches", "Says which branches to fetch from one.")
+    .switch("add", "", "These as well as the others")
+    .positional("name", "What it's called")
+    .positional("branch", "A branch, or a pattern such as `topic/*`")
+    .parse(args)?
+  let all = given.rest()
+  if all.length() == 0 { Result::Err(Usage { why: "no remote specified" })? }
+  let repo = setup.open().await?
+  if !known::is_there(repo.config, all[0]) {
+    unknown(all[0], out)
+  } else {
+    known::set_branches(repo, all[0], all.slice(1), adds=given.on("add")).await?
+    (0, out)
+  }
+}
+
+f set_head(
+  setup: Setup,
+  args: [string],
+  out: Out,
+): Task<Result<(i32, Out), GitError | FlagError | ProcessError | Usage>> {
+  let given = Flags::new("dgit remote set-head", "Says which branch one's name alone stands for.")
+    .switch("auto", "a", "The one that's checked out there, which it's asked")
+    .switch("delete", "d", "None")
+    .positional("name", "What it's called")
+    .positional("branch", "The branch, as it's called there")
+    .parse(args)?
+  let words = named(given, 1, 2, "a name, and a branch, `--auto` or `--delete`")?
+  let how = [given.on("auto"), given.on("delete"), words.length() == 2]
+  if how.count(f(on) = on) != 1 {
+    Result::Err(Usage { why: "it takes a name, and a branch, `--auto` or `--delete`" })?
+  }
+  let name = words[0]
+  let repo = setup.open().await?
+  if given.on("delete") {
+    known::unset_head(repo, name).await?
+    (0, out)
+  } else if given.on("auto") {
+    let looked = remote::look(repo, remote::find(repo.config, name), ask::at_terminal).await?
+    let ref = f(branch: string) = "refs/remotes/${name}/${branch}"
+    match looked.heads.length() {
+      0 => failed("Cannot determine remote HEAD", 1, out),
+      1 => {
+        let branch = looked.heads[0]
+        if known::set_head(repo, name, branch).await? {
+          (0, out.line("${name}/HEAD set to ${branch}")?)
+        } else {
+          failed("Not a valid ref: ${ref(branch)}", 1, out)
+        }
+      },
+      _ => {
+        let lines = for branch in looked.heads { "\n  git remote set-head ${name} ${branch}" }
+        failed(
+          "Multiple remote HEAD branches. Please choose one explicitly with:${lines.join("")}",
+          1,
+          out,
+        )
+      },
+    }
+  } else if known::set_head(repo, name, words[1]).await? {
+    (0, out)
+  } else {
+    failed("Not a valid ref: refs/remotes/${name}/${words[1]}", 1, out)
+  }
+}
+
+f prune(
+  setup: Setup,
+  args: [string],
+  out: Out,
+): Task<Result<(i32, Out), GitError | FlagError | ProcessError | Usage>> {
+  let given =
+    Flags::new("dgit remote prune", "Removes our refs for those it doesn't have any more.")
+      .switch("dry-run", "n", "Only say which")
+      .positional("name", "What it's called")
+      .parse(args)?
+  let names = named(given, 1, MANY, "at least one name")?
+  let repo = setup.open().await?
+  let tries = given.on("dry-run")
+  let done = for name in names |out| |out| {
+    let one = remote::find(repo.config, name)
+    let gone = remote::prune(repo, one, tries, ask::at_terminal).await?
+    let what = if tries { "[would prune]" } else { "[pruned]" }
+    let how = if tries { "will become" } else { "has become" }
+    let out = if gone.gone.length() > 0 {
+      out.line("Pruning ${name}\nURL: ${first_of(known::addresses(repo.config, name).fetch, name)}")?
+    } else {
+      out
+    }
+    let out = for ref in gone.gone |out| |out| out.line(" * ${what} ${short_ref(ref.ours)}")?
+    for ref in gone.dangling |out| |out| out.line(" ${ref} ${how} dangling!")?
+  }
+  (0, done)
+}
+
+f first_of(all: [string], otherwise: string): string =
+  if all.length() == 0 { otherwise } else { all[0] }
+
+f short_ref(name: string): string =
+  name.replace_first("refs/remotes/", "").replace_first("refs/heads/", "")
+
+// `dgit fetch`, for all of them, or for those named: a name can also stand for several, with `remotes.<name>`.
+f update(
+  setup: Setup,
+  args: [string],
+  verbose: boolean,
+  out: Out,
+): Task<Result<(i32, Out), GitError | FlagError | ProcessError | Usage>> {
+  let given = Flags::new("dgit remote update", "Fetches from all of them, or from those named.")
+    .switch("prune", "p", "Remove our refs for those they don't have any more")
+    .positional("name", "What it's called, or a name for several, as in `remotes.<name>`")
+    .parse(args)?
+  let repo = setup.open().await?
+  let words = f(name: string): [string] =
+    (for value in repo.config.values("remotes.${name}") { value.split(" ") })
+      .flatten()
+      .flat_map(f(word) = if word == "" { [] } else { [word] })
+  let usual = for name in remote::names(repo.config) where !repo.config.is_on(
+    "remote.${name}.skipdefaultupdate",
+    repo.config.is_on("remote.${name}.skipfetchall", false),
+  ) {
+    name
+  }
+  let asked = given.rest()
+  let asked = if asked.length() == 0 && words("default").length() > 0 { ["default"] } else { asked }
+  let groups = for name in asked {
+    if words(name).length() > 0 { words(name) }
+    else if known::is_there(repo.config, name) { [name] }
+    else if name == "default" { usual }
+    else { [] }
+  }
+  match groups.position(f(names) = names.length() == 0) {
+    Option::Some(at) => if asked[at] != "default" {
+      Result::Err(GitError::Invalid { why: "no such remote or remote group: ${asked[at]}" })?
+    },
+    Option::None => {},
+  }
+  let names = if asked.length() == 0 { usual } else { groups.flatten().distinct() }
+  let flags =
+    (if given.on("prune") { ["--prune"] } else { [] }) + (if verbose { ["--verbose"] } else { [] })
+  let begun = { status: 0i32, out }
+  let ended = for (i, name) in names.enumerate() |begun| |s| {
+    let is_alone = names.length() == 1 && asked.length() == 0
+    let out = if is_alone { s.out } else { now(s.out.line("Fetching ${name}")?)? }
+    let more = if i > 0 { ["--append"] } else { [] }
+    let status = fetched(setup, flags + more + [name], "could not fetch ${name}").await
+    { status: if status == 0 { s.status } else { 1i32 }, out }
+  }
+  (ended.status, ended.out)
+}
+
+f show(
+  setup: Setup,
+  args: [string],
+  verbose: boolean,
+  out: Out,
+): Task<Result<(i32, Out), GitError | FlagError | ProcessError | Usage>> {
+  let given = Flags::new("dgit remote show", "Says what one has, and what goes where.")
+    .switch("no-query", "n", "Don't ask it anything, and say only what's known here")
+    .positional("name", "What it's called")
+    .parse(args)?
+  let repo = setup.open().await?
+  if given.rest().length() == 0 {
+    list(repo, verbose, out)?
+  } else {
+    let done = for name in given.rest() |out| |out|
+      described(repo, name, !given.on("no-query"), out).await?
+    (0, done)
+  }
+}
+
+f described(
+  repo: Repo,
+  name: string,
+  asks: boolean,
+  out: Out,
+): Task<Result<Out, GitError | ProcessError>> {
+  let all = known::addresses(repo.config, name)
+  let one = remote::find(repo.config, name)
+  let nothing: Option<Looked> = Option::None
+  let looked = if asks {
+    Option::Some(remote::look(repo, one, ask::at_terminal).await?)
+  } else {
+    nothing
+  }
+  let push = if all.push.length() == 0 { [name] } else { all.push }
+  let out = out.line("* remote ${name}\n  Fetch URL: ${first_of(all.fetch, name)}")?
+  let out = for address in push |out| |out| out.line("  Push  URL: ${address}")?
+  let heads = match looked {
+    Option::None => "  HEAD branch: (not queried)",
+    Option::Some(looked) => match looked.heads.length() {
+      0 => "  HEAD branch: (unknown)",
+      1 => "  HEAD branch: ${looked.heads[0]}",
+      _ =>
+        "  HEAD branch (remote HEAD is ambiguous, may be one of the following):\n    "
+          + looked.heads.join("\n    "),
+    },
+  }
+  let branches = match looked {
+    Option::Some(looked) => {
+      let width = widest(for (branch, _) in looked.branches { branch })
+      for (branch, standing) in looked.branches {
+        let how = match standing {
+          Standing::New => "new (next fetch will store in remotes/${name})",
+          Standing::Tracked => "tracked",
+          Standing::Skipped => "skipped",
+          Standing::Gone => "stale (use 'git remote prune' to remove)",
+        }
+        "${branch.pad_end(width)} ${how}"
+      }
+    },
+    Option::None => tracked(repo, one.specs).await?,
+  }
+  let queried = if asks { "" } else { " (status not queried)" }
+  let out = out.line(heads)?
+  let out = titled(out, "Remote branch", "es", ":${queried}", branches)?
+  let pulls = pulls(repo.config, name)?
+  let out = titled(out, "Local branch", "es", " configured for 'git pull':", pulls)?
+  pushes(repo, name, looked, out).await?
+}
+
+f widest(all: [string]): i32 =
+  for one in all |0i32| |most| if one.length() > most { one.length() } else { most }
+
+// `lines` under a title, which ends with `many` if there's more than one, and then with `rest`.
+f titled(
+  out: Out,
+  title: string,
+  many: string,
+  rest: string,
+  lines: [string],
+): Result<Out, ProcessError> = if lines.length() == 0 {
+  out
+} else {
+  let first = out.line("  ${title}${if lines.length() > 1 { many } else { "" }}${rest}")?
+  for line in lines |first| |out| out.line("    ${line}")?
+}
+
+// The branches there that we have refs for.
+f tracked(repo: Repo, specs: [Refspec]): Task<Result<[string], GitError>> {
+  let names = (for one in repo.refs.list().await?.refs where one.leads_to == "" {
+    for spec in specs {
+      match spec.back(one.name) {
+        Option::Some(name) => name.replace_first("refs/heads/", ""),
+        Option::None => "",
+      }
+    }
+  }).flatten()
+  (for name in names where name != "" { name }).distinct().sort_by(f(name) = name)
+}
+
+// What `git pull` does with each branch that follows one of the remote's.
+f pulls(config: Config, name: string): Result<[string], GitError> {
+  let all = config.section("branch")
+  let own = for one in all where one.name.ends_with(".remote") {
+    one.name.slice(0, one.name.length() - 7)
+  }
+  let found = for branch in own
+    .distinct()
+    .sort_by(f(name) = name) where config.get("branch.${branch}.remote") == Option::Some(name) {
+    let merges = for theirs in config.values("branch.${branch}.merge") {
+      theirs.replace_first("refs/heads/", "")
+    }
+    let how = match config.get("branch.${branch}.rebase") {
+      Option::Some(value) => match value {
+        "interactive" | "i" => "rebases interactively",
+        "merges" | "m" => "rebases interactively (with merges)",
+        _ => if config.is_on("branch.${branch}.rebase", false) { "rebases" } else { "" },
+      },
+      Option::None => "",
+    }
+    if how != "" && merges.length() > 1 {
+      bad("invalid branch.${branch}.merge; cannot rebase onto > 1 branch")?
+    }
+    { branch, merges, how }
+  }
+  let found = for one in found where one.merges.length() > 0 { one }
+  let width = widest(for one in found { one.branch })
+  let gap = if found.any(f(one) = one.how != "") { " " } else { "" }
+  for { branch, merges, how } in found {
+    let start = branch.pad_end(width) + " "
+    if how != "" {
+      "${start}${how} onto remote ${merges[0]}"
+    } else {
+      let next = "\n    ${" ".repeat(width + 1)}${gap}   and with remote "
+      "${start}${gap}merges with remote ${merges.join(next)}"
+    }
+  }
+}
+
+// What `git push` would do with what's here.
+f pushes(
+  repo: Repo,
+  name: string,
+  looked: Option<Looked>,
+  out: Out,
+): Task<Result<Out, GitError | ProcessError>> {
+  let title = " configured for 'git push'"
+  let specs = for text in repo.config.values("remote.${name}.push") { Refspec::parse(text) }
+  let is_matching = f(spec: Refspec) = spec.from == "" && spec.to == ""
+  let how = f(spec: Refspec) = if spec.force { "forces" } else { "pushes" }
+  if repo.config.is_on("remote.${name}.mirror", false) {
+    out.line("  Local refs will be mirrored by 'git push'")?
+  } else {
+    match looked {
+      Option::Some(looked) where specs.all(is_matching) => {
+        let forced = specs.any(f(spec) = spec.force)
+        let found = for theirs in looked.listing.refs where theirs.name.starts_with("refs/heads/") {
+          match repo.refs.resolve(theirs.name).await? {
+            Option::Some(own) => [
+              (theirs.name.slice(11), standing(repo, own.id, theirs.id).await?),
+            ],
+            Option::None => [],
+          }
+        }
+        let found = found.flatten()
+        let width = widest(for (branch, _) in found { branch })
+        let lines = for (branch, state) in found {
+          let own = branch.pad_end(width)
+          "${own} ${if forced { "forces" } else { "pushes" }} to ${own} (${state})"
+        }
+        titled(out, "Local ref", "s", "${title}:", lines)?
+      },
+      _ => {
+        let specs = if specs.length() == 0 { [Refspec::parse(":")] } else { specs }
+        let all = for spec in specs {
+          let from = if spec.from == "@" { "HEAD" } else { spec.from }
+          let to = if spec.to == "" { from } else { spec.to }
+          let (from, to) =
+            if is_matching(spec) { ("(matching)", "(matching)") }
+            else if from == "" { ("(delete)", to) }
+            else { (from, to) }
+          { from, to, how: how(spec) }
+        }
+        let width = widest(for one in all { one.from })
+        let lines = for one in all.sort_by(f(one) = one.from) {
+          "${one.from.pad_end(width)} ${one.how} to ${one.to}"
+        }
+        titled(out, "Local ref", "s", "${title} (status not queried):", lines)?
+      },
+    }
+  }
+}
+
+// How our commit `own` is to `theirs`, for a push.
+f standing(repo: Repo, own: Oid, theirs: Oid): Task<Result<string, GitError>> = if own == theirs {
+  "up to date"
+} else if !repo.store.has(theirs).await? {
+  "local out of date"
+} else {
+  match revision::peel(repo.store, theirs, Option::Some(Kind::Commit)).await? {
+    Option::Some(commit) => if walk::is_ancestor(revision::source_of(repo), commit, own).await? {
+      "fast-forwardable"
+    } else {
+      "local out of date"
+    },
+    Option::None => "local out of date",
+  }
+}
+
+use git::fixture
+use git::fixture::{ Fixture }
+use git::oid::{ Hash }
+use git::remote::served
+use git::remote::served::{ Manner, Served }
+use root::src::compared
+
+// Runs `lines` here and with git, one after another. `URL` is `address`.
+f all_same(ours: Fixture, theirs: Fixture, address: string, lines: [string]) {
+  let commands = for line in lines { ["remote"] + line.replace("URL", address).split(" ") }
+  let run = f(args: [string]) = done(compared::as_git(ours), args.slice(1), out::KEPT).await?
+  compared::same(ours, theirs, commands, run).await?
+}
+
+test "changes the settings as git does, and the refs with them" {
+  for hash in [Hash::Sha1, Hash::Sha256] {
+    with let ours = fixture::branched(hash).await? {
+      with let theirs = fixture::branched(hash).await? {
+        all_same(ours, theirs, "", [
+          "show",
+          "show -n origin nope",
+          "add up ../up",
+          "add up ../other",
+          "add x..y ../x",
+          "add --no-tags -t main -t topic/* -m main two https://a@example.com/x",
+          "add --mirror=fetch mirror ../m",
+          "add --mirror=push --tags out ../out",
+          "add --mirror=push -t main other ../x",
+          "-v",
+          "set-url --add up ../more",
+          "set-url --push up ../pushed",
+          "set-url up ../new more$",
+          "set-url up ../new nothing",
+          "set-url --delete up new$",
+          "set-url --delete up .",
+          "set-url nope x",
+          "get-url up",
+          "get-url --push --all up",
+          "get-url out",
+          "get-url nope",
+          "-v show",
+          "set-branches two main dev",
+          "set-branches --add two side",
+          "set-branches nope main",
+          "set-head origin dev",
+          "set-head origin nope",
+          "set-head origin",
+          "show -n origin two mirror out",
+          "rename origin up",
+          "rename origin from/there",
+          "rename origin again",
+          "show -n from/there",
+          "set-head -d from/there",
+          "remove from/there",
+          "rm mirror",
+          "rm nope",
+          "-v",
+        ]).await?
+      }
+    }
+  }
+}
+
+test "asks the others what they have" {
+  with let from = fixture::branched(Hash::Sha1).await? {
+    with let server = served::serve(from.path, Manner {}).await? {
+      with let ours = fixture::empty(Hash::Sha1).await? {
+        with let theirs = fixture::empty(Hash::Sha1).await? {
+          let same = f(lines: [string]) =
+            all_same(ours, theirs, server.address + "/.git", lines).await?
+          same([
+            "add -f -m side origin URL",
+            "add -t main one URL",
+            "show origin",
+            "show one",
+          ]).await?
+          for made in [ours, theirs] {
+            made.git(["checkout", "-q", "-b", "main", "origin/main"]).await?
+            made.commit("Ahead", "ahead.txt", "x\n").await?
+            made.git(["branch", "-q", "behind", "origin/feat/one"]).await?
+            made.git(["branch", "-q", "--track", "side", "origin/side"]).await?
+            made.git(["config", "branch.side.rebase", "true"]).await?
+            made.git(["config", "remote.all", "one origin"]).await?
+          }
+          from.git(["branch", "-D", "side"]).await?
+          from.git(["branch", "new"]).await?
+          same([
+            "show origin",
+            "prune -n origin one",
+            "prune origin one",
+            "set-head origin -a",
+            "update nope",
+            "set-head one --auto",
+          ]).await?
+          from.git(["checkout", "-q", "--detach"]).await?
+          same(["show origin one", "set-head one -a"]).await?
+          // (What the logs say of this isn't the same: git has flags of its own there.)
+          for args in [["update"], ["update", "-p", "one"]] {
+            let own = done(compared::as_git(ours), args, out::KEPT).await?.1.held.to_text_lossy()
+            assert(own == compared::its(theirs, [], ["remote"] + args).await?)
+            let refs = f(made: Fixture) = made.git(["for-each-ref"]).await?
+            assert(refs(ours).await? == refs(theirs).await?)
+          }
+        }
+      }
+    }
+  }
+}

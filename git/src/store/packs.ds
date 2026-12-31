@@ -1,0 +1,197 @@
+// The pack files of a repository's own `objects` folder: which there are, putting a new one there, and taking them away.
+use file
+use file::{ OpenMode }
+use random
+use root::src::error::{ GitError, damaged, io, io_if_there }
+use root::src::fs
+use root::src::object
+use root::src::objects::{ Listed }
+use root::src::oid::{ Hash, Oid }
+use root::src::store::{ Store }
+use root::src::store::loose
+use root::src::store::pack
+use root::src::store::several
+use root::src::store::write_index
+use root::src::store::write_pack
+use root::src::store::write_pack::{ Search }
+
+// A pack that's there: `path` is without an ending.
+pub struct Own {
+  name: string,
+  path: string,
+  time: i64, // when it was written, in seconds
+  stays: boolean, // whether it's to be left alone, as someone put a file `.keep` beside it
+  is_lost: boolean, // whether what's in it is what nothing leads to, with a file that says how old each object is
+}
+
+// What can go with a pack, apart from the pack itself and its index.
+let BESIDE = [".rev", ".bitmap", ".promisor", ".mtimes", ".keep"]
+
+pub f here(store: Store): Task<Result<[Own], GitError>> = within(store.folders[0]).await?
+
+// Those of the folder `objects`, which can be another repository's.
+pub f within(objects: string): Task<Result<[Own], GitError>> {
+  let folder = objects + "/pack"
+  let names = match io_if_there(file::list(folder).await)? {
+    Option::Some(names) => names,
+    Option::None => [],
+  }
+  let there = names.to_set()
+  let own = for name in names where name.starts_with("pack-")
+    && name.ends_with(".idx")
+    && there.has(name.slice(0, name.length() - 4) + ".pack") { name.slice(0, name.length() - 4) }
+  for name in own {
+    let path = "${folder}/${name}"
+    Own {
+      name,
+      path,
+      time: io(file::info(path + ".pack").await)?.modified_ns / 1000000000i64,
+      stays: there.has(name + ".keep"),
+      is_lost: there.has(name + ".mtimes"),
+    }
+  }
+}
+
+impl Own {
+  // How old each of its `count` objects is, in the order of their ids. There's nothing if it doesn't say.
+  f times(self, count: i32, hash: Hash): Task<Result<[u32], GitError>> = if !self.is_lost {
+    []
+  } else {
+    let path = self.path + ".mtimes"
+    match write_index::times_in(io(file::read_bytes(path).await)?, count, hash) {
+      Option::Some(times) => times,
+      Option::None =>
+        Result::Err(GitError::Damaged { what: path, why: "it isn't as long as it should be" })?,
+    }
+  }
+}
+
+// Writes a pack with `objects`, and gives its name: there's none if there are none. With `ages`, it's one of what nothing
+// leads to, and says how old each object is. `tell` is told how many have been written.
+pub f write(
+  store: Store,
+  objects: [Listed],
+  search: Search,
+  ages: Option<Map<Oid, i64>>,
+  tell: f(i32): boolean,
+): Task<Result<Option<string>, GitError>> = if objects.length() == 0 {
+  Option::None
+} else {
+  let folder = store.folders[0] + "/pack"
+  io(file::make_folder(folder).await)?
+  let order = write_pack::Order { objects, known: [], by_place: true, search }
+  let plan = write_pack::plan(store, order).await?
+  let beside = "${folder}/tmp_pack_${random::uuid()}"
+  fs::ours(beside)
+  let mode = file::default_mode("444").await
+  let done = filled(beside, mode, plan, tell).await
+  let put = match done {
+    Result::Ok(written) => placed(store, folder, beside, written, ages).await,
+    Result::Err(error) => Result::Err(error),
+  }
+  if put is Result::Err {
+    let _ = file::remove(beside).await
+  }
+  fs::not_ours(beside)
+  Option::Some(put?)
+}
+
+f filled(
+  path: string,
+  mode: string,
+  plan: write_pack::Plan,
+  tell: f(i32): boolean,
+): Task<Result<write_pack::Written, GitError>> =
+  with let out = io(file::open(path, OpenMode::New, permissions=mode).await)? {
+    let done = plan.write(
+      f(data: bytes): Task<Result<boolean, GitError>> {
+        io(out.write(data).await)?
+        true
+      },
+      f(count: i32, _: i64) = tell(count),
+    ).await?
+    io(out.sync_to_disk().await)?
+    done
+  }
+
+f placed(
+  store: Store,
+  folder: string,
+  beside: string,
+  written: write_pack::Written,
+  ages: Option<Map<Oid, i64>>,
+): Task<Result<string, GitError>> {
+  let { rows, sum } = written
+  let { hash } = store
+  let name = "pack-" + sum.to_hex()
+  let to = "${folder}/${name}"
+  // (If the very same pack is there, this only puts the same in its place.)
+  match ages {
+    Option::Some(ages) => {
+      fs::place(to + ".mtimes", write_index::times_of(rows, ages, sum, hash), mode="444").await?
+    },
+    Option::None => {
+      io_if_there(file::remove(to + ".mtimes").await)?
+      true
+    },
+  }
+  io(file::rename(beside, to + ".pack").await)?
+  // The index is last, as nobody looks for a pack without one.
+  fs::place(to + ".idx", write_index::index_of(rows, sum, hash), mode="444").await?
+  // Before anything else goes, it has to be there, and all of it.
+  let there = pack::open(to, hash).await?
+  if there.length() != rows.length() { damaged(to + ".idx", "it hasn't all that was put in it")? }
+  name
+}
+
+// Takes packs away, with all that goes with them.
+pub f remove(store: Store, names: [string]): Task<Result<boolean, GitError>> {
+  let folder = store.folders[0] + "/pack"
+  let gone = names.to_set()
+  let shared = "multi-pack-index"
+  if names.length() > 0 && file::exists("${folder}/${shared}").await {
+    // (What it says of packs that are gone would be wrong. The others have their own indexes.)
+    let is_wrong = match several::open(folder, store.hash).await? {
+      Option::Some(several) => several.packs.any(f(name) = gone.has(name)),
+      Option::None => true,
+    }
+    if is_wrong {
+      io_if_there(file::remove("${folder}/${shared}").await)?
+      for name in io(file::list(folder).await)? where name.starts_with(shared + "-") {
+        io_if_there(file::remove("${folder}/${name}").await)?
+      }
+    }
+  }
+  for name in names {
+    // (The index first: from then on, nobody looks for the pack.)
+    for ending in [".idx", ".pack"] + BESIDE {
+      io_if_there(file::remove("${folder}/${name}${ending}").await)?
+    }
+  }
+  true
+}
+
+// Takes files away with objects that are in packs, too, and gives their ids. With `tries`, it only gives those.
+pub f without_doubles(store: Store, tries: boolean): Task<Result<[Oid], GitError>> {
+  let folder = store.folders[0]
+  let doubles = for id in loose::matching(folder, "", store.hash).await? where store.is_packed(
+    id,
+  ).await? { id }
+  if !tries {
+    fs::each(doubles, f(id: Oid): Task<Result<boolean, GitError>> {
+      io_if_there(file::remove(loose::path_of(folder, id)).await)?
+      true
+    }).await?
+    without_empty(store).await
+  }
+  doubles
+}
+
+// Takes away the folders for files of objects that have nothing in them.
+pub f without_empty(store: Store): Task<boolean> {
+  let digits = "0123456789abcdef".chars()
+  for one in digits {
+    for two in digits { let _ = file::remove("${store.folders[0]}/${one}${two}").await }
+  }
+  true
+}

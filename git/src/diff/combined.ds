@@ -1,0 +1,456 @@
+// A merge's changes next to all of its parents at once, as `git show` has them: a column for each parent says
+// whether a line isn't in it (`+`), or was, and is gone (`-`).
+use lines
+use patch
+use root::src::diff
+use root::src::diff::{ File, Pair, Source }
+use root::src::error::{ GitError }
+use root::src::object
+use root::src::status::{ Change }
+use root::src::text
+use show
+use show::{ Manner, Paints }
+
+// A file that's different from what every parent has.
+pub struct Joined {
+  path: bytes,
+  parents: [File],
+  changes: [Change], // from each parent
+  result: File,
+}
+
+// Those that are in all of `each`, which has a merge's differences from each of its parents.
+pub f joined(each: [[Pair]]): [Joined] {
+  let all = for pair in each[0] {
+    Joined { path: path_of(pair), parents: [pair.old], changes: [pair.change], result: pair.new }
+  }
+  for i in 1..each.length() |all| |all| {
+    let nothing: Map<bytes, Pair> = [:]
+    let others = for pair in each[i] |nothing| |map| map.set(path_of(pair), pair)
+    let none: [Joined] = []
+    for one in all |none| |kept| match others.get(one.path) {
+      Option::Some(pair) => kept.push(Joined {
+        ...one,
+        parents: one.parents.push(pair.old),
+        changes: one.changes.push(pair.change),
+      }),
+      Option::None => kept,
+    }
+  }
+}
+
+f path_of(pair: Pair): bytes = if pair.new.mode == 0 { pair.old.path } else { pair.new.path }
+
+// A line that's gone, and which parents had it: 1 for the first, 2 for the second, 4 for the third, and so on.
+struct Lost { text: bytes, had: i32 }
+
+// The result's lines. What was lost just before a line goes with it, and there's one more for what was lost at the
+// end.
+struct Merged {
+  lines: [bytes],
+  new: [i32], // which parents don't have each line
+  lost: Map<i32, [Lost]>,
+  places: [[i32]], // for each parent, the number of its line that comes where each line, with what was lost, does
+}
+
+let NO_PAINTS = Paints { names: "", places: "", old: "", new: "", spaces: "" }
+
+// With `dense`, it leaves out changes in which the result is just as some of the parents have it, and the rest of them
+// agree with each other.
+pub f text_of(
+  source: Source,
+  one: Joined,
+  manner: Manner,
+  dense: boolean = true,
+): Task<Result<bytes, GitError>> {
+  let result = source.data(one.result).await?
+  let datas = for file in one.parents { source.data(file).await? }
+  let modes_differ = one.parents.any(f(file) = file.mode != one.result.mode)
+  let is_binary =
+    !manner.as_text
+      && (
+        show::is_binary(source, File { ...one.result, mode: object::FILE }, result)
+          || datas.any(f(data) = data.slice(0, 8000).contains(b"\0"))
+      )
+  let paint = f(line: bytes): bytes = match manner.paints {
+    Option::Some(paints) => paints.names.to_bytes() + line + show::RESET.to_bytes() + b"\n",
+    Option::None => line + b"\n",
+  }
+  let ids = for file in one.parents { short(source, file, manner).await? }
+  let last = short(source, one.result, manner).await?
+  let path = show::quoted(source, one.path)
+  let mode = f(mode: i32) = object::octal(mode).pad_start(6, "0")
+  let is_gone = one.result.mode == 0
+  let is_new = !is_gone && one.changes.all(f(change) = change is Change::Added)
+  let modes = if !modes_differ {
+    b""
+  } else if is_new {
+    paint("new file mode ${mode(one.result.mode)}".to_bytes())
+  } else {
+    let before = (for file in one.parents { mode(file.mode) }).join(",")
+    // (Git doesn't paint the second.)
+    let to = "mode ${before}..${mode(one.result.mode)}"
+    let end = if manner.paints is Option::Some { show::RESET } else { "" }
+    if is_gone {
+      paint("deleted file mode ${before}".to_bytes())
+    } else {
+      "${to}${end}\n".to_bytes()
+    }
+  }
+  let head =
+    paint((if dense { b"diff --cc " } else { b"diff --combined " }) + path)
+      + paint("index ${ids.join(",")}..${last}".to_bytes())
+      + modes
+  if is_binary {
+    head + b"Binary files differ\n"
+  } else {
+    let is_empty = is_gone && one.result.is_here
+    let merged = merged(datas, result, is_empty, manner.look)
+    let marked = marked(merged, one.parents.length(), manner.look.context, dense)
+    if !marked.any && !modes_differ && !one.result.is_here {
+      b""
+    } else {
+      let before = if is_new {
+        b"/dev/null"
+      } else {
+        show::name_of(source, manner.before, one.path, manner)
+      }
+      let after = if is_gone {
+        b"/dev/null"
+      } else {
+        show::name_of(source, manner.after, one.path, manner)
+      }
+      let names = paint(b"--- " + before) + paint(b"+++ " + after)
+      let paints = match manner.paints {
+        Option::Some(paints) => paints,
+        Option::None => NO_PAINTS,
+      }
+      let end = if manner.paints is Option::Some { show::RESET } else { "" }
+      let body = if is_empty {
+        b""
+      } else {
+        shown(
+          merged,
+          marked.marks,
+          one.parents.length(),
+          manner.look.context,
+          paints,
+          end.to_bytes(),
+        )
+      }
+      head + names + body
+    }
+  }
+}
+
+f short(source: Source, file: File, manner: Manner): Task<Result<string, GitError>> =
+  if manner.whole_ids { file.id.hex() }
+  else { source.repo.short(file.id).await? }
+
+f merged(parents: [bytes], result: bytes, is_empty: boolean, look: patch::Look): Merged {
+  let own = lines::split(result)
+  let count = own.length()
+  let zeros = for _ in 0..=count { 0i32 }
+  let none: Map<i32, [Lost]> = [:]
+  let nothing: [[i32]] = []
+  let start = Merged { lines: own, new: zeros, lost: none, places: nothing }
+  for i in 0..(if is_empty { 0 } else { parents.length() }) |start| |s| {
+    let mask = 1 << i
+    let compared = patch::compare(parents[i], result, patch::Look { ...look, context: 0 })
+    let next = for change in compared.changes |s| |s| {
+      let new = for at in change.new..change.new + change.added |s.new| |new|
+        new.set(at, new[at] | mask)
+      let lines = for line in compared.old.slice(change.old, change.old + change.gone) {
+        Lost {
+          text: if line.ends_with(b"\n") { line.slice(0, line.length() - 1) } else { line },
+          had: mask,
+        }
+      }
+      let lost = if lines.length() == 0 {
+        s.lost
+      } else {
+        match s.lost.get(change.new) {
+          Option::Some(before) =>
+            s.lost.set(change.new, together(before, lines, mask, look.lines.spaces)),
+          Option::None => s.lost.set(change.new, lines),
+        }
+      }
+      Merged { ...s, new, lost }
+    }
+    let nothing: [i32] = []
+    let places = for at in 0..=count |{ all: nothing, line: 1i32 }| |s| {
+      let lost = match next.lost.get(at) {
+        Option::Some(lines) => lines.count(f(line) = line.had & mask != 0) as i32,
+        Option::None => 0i32,
+      }
+      let kept = if at < count && next.new[at] & mask == 0 { 1 } else { 0 }
+      { all: s.all.push(s.line), line: s.line + lost + kept }
+    }
+    Merged { ...next, places: next.places.push(places.all.push(places.line)) }
+  }
+}
+
+// The lines that one more parent lost, among those that others did: the same ones only once, in the longest order that
+// both have.
+f together(before: [Lost], new: [Lost], mask: i32, spaces: lines::Spaces): [Lost] {
+  let (rows, columns) = (before.length(), new.length())
+  let keys = for one in before { lines::key_of(one.text, spaces) }
+  let others = for one in new { lines::key_of(one.text, spaces) }
+  let width = columns + 1
+  // How long the longest is for the first lines of each, row after row.
+  let zeros = for _ in 0..(rows + 1) * width { 0i32 }
+  let longest = for i in 1..=rows |zeros| |all| for j in 1..=columns |all| |all| {
+    let value = if keys[i - 1] == others[j - 1] {
+      all[(i - 1) * width + j - 1] + 1
+    } else {
+      let (left, up) = (all[i * width + j - 1], all[(i - 1) * width + j])
+      if left >= up { left } else { up }
+    }
+    all.set(i * width + j, value)
+  }
+  let nothing: [Lost] = []
+  let done = while s.i > 0 || s.j > 0 |{ i: rows, j: columns, all: nothing }| |s| {
+    let is_new =
+      s.i == 0 || s.j > 0 && longest[s.i * width + s.j - 1] >= longest[(s.i - 1) * width + s.j]
+    if s.i > 0 && s.j > 0 && keys[s.i - 1] == others[s.j - 1] {
+      let one = before[s.i - 1]
+      { i: s.i - 1, j: s.j - 1, all: s.all.push(Lost { ...one, had: one.had | mask }) }
+    } else if is_new {
+      { ...s, j: s.j - 1, all: s.all.push(new[s.j - 1]) }
+    } else {
+      { ...s, i: s.i - 1, all: s.all.push(before[s.i - 1]) }
+    }
+  }
+  done.all.reverse()
+}
+
+// What to show of each line, with what was lost before it.
+enum Mark { None, Whole, Line }
+
+struct Marked { marks: [Mark], any: boolean }
+
+f marked(merged: Merged, parents: i32, context: i32, dense: boolean): Marked {
+  let count = merged.lines.length()
+  let has = for at in 0..=count { merged.new[at] != 0 || merged.lost.has(at) }
+  let kept = if dense { worth(merged, has, parents, context) } else { has }
+  around(merged, kept, context)
+}
+
+// The end of some lines to show, `end`, or one less if the last is only there for what was lost before it.
+f end_of(merged: Merged, start: i32, end: i32): i32 =
+  if start + 1 <= end && merged.new[end - 1] == 0 { end - 1 } else { end }
+
+f next(marks: [boolean], from: i32, value: boolean): i32 =
+  while i < marks.length() && marks[i] != value |from| |i| i + 1
+
+// Without the changes in which the result is as one side has it.
+f worth(merged: Merged, has: [boolean], parents: i32, context: i32): [boolean] {
+  let all = (1 << parents) - 1
+  let size = has.length()
+  let begun = next(has, 0, true)
+  (while s.at < size |{ at: begun, marks: has }| |s| {
+    // As far as there's a change among the next few lines.
+    let end = (while !e.is_done |{ at: s.at + 1, is_done: false }| |e| {
+      let stop = next(has, e.at, false)
+      if stop >= size {
+        { at: size, is_done: true }
+      } else {
+        let far = end_of(merged, s.at, stop) + context
+        let last = if far < size { far } else { size }
+        let more = while i >= stop && !has[i] |last - 1| |i| i - 1
+        if more >= stop { { at: more + 1, is_done: false } } else { { at: stop, is_done: true } }
+      }
+    }).at
+    let nothing: [i32] = []
+    let kinds = (for at in s.at..end {
+      let lost = match merged.lost.get(at) {
+        Option::Some(lines) => for line in lines { line.had },
+        Option::None => nothing,
+      }
+      if merged.new[at] != 0 { [merged.new[at]] + lost } else { lost }
+    }).flatten()
+    let is_plain = kinds.all(f(kind) = kind == kinds[0]) && (kinds.length() == 0 || kinds[0] != all)
+    let marks = if is_plain {
+      for at in s.at..end |s.marks| |marks| marks.set(at, false)
+    } else {
+      s.marks
+    }
+    { at: next(has, end, true), marks }
+  }).marks
+}
+
+// With `context` lines around each change.
+f around(merged: Merged, kept: [boolean], context: i32): Marked {
+  let size = kept.length()
+  let none = for one in kept { if one { Mark::Whole } else { Mark::None } }
+  let begun = next(kept, 0, true)
+  let paint = f(
+    marks: [Mark],
+    from: i32,
+    to: i32,
+    mark: Mark,
+  ) = for at in from..to |marks| |marks| if marks[at] is Mark::None {
+    marks.set(at, mark)
+  } else {
+    marks
+  }
+  let done = while s.at < size |{ at: begun, marks: none }| |s| {
+    // (What was lost before the first lines isn't shown, only the lines.)
+    let first = if context < s.at { s.at - context } else { 0 }
+    let start = paint(s.marks, first, s.at, Mark::Line)
+    let run = while !r.is_done |{ from: s.at, marks: start, next: size, is_done: false }| |r| {
+      let stop = next(kept, r.from, false)
+      if stop >= size {
+        { ...r, next: size, is_done: true }
+      } else {
+        let more = next(kept, stop, true)
+        let end = end_of(merged, r.from, stop)
+        if more < end + context {
+          { ...r, from: more, marks: paint(r.marks, end, more, Mark::Whole), is_done: more >= size }
+        } else {
+          let last = if end + context < size { end + context } else { size }
+          { ...r, marks: paint(r.marks, end, last, Mark::Whole), next: more, is_done: true }
+        }
+      }
+    }
+    { at: run.next, marks: run.marks }
+  }
+  Marked { marks: done.marks, any: begun < size }
+}
+
+f is_heading(line: bytes): boolean = patch::usual_heading(line) is Option::Some
+
+f shown(
+  merged: Merged,
+  marks: [Mark],
+  parents: i32,
+  context: i32,
+  paints: Paints,
+  end: bytes,
+): bytes {
+  let count = merged.lines.length()
+  let size = marks.length()
+  let line = f(color: string, signs: string, text: bytes): bytes {
+    let back = if text.ends_with(b"\r") { b"\r" } else { b"" }
+    color.to_bytes()
+      + signs.to_bytes()
+      + text.slice(0, text.length() - back.length())
+      + end
+      + back
+      + b"\n"
+  }
+  let signs = f(mask: i32, sign: string) =
+    (for i in 0..parents { if mask & 1 << i != 0 { sign } else { " " } }).join("")
+  let ats = "@".repeat(parents + 1)
+  (while s.at < size |{ at: 0i32, out: b"" }| |s| {
+    let from = while i < size && marks[i] is Mark::None |s.at| |i| i + 1
+    if from >= size {
+      { ...s, at: size }
+    } else {
+      let to = while i < size && !(marks[i] is Mark::None) |from| |i| i + 1
+      let heading = (while i >= s.at && !is_heading(merged.lines[i]) |from - 1| |i| i - 1)
+      let bare = if context > 0 {
+        0
+      } else {
+        for at in from..to |0i32| |sum| if merged.new[at] == 0 { sum + 1 } else { sum }
+      }
+      let lines = to - from - (if to > count { 1 } else { 0 }) - bare
+      let places = for all in merged.places { " -${all[from]},${all[to] - all[from] - bare}" }
+      let comment = if heading < s.at {
+        b""
+      } else {
+        // (Git leaves out the last letter.)
+        let start = merged.lines[heading].slice(0, 40)
+        let own = text::trimmed(start.slice(0, text::line_end(start, 0)))
+        if own.length() < 2 {
+          b""
+        } else {
+          end
+            + paints.context.to_bytes()
+            + b" "
+            + end
+            + paints.heading.to_bytes()
+            + own.slice(0, own.length() - 1)
+        }
+      }
+      // (With no context, git gives a file that's gone 18446744073709551615 lines.)
+      let lines = if lines < 0 { 0 } else { lines }
+      let head =
+        "${paints.places}${ats}${places.join("")} +${from + 1},${lines} ${ats}".to_bytes()
+          + comment
+          + end
+          + b"\n"
+      let body = for at in from..to |s.out + head| |out| {
+        let lost = if marks[at] is Mark::Line { Option::None } else { merged.lost.get(at) }
+        let before = match lost {
+          Option::Some(all) => for one in all |out| |out|
+            out + line(paints.old, signs(one.had, "-"), one.text),
+          Option::None => out,
+        }
+        let new = if at < count { merged.new[at] } else { 0 }
+        if at >= count || new == 0 && context == 0 {
+          before
+        } else {
+          let own = merged.lines[at]
+          let text = if own.ends_with(b"\n") { own.slice(0, own.length() - 1) } else { own }
+          before + line(if new == 0 { paints.context } else { paints.new }, signs(new, "+"), text)
+        }
+      }
+      { at: to, out: body }
+    }
+  }).out
+}
+
+use root::src::fixture
+use root::src::oid::{ Hash, Oid }
+use root::src::store
+
+test "finds the same whether or not it looks at what's the same as in one parent" {
+  with let made = fixture::empty(Hash::Sha1).await? {
+    // Each has these files, with what's in them.
+    let commit = f(name: string, from: string, files: [(string, string)]): string {
+      let start = "commit refs/heads/${name}\ncommitter A Goose <goose@example.com> 1700000000 +0000\ndata 0\n"
+      (for (path, text) in files |start + from + "deleteall\n"| |all|
+        all + "M 100644 inline ${path}\ndata ${text.length()}\n${text}\n")
+        + "\n"
+    }
+    let still = [("a/same", "1"), ("b/same", "1"), ("b/c/same", "1")]
+    let with_these = f(a: string, c: string, d: string) =
+      still + [("a/x", a), ("b/c/x", c), ("d/x", d)]
+    let of_two = "from refs/heads/one\nmerge refs/heads/two\n"
+    // How each merge ended up, and whether only files that were there before are different from both.
+    let merges = [
+      ("clean", with_these("2", "2", "3"), true),
+      ("other", with_these("2", "4", "4"), true),
+      ("added", with_these("2", "4", "3") + [("b/c/new", "4")], false),
+      ("gone", still + [("a/x", "2"), ("d/x", "3")], false),
+      ("gone-in-one", with_these("2", "2", "4") + [("two", "1")], true),
+      ("turned", still + [("a/x", "2"), ("b/c/x/y", "4"), ("d/x", "3")], false),
+    ]
+    let input =
+      commit("base", "", with_these("1", "1", "1"))
+        + commit("one", "from refs/heads/base\n", with_these("2", "2", "1") + [("one", "1")])
+        + commit("two", "from refs/heads/base\n", with_these("1", "3", "3") + [("two", "1")])
+        + (for (name, files, _) in merges { commit(name, of_two, files) }).join("")
+    made.git(["fast-import", "--quiet"], input=(input + "done\n").to_bytes()).await?
+    let store = store::open(made.path + "/.git/objects", Hash::Sha1).await?
+    let tree = f(name: string) =
+      match Oid::parse(made.git(["rev-parse", "${name}^{tree}"]).await?.trim(), Hash::Sha1) {
+        Option::Some(id) => id,
+        Option::None => Hash::Sha1.zero(),
+      }
+    let olds = [tree("one").await?, tree("two").await?]
+    for (name, _, is_simple) in merges {
+      let new = tree(name).await?
+      let each = for old in olds {
+        diff::trees(store, Option::Some(old), Option::Some(new)).await?
+      }
+      let quick = diff::trees_of_merge(store, olds, new).await?
+      assert(quick is Option::Some == is_simple, name)
+      match quick {
+        Option::Some(quick) => assert(joined(quick) == joined(each), name),
+        Option::None => {},
+      }
+    }
+  }
+}

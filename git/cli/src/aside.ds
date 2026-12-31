@@ -1,0 +1,71 @@
+// Putting what's been changed aside while a command works on the files, and bringing it back after: `--autostash`.
+use file
+use git::error::{ GitError, io }
+use git::head
+use git::head::{ Head }
+use git::oid::{ Oid }
+use git::repository::{ Repo }
+use git::reset
+use git::reset::{ How }
+use git::stash
+use git::stash::{ Look }
+use root::src::out::{ Out }
+
+let SAFE = "Your changes are safe in the stash.\nYou can run \"git stash pop\" or \"git stash drop\" at any time."
+
+// Puts it aside, if there's anything, and notes the commit it's in at `path`.
+pub f put(
+  repo: Repo,
+  top: string,
+  from: Head,
+  path: string,
+  out: Out,
+): Task<Result<Out, GitError | ProcessError>> =
+  match stash::make(repo, top, from, Look { words: "autostash" }).await? {
+    Option::None => out,
+    Option::Some(made) => {
+      io(file::make_folder(path.slice(0, path.last_index_of("/"))).await)?
+      io(file::write(path, "${made.id}\n").await)?
+      reset::files(repo, top, from, from.commit, How::Hard).await?
+      out.line("Created autostash: ${repo.short(made.id).await?}")?
+    },
+  }
+
+// Brings back what's in the commit `id`. If it can't be, or it's only to be kept, it's in the stash then.
+pub f bring_back(
+  repo: Repo,
+  top: string,
+  id: Oid,
+  say: f(string),
+  tries: boolean = true,
+): Task<Result<boolean, GitError>> {
+  let is_back = tries && (match stash::read(repo, id.hex()).await {
+    Result::Ok(own) => match stash::apply(repo, top, own).await {
+      Result::Ok(applied) => applied.is_fine(),
+      Result::Err(_) => false,
+    },
+    Result::Err(_) => false,
+  })
+  if is_back {
+    say("Applied autostash.")
+  } else {
+    stash::keep(repo, id, "autostash").await?
+    if tries { say("Applying autostash resulted in conflicts.\n${SAFE}") } else { kept(say) }
+  }
+  is_back
+}
+
+// Says that it was only kept.
+pub f kept(say: f(string)) {
+  say("Autostash exists; creating a new stash entry.\n${SAFE}")
+}
+
+// The same for what a merge put aside.
+pub f end_merge(repo: Repo, top: string, say: f(string)): Task<Result<boolean, GitError>> =
+  match head::put_aside(repo).await? {
+    Option::Some(id) => {
+      io(file::remove(repo.folder + "/MERGE_AUTOSTASH").await)?
+      bring_back(repo, top, id, say).await?
+    },
+    Option::None => true,
+  }

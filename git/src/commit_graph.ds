@@ -1,0 +1,51 @@
+// Writing down, in one file, what every commit leads to, so that going through history needn't read them all.
+use error::{ GitError, io, io_if_there }
+use file
+use fs
+use object::{ Kind }
+use repository::{ Repo }
+use revision
+use store::graph
+use store::graph::{ Commit }
+use walk
+use walk::{ Point, Route }
+
+// Writes it for the commits that refs lead to, and gives how many those are. There's none for a repository whose history
+// stops somewhere, or that has objects replaced by others, as it can't say that.
+pub f write(repo: Repo): Task<Result<i32, GitError>> {
+  let { store, refs } = repo
+  let can =
+    repo.shallow.length() == 0
+      && repo.config.is_on("core.commitgraph", true)
+      && !refs.has_any("refs/replace/").await?
+      && !file::exists(repo.folder + "/info/grafts").await
+  let tips = for one in if can { refs.list().await?.refs } else { [] } {
+    match revision::peel(store, one.id, Option::Some(Kind::Commit)).await? {
+      Option::Some(id) => [Point { id, wanted: true }],
+      Option::None => [],
+    }
+  }
+  let points = tips.flatten()
+  if points.length() == 0 {
+    0
+  } else {
+    let begun = walk::start(revision::source_of(repo), Route { points }).await?
+    let part = walk::more(begun, 2147483647).await?
+    let data = graph::of(for { id, links } in part.steps { Commit { id, links } }, repo.hash)?
+    let folder = store.folders[0] + "/info"
+    io(file::make_folder(folder).await)?
+    fs::place(folder + "/commit-graph", data, mode="444").await?
+    // (Nobody looks at those any more, now that it's all in one.)
+    let old = folder + "/commit-graphs"
+    match io_if_there(file::list(old).await)? {
+      Option::Some(names) => {
+        for name in names where name == "commit-graph-chain" || name.ends_with(".graph") {
+          io_if_there(file::remove("${old}/${name}").await)?
+        }
+        let _ = file::remove(old).await
+      },
+      Option::None => {},
+    }
+    part.steps.length()
+  }
+}

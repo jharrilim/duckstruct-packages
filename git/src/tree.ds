@@ -1,0 +1,393 @@
+// Finding things in trees, by their paths.
+use error::{ GitError, fail }
+use index
+use index::{ Entry, Index, Known }
+use object
+use object::{ Kind, TreeEntry }
+use oid::{ Hash, Oid }
+use pathspec::{ Pathspec }
+use store::{ Store }
+use text
+use thread::{ shared, Shared }
+
+pub struct Found { path: bytes, entry: TreeEntry }
+
+// What's at `path` in the tree `id`: `src/lib.ds`, say. "" is the tree itself.
+pub f at(store: Store, id: Oid, path: bytes): Task<Result<Option<TreeEntry>, GitError>> {
+  let slash = text::find(path, 47u8, 0)
+  let name = if slash < 0 { path } else { path.slice(0, slash) }
+  if path.length() == 0 {
+    Option::Some(TreeEntry { mode: object::FOLDER, name: b"", id })
+  } else {
+    let data = store.read_kind(id, Kind::Tree).await?
+    match object::entry_in(data, name, store.hash)? {
+      Option::Some(entry) => if slash < 0 {
+        Option::Some(entry)
+      } else if !entry.is_folder() {
+        Option::None
+      } else if slash + 1 == path.length() {
+        Option::Some(entry)
+      } else {
+        at(store, entry.id, path.slice(slash + 1)).await?
+      },
+      Option::None => Option::None,
+    }
+  }
+}
+
+// Finds what's at the same paths in one tree after another. What it has found in a folder it keeps, as most folders stay as
+// they are from one commit to the next.
+pub struct Finder { store: Store, known: Shared<Map<bytes, [TreeEntry]>> }
+
+let NOTHING_KNOWN: Map<bytes, [TreeEntry]> = [:]
+
+pub f finder(store: Store): Finder = Finder { store, known: shared(NOTHING_KNOWN) }
+
+impl Finder {
+  // The same as `at` gives.
+  f at(self, id: Oid, path: bytes): Task<Result<Option<TreeEntry>, GitError>> {
+    let slash = text::find(path, 47u8, 0)
+    if slash < 1 || slash + 1 == path.length() {
+      at(self.store, id, path).await?
+    } else {
+      match at(self.store, id, path.slice(0, slash + 1)).await? {
+        Option::Some(folder) => {
+          let key = folder.id.raw + path.slice(slash)
+          match self.known.get().get(key) {
+            Option::Some(entries) => entries.first(),
+            Option::None => {
+              let entry = self.at(folder.id, path.slice(slash + 1)).await?
+              let entries = match entry { Option::Some(entry) => [entry], Option::None => [] }
+              self.known.change(f(all) = (all.set(key, entries), true))
+              entry
+            },
+          }
+        },
+        Option::None => Option::None,
+      }
+    }
+  }
+}
+
+// Everything in the tree `id`, whose own path is `path` (which ends in `/`, unless it's ""). What's in
+// the folders in it comes after each, for those that `opens` says to look in.
+pub f list(
+  store: Store,
+  id: Oid,
+  path: bytes,
+  opens: f(Found): boolean,
+): Task<Result<[Found], GitError>> {
+  let none: [Found] = []
+  let entries = object::read_tree(store.read_kind(id, Kind::Tree).await?, store.hash)?
+  for entry in entries |none| |all| {
+    let found = Found { path: path + entry.name, entry }
+    if entry.is_folder() && opens(found) {
+      all.push(found) + list(store, entry.id, found.path + b"/", opens).await?
+    } else {
+      all.push(found)
+    }
+  }
+}
+
+// Writes the trees that hold `entries`, which are an index's, in its order, and gives the id of the top one.
+// It's an error if there are conflicts, or, with `whole`, if an object isn't there. Files that are only
+// promised are left out.
+pub f write(store: Store, entries: [Entry], whole: boolean = true): Task<Result<Oid, GitError>> =
+  write_index(store, Index { ...index::EMPTY, entries }, whole=whole).await?.id
+
+// The same for those of `index`, which it gives back with what's known of its trees now. What was known already isn't
+// gone through again.
+pub f write_index(
+  store: Store,
+  index: Index,
+  whole: boolean = true,
+): Task<Result<{ id: Oid, index: Index }, GitError>> {
+  for entry in index.entries where entry.stage > 0 {
+    fail(GitError::Invalid { why: "${entry.path.to_text_lossy()}: unmerged (${entry.id})" })?
+  }
+  let known = index.known(store.hash)
+  let top = written(Writing { store, entries: index.entries, known, whole }, 0, 0, known).await?
+  let is_new = top.known.length() != known.length()
+  { id: top.id, index: if is_new { index.with_known(top.known) } else { index } }
+}
+
+struct Writing { store: Store, entries: [Entry], known: Map<bytes, Known>, whole: boolean }
+
+// A tree that was written, and where the entries for it end. It's not `sound` if some of them were left out.
+struct Written { id: Oid, next: i32, known: Map<bytes, Known>, sound: boolean, count: i32 }
+
+// The tree of the entries from `from` on that start as that one does, up to `depth` bytes. `known` has those of the
+// others.
+f written(
+  work: Writing,
+  from: i32,
+  depth: i32,
+  known: Map<bytes, Known>,
+): Task<Result<Written, GitError>> {
+  let { store, entries, whole } = work
+  let folder = if from < entries.length() { entries[from].path.slice(0, depth) } else { b"" }
+  let own = if depth == 0 { b"" } else { folder.slice(0, depth - 1) }
+  match there(work, own, folder, from).await? {
+    Option::Some(one) =>
+      Written { id: one.id, next: from + one.count, known, sound: true, count: one.count },
+    Option::None => {
+      let none: [TreeEntry] = []
+      let read = while s.at < entries.length() && entries[s.at].path.starts_with(folder) |{
+        at: from,
+        all: none,
+        known,
+        sound: true,
+      }| |s| {
+        let { path, mode, id, intended } = entries[s.at]
+        let slash = text::find(path, 47u8, depth)
+        if slash >= 0 {
+          let inner = written(work, s.at, slash + 1, s.known).await?
+          let one = TreeEntry { mode: object::FOLDER, name: path.slice(depth, slash), id: inner.id }
+          {
+            at: inner.next,
+            all: if inner.count == 0 { s.all } else { s.all.push(one) },
+            known: inner.known,
+            sound: s.sound && inner.sound,
+          }
+        } else if intended {
+          { ...s, at: s.at + 1, sound: false }
+        } else {
+          if whole && mode != object::SUBMODULE && !store.has(id).await? {
+            fail(GitError::NotFound {
+              what: "${object::octal(mode)} ${id}, which is `${path.to_text_lossy()}`,",
+            })?
+          }
+          { ...s, at: s.at + 1, all: s.all.push(TreeEntry { mode, name: path.slice(depth), id }) }
+        }
+      }
+      let count = if read.sound { read.at - from } else { read.all.length() }
+      let id = if count == 0 && depth > 0 {
+        store.hash.zero()
+      } else {
+        store.write(Kind::Tree, object::write_tree(read.all)).await?
+      }
+      let known = if read.sound { read.known.set(own, Known { id, count }) } else { read.known }
+      Written { id, next: read.at, known, sound: read.sound, count }
+    },
+  }
+}
+
+// What's known of the folder `own`, whose entries start with `folder`, from `from` on, if its tree is there.
+f there(
+  work: Writing,
+  own: bytes,
+  folder: bytes,
+  from: i32,
+): Task<Result<Option<Known>, GitError>> = match work.known.get(own) {
+  Option::Some(one) => {
+    let end = from + one.count
+    let inside = f(at: i32): boolean = match work.entries.get(at) {
+      Option::Some(entry) => entry.path.starts_with(folder),
+      Option::None => false,
+    }
+    let is_right = one.count == 0 || inside(end - 1)
+    if is_right && !inside(end) && work.store.has(one.id).await? {
+      Option::Some(one)
+    } else {
+      Option::None
+    }
+  },
+  Option::None => Option::None,
+}
+
+// Where a tree and an index have something else: the files that either has there, by path. `known` is of the index's
+// trees, with what came to light on the way.
+pub struct Apart { old: [Entry], new: [Entry], known: Map<bytes, Known> }
+
+// What's different from the tree `id` to `index`. A folder whose tree the index knows isn't looked in if it's the same.
+pub f against(store: Store, id: Option<Oid>, index: Index): Task<Result<Apart, GitError>> {
+  let known = index.known(store.hash)
+  match id {
+    Option::None => Apart { old: [], new: index.entries, known },
+    Option::Some(id) => {
+      let start = Against { old: [], same: [], known }
+      let done = compared(store, index, id, b"", start).await?
+      let none: [[Entry]] = []
+      let rest = for (from, to) in done.s.same.sort_by(f(one) = one.0) |{ at: 0i32, all: none }| |s|
+        { at: to, all: s.all.push(index.entries.slice(s.at, from)) }
+      Apart {
+        old: done.s.old.sort_by(f(entry) = entry.path),
+        new: rest.all.push(index.entries.slice(rest.at)).flatten(),
+        known: done.s.known,
+      }
+    },
+  }
+}
+
+// `same` has where the entries are that are as the tree has them: from the one up to the other.
+struct Against { old: [Entry], same: [(i32, i32)], known: Map<bytes, Known> }
+
+// Goes through the tree `id`, whose path is `path`, and says whether all of it is as the index has it.
+f compared(
+  store: Store,
+  index: Index,
+  id: Oid,
+  path: bytes,
+  s: Against,
+): Task<Result<{ s: Against, same: boolean }, GitError>> {
+  let (from, to) = index.range(path)
+  let is_known = match s.known.get(path) {
+    Option::Some(known) => known.id == id && known.count == to - from,
+    Option::None => false,
+  }
+  if is_known {
+    { s: if from == to { s } else { Against { ...s, same: s.same.push((from, to)) } }, same: true }
+  } else {
+    let inside = if path.length() == 0 { b"" } else { path + b"/" }
+    let start = { s: Against { ...s, old: [], same: [] }, same: true, count: 0i32, last: b"/" }
+    let entries = object::read_tree(store.read_kind(id, Kind::Tree).await?, store.hash)?
+    let done = for entry in entries |start| |all| {
+      let whole = inside + entry.name
+      if entry.is_folder() {
+        let (first, end) = index.range(whole)
+        let inner = compared(store, index, entry.id, whole, all.s).await?
+        {
+          s: inner.s,
+          same: all.same && inner.same && first < end && entry.name != all.last,
+          count: all.count + end - first,
+          last: entry.name,
+        }
+      } else {
+        let mode = canonical(entry.mode)
+        let at = index.place(whole)
+        let is_same = match index.entries.get(at) {
+          Option::Some(own) =>
+            own.path == whole
+              && own.id == entry.id
+              && own.mode == mode
+              && own.stage == 0
+              && !own.intended,
+          Option::None => false,
+        }
+        let one = Entry { path: whole, mode, id: entry.id }
+        {
+          s: if is_same {
+            Against { ...all.s, same: all.s.same.push((at, at + 1)) }
+          } else {
+            Against { ...all.s, old: all.s.old.push(one) }
+          },
+          // (An old tree may have a mode that isn't written any more, so its id isn't what the index makes.)
+          same: all.same && is_same && mode == entry.mode && entry.name != all.last,
+          count: all.count + 1,
+          last: entry.name,
+        }
+      }
+    }
+    let is_same = done.same && done.count == to - from
+    let own = if is_same {
+      let known = done.s.known.set(path, Known { id, count: to - from })
+      Against { old: [], same: if from == to { [] } else { [(from, to)] }, known }
+    } else {
+      done.s
+    }
+    {
+      s: Against { old: s.old + own.old, same: s.same + own.same, known: own.known },
+      same: is_same,
+    }
+  }
+}
+
+// The entries an index would have for the tree `id`, whose own path is `path`: "", or `src/`, say.
+pub f entries(store: Store, id: Oid, path: bytes = b""): Task<Result<[Entry], GitError>> {
+  let all = list(store, id, path, f(_) = true).await?
+  let files = for found in all where !found.entry.is_folder() {
+    Entry { path: found.path, mode: canonical(found.entry.mode), id: found.entry.id }
+  }
+  // (A tree has `a/` after `a.txt`, and an index the other way round.)
+  files.sort_by(f(entry) = entry.path)
+}
+
+// The same for the files that `paths` are for.
+pub f matching(store: Store, id: Oid, paths: Pathspec): Task<Result<[Entry], GitError>> {
+  let all = list(store, id, b"", f(found: Found) = paths.may_have(found.path)).await?
+  // (A submodule is a folder, too.)
+  let is_meant = f(found: Found): boolean =
+    paths.matches(found.path)
+      || found.entry.mode == object::SUBMODULE && paths.matches(found.path + b"/")
+  let files = for found in all where !found.entry.is_folder() && is_meant(found) {
+    Entry { path: found.path, mode: canonical(found.entry.mode), id: found.entry.id }
+  }
+  files.sort_by(f(entry) = entry.path)
+}
+
+// One of the modes that git writes now. Old trees have some others.
+pub f canonical(mode: i32): i32 = if mode & 0xf000 != 0x8000 {
+  mode
+} else if mode & 0x40 != 0 {
+  object::EXECUTABLE
+} else {
+  object::FILE
+}
+
+use fixture
+use store
+
+test "finds what's at a path, and lists what git does" {
+  with let made = fixture::history(Hash::Sha256).await? {
+    let store = store::open(made.path + "/.git/objects", Hash::Sha256).await?
+    let root_id = made.git(["rev-parse", "HEAD^{tree}"]).await?.trim()
+    let id = match Oid::parse(root_id, Hash::Sha256) {
+      Option::Some(id) => id,
+      Option::None => Hash::Sha256.zero(),
+    }
+    let all = list(store, id, b"", f(_) = true).await?
+    let shown = for one in all {
+      "${object::octal(one.entry.mode).pad_start(6, "0")} ${one.entry.kind().name()} ${one.entry.id}\t".to_bytes()
+        + one.path
+        + b"\0"
+    }
+    let expected = made.git(["ls-tree", "-r", "-t", "-z", "HEAD"]).await?
+    assert((for line in shown |b""| |text| text + line) == expected.to_bytes())
+    let finder = finder(store)
+    let find = f(path: bytes): Task<Result<Option<TreeEntry>, GitError>> {
+      let found = at(store, id, path).await?
+      // (What it has found before, too.)
+      for _ in 0..2 { assert(finder.at(id, path).await? == found, path.to_text_lossy()) }
+      found
+    }
+    for one in all { assert(find(one.path).await? == Option::Some(one.entry)) }
+    for path in [
+      b"none",
+      b"src/none",
+      b"README/x",
+      b"README/",
+      b"/src",
+      b"src//deep",
+      b"src/deep/none",
+    ] {
+      assert(find(path).await? == Option::None)
+    }
+    assert(
+      find(b"src/deep/").await? == find(b"src/deep").await? && find(b"").await? is Option::Some,
+    )
+  }
+}
+
+test "writes the trees git does" {
+  with let made = fixture::history(Hash::Sha1).await? {
+    let store = store::open(made.path + "/.git/objects", Hash::Sha1).await?
+    let all = index::open(made.path + "/.git/index", Hash::Sha1).await?.entries
+    let id = write(store, all).await?
+    assert(id.hex() == made.git(["rev-parse", "HEAD^{tree}"]).await?.trim())
+    let again = for entry in entries(store, id).await? { (entry.path, entry.mode, entry.id) }
+    assert(again == for entry in all { (entry.path, entry.mode, entry.id) })
+
+    // One that isn't there, one that's only promised, and a conflict.
+    let one = Entry { path: b"src/a", mode: object::FILE, id: Oid { raw: Hash::Sha1.of(b"") } }
+    assert(write(store, [one]).await is Result::Err)
+    assert(write(store, [Entry { ...one, stage: 2 }], whole=false).await is Result::Err)
+    let empty = write(store, [Entry { ...one, intended: true }]).await?
+    let inner = Entry { ...one, path: b"src/deep/a", intended: true }
+    assert(write(store, [inner], whole=false).await? == empty)
+    assert(
+      empty == write(store, []).await? && empty.hex() == "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+    )
+    let made_up = write(store, [one], whole=false).await?
+    assert(at(store, made_up, b"src/a").await? is Option::Some)
+  }
+}

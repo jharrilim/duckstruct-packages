@@ -1,0 +1,509 @@
+use flags::{ FlagError, Flags, Parsed }
+use git::error::{ GitError, fail }
+use git::head
+use git::history
+use git::history::{ Choice, History }
+use git::index
+use git::checkout
+use git::object::{ Kind }
+use git::oid::{ Oid }
+use git::pick
+use git::pick::{ Action }
+use git::repository::{ Repo }
+use git::revision
+use git::sequence
+use git::sequence::{ Order, Step }
+use git::store
+use git::walk
+use git::object
+use os
+use root::src::args
+use root::src::args::{ Usage }
+use root::src::asked
+use root::src::commands::commit
+use root::src::commands::reset
+use root::src::paths
+use root::src::picks
+use root::src::picks::{ Job, failed }
+use root::src::setup::{ Setup }
+
+pub f flags(): Flags =
+  with_flags(Flags::new("dgit cherry-pick", "Does what other commits did, on top of yours."))
+    .switch("mark", "x", "Say in the message which commit it's from")
+    .switch("ff", "", "Go on to the commit itself where it's the next one anyway")
+    .switch("no-ff", "", "Always make another")
+    .switch("allow-empty", "", "Take commits that never changed anything")
+    .switch("no-allow-empty", "", "Stop at them")
+    .switch("allow-empty-message", "", "Take those with no message")
+    .switch("keep-redundant-commits", "", "Take those that have nothing left to change")
+
+// Those that `revert` has, too.
+pub f with_flags(flags: Flags): Flags = flags
+  .switch("continue", "", "Go on with it after its conflicts were solved")
+  .switch("skip", "", "Go on without the commit it's at")
+  .switch("abort", "", "Go back to where it began")
+  .switch("quit", "", "Forget about it, and leave everything as it is")
+  .switch("no-commit", "n", "Change the files and the index, and commit nothing")
+  .switch("commit", "", "Commit it, even if `-n` was said before")
+  .switch("edit", "e", "Edit the messages first")
+  .switch("no-edit", "", "Don't")
+  .option("mainline", "m", "", "The parent of a merge to compare it with: 1 is the first")
+  .switch("signoff", "s", "Say in the message that you sign it off")
+  .switch("no-signoff", "", "Don't")
+  .option("cleanup", "", "", "What to do to the message: strip, whitespace, verbatim or scissors")
+  .option("strategy", "", "", "How to merge: `ort` is the only one there is")
+  .many("strategy-option", "X", "More on how to merge: `ours`, `theirs`, `ignore-space-change`…")
+  .switch("no-gpg-sign", "", "Don't sign it, which it can't")
+  .switch("no-rerere-autoupdate", "", "It never does")
+  .positional("revisions", "The commits, or ranges of them: `main..topic`")
+
+pub f run(
+  setup: Setup,
+  args: [string],
+): Task<Result<i32, GitError | FlagError | ProcessError | Usage>> =
+  run_as(Action::Pick, setup, flags(), args).await?
+
+let VERBS = ["quit", "continue", "abort", "skip"]
+let CLEANUPS = ["default", "verbatim", "whitespace", "strip", "scissors"]
+
+// Arguments that say which of the commits of a range to take, and in which order.
+let CHOOSING = [
+  "--reverse",
+  "--no-merges",
+  "--merges",
+  "--first-parent",
+  "--topo-order",
+  "--date-order",
+  "--max-count=",
+  "--skip=",
+  "--since=",
+  "--until=",
+  "--after=",
+  "--before=",
+  "--author=",
+  "--committer=",
+  "--grep=",
+  "--min-parents=",
+  "--max-parents=",
+]
+
+f chooses(arg: string): boolean =
+  args::stands_for_revisions(arg)
+    || CHOOSING.any(f(one) = if one.ends_with("=") { arg.starts_with(one) } else { arg == one })
+
+pub f run_as(
+  action: Action,
+  setup: Setup,
+  flags: Flags,
+  args: [string],
+): Task<Result<i32, GitError | FlagError | ProcessError | Usage>> {
+  let name = action.command()
+  let given = flags.parse(for arg in args where !chooses(arg) { arg })?
+  let choosing = for arg in args where chooses(arg) { arg }
+  // (`short` is for `on`.)
+  let last = f(on: string, short: string): boolean =
+    given.on(on) && !args::is_last(args, "no-${on}", on, short=short)
+  let verbs = for verb in VERBS where given.on(verb) { verb }
+  if verbs.length() > 1 {
+    Result::Err(Usage {
+      why: "options '--${verbs[1]}' and '--${verbs[0]}' cannot be used together",
+    })?
+  }
+  let is_pick = action is Action::Pick
+  let has = f(name: string) = is_pick && given.on(name)
+  let commits = !given.on("no-commit") || args::is_last(args, "commit", "no-commit", short="n")
+  let goes_on = is_pick && last("ff", "\0")
+  let main = given.get("mainline")
+  let which = match main.to_number() { Option::Some(number) => number as i32, Option::None => 0 }
+  if main != "" && which < 1 {
+    os::eprint("error: option `mainline' expects a number greater than zero")
+    129
+  } else {
+    let cleanup = given.get("cleanup")
+    let cleanup = if cleanup == "default" { "" } else { cleanup }
+    if given.get("cleanup") != "" && !CLEANUPS.contains(given.get("cleanup")) {
+      fail(GitError::Invalid { why: "Invalid cleanup mode ${cleanup}" })?
+    }
+    let repo = setup.open().await?
+    let top = paths::top(repo)?
+    let usual = match repo.config.get("commit.cleanup") {
+      Option::Some(mode) => mode,
+      Option::None => "",
+    }
+    let edits = if given.on("edit") || given.on("no-edit") {
+      Option::Some(last("edit", "e"))
+    } else {
+      Option::None
+    }
+    let strategy = given.get("strategy")
+    let order = Order {
+      action,
+      commits,
+      edits,
+      may_be_empty: is_pick && last("allow-empty", "\0") || has("keep-redundant-commits"),
+      may_say_nothing: has("allow-empty-message"),
+      keeps_all: has("keep-redundant-commits"),
+      signs: last("signoff", "s"),
+      is_marked: has("mark"),
+      goes_on,
+      which,
+      strategy,
+      options: given.all("strategy-option"),
+      cleanup: if cleanup == "" { usual } else { cleanup },
+      is_told: cleanup != "",
+      is_short: !is_pick
+        && (
+          last("reference", "\0")
+            || !given.on("no-reference") && repo.config.is_on("revert.reference", false)
+        ),
+    }
+    let clashes = f(with: string, all: [(string, boolean)]): Result<boolean, GitError> =
+      match all.find(f(one) = one.1) {
+        Option::Some((what, _)) => Result::Err(GitError::Invalid {
+          why: "${name}: ${what} cannot be used with ${with}",
+        }),
+        Option::None => Result::Ok(true),
+      }
+    let is_edited = edits == Option::Some(true)
+    match verbs.find(f(_) = true) {
+      Option::Some(verb) => {
+        clashes("--${verb}", [
+          ("--no-commit", !commits),
+          ("--signoff", order.signs),
+          ("--mainline", which != 0),
+          ("--strategy", strategy != ""),
+          ("--strategy-option", order.options.length() > 0),
+          ("-x", order.is_marked),
+          ("--ff", goes_on),
+        ])?
+        if given.rest().length() > 0 {
+          Result::Err(Usage { why: "${name} --${verb} takes no commits" })?
+        }
+        match verb {
+          "quit" => {
+            sequence::forget(repo).await?
+            head::end(repo).await?
+            0
+          },
+          "abort" => take_back(setup, repo, action).await?,
+          "skip" => leave_out(setup, repo, top, action).await?,
+          _ => go_on(setup, repo, top, action, false).await?,
+        }
+      },
+      Option::None => {
+        if goes_on {
+          clashes("--ff", [
+            ("--signoff", order.signs),
+            ("--no-commit", !commits),
+            ("-x", order.is_marked),
+            ("--edit", is_edited),
+          ])?
+        }
+        if !["", "ort", "recursive"].contains(strategy) {
+          fail(GitError::Unsupported { what: "`--strategy=${strategy}`" })?
+        }
+        if repo.config.is_on("commit.gpgsign", false) && !given.on("no-gpg-sign") {
+          fail(GitError::Unsupported {
+            what: "signing commits (`commit.gpgSign`; `--no-gpg-sign` makes one without)",
+          })?
+        }
+        if given.rest().length() + choosing.length() == 0 {
+          Result::Err(Usage { why: "${name} needs the commits to ${name}" })?
+        }
+        begin(Job { setup, repo, top, order }, given.rest(), choosing).await?
+      },
+    }
+  }
+}
+
+// The commits that were asked for, in the order that they're to be done, and whether it's only the one that was named.
+f chosen(
+  repo: Repo,
+  action: Action,
+  words: [string],
+  choosing: [string],
+): Task<Result<([Oid], boolean), GitError | FlagError | Usage>> {
+  let is_range = f(word: string) =
+    word.starts_with("^") || word.contains("..") || word.contains("^@") || word.contains("^!")
+  if choosing.length() == 0 && !words.any(is_range) {
+    let ids = for word in words {
+      let id = match revision::find(repo, word).await? {
+        Option::Some(id) => id,
+        Option::None => Result::Err(GitError::Invalid { why: "bad revision '${word}'" })?,
+      }
+      match revision::peel(repo.store, id, Option::Some(Kind::Commit)).await? {
+        Option::Some(id) => id,
+        Option::None => {
+          let kind = match repo.store.about(id).await? {
+            Option::Some(about) => about.kind.name(),
+            Option::None => "nothing",
+          }
+          failed(action, why="error: ${word}: can't ${action.command()} a ${kind}")?
+        },
+      }
+    }
+    (ids.distinct(), words.length() == 1)
+  } else {
+    let flags = asked::with_flags(Flags::new("", ""))
+    let given = flags.parse(args::prepared(choosing + words + ["--"]))?
+    let request = asked::read(repo, given, "").await?
+    let begun = History {
+      walk: walk::start(revision::source_of(repo), request.route).await?,
+      // (Commits are done from the first on, and undone from the last.)
+      choice: Choice {
+        ...request.choice,
+        reverse: request.choice.reverse != (action is Action::Pick),
+      },
+    }
+    (for step in history::all(begun).await? { step.id }, false)
+  }
+}
+
+f begin(
+  job: Job,
+  words: [string],
+  choosing: [string],
+): Task<Result<i32, GitError | FlagError | ProcessError | Usage>> {
+  let { repo, order } = job
+  let (ids, is_one) = chosen(repo, order.action, words, choosing).await?
+  if ids.length() == 0 { failed(order.action, why="error: empty commit set passed")? }
+  if is_one {
+    // (It may be in the middle of others.)
+    noted(job, ids[0]).await?
+  } else {
+    let name = order.action.command()
+    let doing = sequence::under(repo).await?
+    let is_there = sequence::is_there(repo).await
+    match doing {
+      Option::Some(doing) => {
+        let skip = if pick::waiting(repo, Action::Pick).await? is Option::Some
+          || pick::waiting(repo, Action::Revert).await? is Option::Some {
+          "--skip | "
+        } else {
+          ""
+        }
+        let own = doing.command()
+        failed(
+          order.action,
+          why="error: ${own} is already in progress\nhint: try \"git ${own} (--continue | ${skip}--abort | --quit)\"",
+        )?
+      },
+      Option::None => if is_there {
+        failed(order.action, why="error: ${name} is already in progress")?
+      },
+    }
+    let from = head::find(repo).await?.commit
+    if from is Option::None && order.action is Action::Revert {
+      failed(order.action, why="error: can't revert as initial commit")?
+    }
+    let steps = for id in ids {
+      let commit = object::read_commit(repo.store.read_kind(id, Kind::Commit).await?, repo.hash)?
+      let name = repo.short(id).await?
+      Step { action: order.action, name, words: pick::title_of(commit) }
+    }
+    sequence::begin(repo, order, from).await?
+    through(job, steps).await?
+  }
+}
+
+// Does one, and notes where that got us.
+f noted(job: Job, id: Oid): Task<Result<i32, GitError | FlagError | ProcessError | Usage>> {
+  let status = picks::one(job, id).await?
+  sequence::note_place(job.repo, head::find(job.repo).await?.commit).await?
+  status
+}
+
+// Does them one after another, until one has to wait.
+f through(job: Job, steps: [Step]): Task<Result<i32, GitError | FlagError | ProcessError | Usage>> {
+  let { repo } = job
+  let status = for i in 0..steps.length() |0i32| |status| if status != 0 {
+    status
+  } else {
+    sequence::keep(repo, steps.slice(i)).await?
+    noted(job, sequence::commit_of(repo, steps[i]).await?).await?
+  }
+  if status == 0 { sequence::forget(repo).await? }
+  status
+}
+
+// Goes on after the one that had to wait. With `is_skipped`, that's gone already.
+f go_on(
+  setup: Setup,
+  repo: Repo,
+  top: string,
+  action: Action,
+  is_skipped: boolean,
+): Task<Result<i32, GitError | FlagError | ProcessError | Usage>> {
+  let is_waiting =
+    pick::waiting(repo, Action::Pick).await? is Option::Some
+      || pick::waiting(repo, Action::Revert).await? is Option::Some
+  if !is_skipped && !is_waiting && !sequence::is_there(repo).await {
+    failed(action, why="error: no cherry-pick or revert in progress")?
+  }
+  let is_edited = f(edits: Option<boolean>): boolean =
+    match edits { Option::Some(edits) => edits, Option::None => os::is_tty() }
+  let end = f(
+    edits: Option<boolean>,
+  ): Task<Result<i32, GitError | FlagError | ProcessError | Usage>> =
+    commit::run(setup, if is_edited(edits) { [] } else { ["--no-edit", "--cleanup=strip"] }).await?
+  if !sequence::is_there(repo).await {
+    end(Option::None).await?
+  } else {
+    let kept = sequence::order(repo, action).await?
+    let order = Order { ...kept, is_short: repo.config.is_on("revert.reference", false) }
+    let steps = sequence::left(repo).await?
+    match steps.find(f(step) = step.action.command() != action.command()) {
+      Option::Some(_) => failed(action, why=if action is Action::Pick {
+        "error: cannot cherry-pick during a revert."
+      } else {
+        "error: cannot revert during a cherry-pick."
+      })?,
+      Option::None => {},
+    }
+    let status = if is_waiting { end(order.edits).await? } else { 0 }
+    if status != 0 {
+      status
+    } else {
+      let job = Job { setup, repo, top, order }
+      let tree = match head::find(repo).await?.commit {
+        Option::Some(id) => Option::Some(checkout::tree_of(repo, id).await?),
+        Option::None => Option::None,
+      }
+      picks::ready(job, tree, index::open(repo.index, repo.hash).await?).await?
+      through(job, steps.slice(1)).await?
+    }
+  }
+}
+
+f leave_out(
+  setup: Setup,
+  repo: Repo,
+  top: string,
+  action: Action,
+): Task<Result<i32, GitError | FlagError | ProcessError | Usage>> {
+  if pick::waiting(repo, action).await? is Option::None {
+    let is_own = match sequence::under(repo).await? {
+      Option::Some(doing) => doing.command() == action.command(),
+      Option::None => false,
+    }
+    if !is_own { failed(action, why="error: no ${action.command()} in progress")? }
+    if !sequence::is_in_place(repo).await? {
+      failed(
+        action,
+        why="error: there is nothing to skip\nhint: have you committed already?\nhint: try \"git ${action.command()} --continue\"",
+      )?
+    }
+  }
+  // (Where there's no commit yet, it goes back to nothing.)
+  if !back_to(setup, head::find(repo).await?.commit).await? {
+    failed(action, why="error: failed to skip the commit")?
+  }
+  if sequence::is_there(repo).await { go_on(setup, repo, top, action, true).await? } else { 0 }
+}
+
+// Goes back to the commit `id`, and forgets the one that wasn't done. It gives whether it could.
+f back_to(
+  setup: Setup,
+  id: Option<Oid>,
+): Task<Result<boolean, GitError | FlagError | ProcessError | Usage>> {
+  let args = match id { Option::Some(id) => ["--merge", id.hex()], Option::None => ["--merge"] }
+  match reset::run(setup, args).await {
+    Result::Ok(status) => status == 0,
+    Result::Err(GitError::Invalid { why }) => {
+      os::eprint("fatal: ${why}")
+      false
+    },
+    Result::Err(error) => Result::Err(error)?,
+  }
+}
+
+f take_back(
+  setup: Setup,
+  repo: Repo,
+  action: Action,
+): Task<Result<i32, GitError | FlagError | ProcessError | Usage>> {
+  let is_one = !sequence::is_there(repo).await
+  if is_one
+    && pick::waiting(repo, Action::Pick).await? is Option::None
+    && pick::waiting(repo, Action::Revert).await? is Option::None {
+    failed(action, why="error: no cherry-pick or revert in progress")?
+  }
+  let start = if is_one { head::find(repo).await?.commit } else { sequence::start(repo).await? }
+  if start is Option::None {
+    failed(action, why="error: cannot abort from a branch yet to be born")?
+  }
+  if !is_one && !sequence::is_in_place(repo).await? {
+    os::eprint("warning: You seem to have moved HEAD. Not rewinding, check your HEAD!")
+  } else if !back_to(setup, start).await? {
+    failed(action)?
+  }
+  sequence::forget(repo).await?
+  0
+}
+
+use git::fixture
+use git::oid::{ Hash }
+use root::src::compared
+
+test "picks commits as git does" {
+  for hash in [Hash::Sha1, Hash::Sha256] {
+    let steps = [
+      "!config core.editor true",
+      "cherry-pick easy",
+      "cherry-pick easy",
+      "cherry-pick --skip",
+      "cherry-pick --allow-empty base",
+      "cherry-pick --keep-redundant-commits easy",
+      "!reset -q --hard base",
+      "cherry-pick easy",
+      "cherry-pick -x right~2",
+      "cherry-pick -n left",
+      "!reset -q --hard",
+      "cherry-pick left~2..left",
+      "!reset -q --hard base",
+      "cherry-pick -s -e left",
+      // With conflicts.
+      "cherry-pick right~1",
+      "cherry-pick easy~1",
+      "cherry-pick --abort",
+      "cherry-pick right~1 easy~1",
+      "cherry-pick --skip",
+      "cherry-pick right~3..right",
+      "cherry-pick --quit",
+      "!reset -q --hard",
+      "cherry-pick right~1 easy~1",
+      "!checkout -q --ours both data",
+      "!add -A",
+      "cherry-pick --continue",
+      "cherry-pick right~1",
+      ">both solved",
+      "!commit -qam solved",
+      "cherry-pick --continue",
+      "cherry-pick --abort",
+      "cherry-pick -Xtheirs right~1",
+      "cherry-pick cross/two",
+      "cherry-pick -m 1 cross/two",
+      "cherry-pick -m 3 cross/two",
+      "cherry-pick -m 1 easy",
+      ">docs/x mine",
+      "cherry-pick easy",
+      "!add docs/x",
+      "cherry-pick again",
+      "!reset -q --hard",
+      "cherry-pick none",
+      "cherry-pick --abort",
+      "cherry-pick --ff again~2",
+      "!checkout -q --detach base",
+      "cherry-pick --ff again~2",
+      "cherry-pick left..again",
+    ]
+    with let ours = fixture::parted(hash).await? {
+      with let theirs = fixture::parted(hash).await? {
+        let setup = compared::as_git(ours)
+        let run = f(args: [string]): Task<Result<(i32, Option<string>), Error>> =
+          (run(setup, args.slice(1)).await?, Option::None)
+        compared::played(ours, theirs, steps, run).await?
+      }
+    }
+  }
+}

@@ -1,0 +1,306 @@
+// Patterns such as `v1.*` and `src/**/*.ds`, as git matches them.
+
+// What a pattern is made of, in order.
+enum Piece {
+  One(u8),
+  Any, // `?`: any one, but `/` if `paths`
+  Set { ranges: [(u8, u8)], negated: boolean }, // `[a-z]`
+  Run, // `*`: any number, but no `/` if `paths`
+  Across, // `**`: any number of anything
+  Folders, // `**/`: nothing, or anything that ends in `/`
+  Never, // a `[` with no `]`, or a `\` with nothing after it, which nothing matches
+}
+
+// A pattern that's been read. With `paths`, only `**` goes across a `/`.
+pub struct Glob { pieces: [Piece], paths: boolean, any_case: boolean }
+
+pub f compile(pattern: bytes, paths: boolean = false, any_case: boolean = false): Glob {
+  let none: [Piece] = []
+  let length = pattern.length()
+  let read = while s.at < length |{ at: 0i32, pieces: none }| |s| {
+    let byte = pattern[s.at]
+    if byte == 92u8 {
+      // (There's nothing for one at the end to be before, so then nothing matches.)
+      let piece = if s.at + 1 < length { Piece::One(pattern[s.at + 1]) } else { Piece::Never }
+      { at: s.at + 2, pieces: s.pieces.push(piece) }
+    } else if byte == 63u8 {
+      { at: s.at + 1, pieces: s.pieces.push(Piece::Any) }
+    } else if byte == 91u8 {
+      set_at(pattern, s.at, s.pieces)
+    } else if byte == 42u8 {
+      let end = while i < length && pattern[i] == 42u8 |s.at| |i| i + 1
+      let starts = s.at == 0 || pattern[s.at - 1] == 47u8
+      let is_folders = end < length && pattern[end] == 47u8
+      if !paths {
+        { at: end, pieces: s.pieces.push(Piece::Across) }
+      }
+      // `**` counts only as all there is between slashes.
+      else if end - s.at < 2 || !starts || end < length && !is_folders {
+        { at: end, pieces: s.pieces.push(Piece::Run) }
+      } else if is_folders {
+        { at: end + 1, pieces: s.pieces.push(Piece::Folders) }
+      } else {
+        { at: end, pieces: s.pieces.push(Piece::Across) }
+      }
+    } else {
+      { at: s.at + 1, pieces: s.pieces.push(Piece::One(byte)) }
+    }
+  }
+  Glob { pieces: read.pieces, paths, any_case }
+}
+
+let CLASSES: [(bytes, [(u8, u8)])] = [
+  (b"alpha", [(65u8, 90u8), (97u8, 122u8)]),
+  (b"digit", [(48u8, 57u8)]),
+  (b"alnum", [(48u8, 57u8), (65u8, 90u8), (97u8, 122u8)]),
+  (b"upper", [(65u8, 90u8)]),
+  (b"lower", [(97u8, 122u8)]),
+  (b"space", [(9u8, 13u8), (32u8, 32u8)]),
+  (b"blank", [(9u8, 9u8), (32u8, 32u8)]),
+  (b"punct", [(33u8, 47u8), (58u8, 64u8), (91u8, 96u8), (123u8, 126u8)]),
+  (b"xdigit", [(48u8, 57u8), (65u8, 70u8), (97u8, 102u8)]),
+  (b"print", [(32u8, 126u8)]),
+  (b"graph", [(33u8, 126u8)]),
+  (b"cntrl", [(0u8, 31u8), (127u8, 127u8)]),
+]
+
+f set_at(pattern: bytes, at: i32, pieces: [Piece]): { at: i32, pieces: [Piece] } {
+  let length = pattern.length()
+  let negated = at + 1 < length && (pattern[at + 1] == 33u8 || pattern[at + 1] == 94u8)
+  let start = if negated { at + 2 } else { at + 1 }
+  let none: [(u8, u8)] = []
+  // (A `]` that comes first is one of the set.)
+  let read = while s.at < length && !s.broken && (pattern[s.at] != 93u8 || s.at == start) |{
+    at: start,
+    ranges: none,
+    broken: false,
+  }| |s| {
+    let close = if pattern.slice(s.at, s.at + 2) == b"[:" {
+      find(pattern, b":]", s.at + 2)
+    } else {
+      -1
+    }
+    if close >= 0 {
+      let name = pattern.slice(s.at + 2, close)
+      match CLASSES.find(f(class) = class.0 == name) {
+        Option::Some(class) => { at: close + 2, ranges: s.ranges + class.1, broken: false },
+        Option::None => { ...s, broken: true },
+      }
+    } else {
+      let from = if pattern[s.at] == 92u8 && s.at + 1 < length { s.at + 1 } else { s.at }
+      if from + 2 < length && pattern[from + 1] == 45u8 && pattern[from + 2] != 93u8 {
+        let to = if pattern[from + 2] == 92u8 && from + 3 < length { from + 3 } else { from + 2 }
+        { at: to + 1, ranges: s.ranges.push((pattern[from], pattern[to])), broken: false }
+      } else {
+        { at: from + 1, ranges: s.ranges.push((pattern[from], pattern[from])), broken: false }
+      }
+    }
+  }
+  if read.broken || read.at >= length {
+    { at: length, pieces: pieces.push(Piece::Never) }
+  } else {
+    { at: read.at + 1, pieces: pieces.push(Piece::Set { ranges: read.ranges, negated }) }
+  }
+}
+
+f find(data: bytes, what: bytes, from: i32): i32 {
+  let last = data.length() - what.length()
+  let at = while i <= last && data.slice(i, i + what.length()) != what |from| |i| i + 1
+  if at <= last { at } else { -1 }
+}
+
+impl Glob {
+  // Whether all of `text` matches. This follows every way it could at once, so no pattern is slow.
+  f matches(self, text: bytes): boolean {
+    let count = self.pieces.length()
+    let nowhere = for _ in 0..=count { false }
+    let done = for byte in text.to_array() |entered(
+      self,
+      nowhere,
+      0,
+    )| |at| for i in 0..count where at[i] |nowhere| |next| match self.pieces[i] {
+      Piece::One(own) => if own == byte || self.any_case && lowered(own) == lowered(byte) {
+        entered(self, next, i + 1)
+      } else {
+        next
+      },
+      Piece::Any => if byte != 47u8 || !self.paths { entered(self, next, i + 1) } else { next },
+      Piece::Set { ranges, negated } => {
+        let is_in =
+          ranges.any(f(range) = byte >= range.0 && byte <= range.1)
+            || self.any_case && ranges.any(f(range) = is_either(byte, range))
+        if is_in != negated && (byte != 47u8 || !self.paths) {
+          entered(self, next, i + 1)
+        } else {
+          next
+        }
+      },
+      Piece::Run => if byte != 47u8 { entered(self, next, i) } else { next },
+      Piece::Across => entered(self, next, i),
+      Piece::Folders => if byte == 47u8 { entered(self, next, i) } else { next.set(i, true) },
+      Piece::Never => next,
+    }
+    done[count]
+  }
+}
+
+pub f matches(pattern: string, text: string): boolean =
+  compile(pattern.to_bytes()).matches(text.to_bytes())
+
+// `at` with the piece `i` next, and those after it if it can be of nothing.
+f entered(glob: Glob, at: [boolean], i: i32): [boolean] {
+  let next = at.set(i, true)
+  if i == glob.pieces.length() {
+    next
+  } else {
+    match glob.pieces[i] {
+      Piece::Run | Piece::Across | Piece::Folders => entered(glob, next, i + 1),
+      _ => next,
+    }
+  }
+}
+
+// Whether these are the same but for which letters are capitals.
+pub f same_letters(one: bytes, other: bytes): boolean =
+  one.length() == other.length()
+    && for i in 0..one.length() |true| |same| same && lowered(one[i]) == lowered(other[i])
+
+f lowered(byte: u8): u8 = if byte >= 65u8 && byte <= 90u8 { byte + 32u8 } else { byte }
+
+f is_either(byte: u8, range: (u8, u8)): boolean {
+  let low = lowered(byte)
+  let high = if low >= 97u8 && low <= 122u8 { low - 32u8 } else { low }
+  low >= range.0 && low <= range.1 || high >= range.0 && high <= range.1
+}
+
+// Whether it has anything but itself to match.
+pub f is_pattern(text: string): boolean =
+  text.contains("*") || text.contains("?") || text.contains("[") || text.contains("\\")
+
+use fixture
+use oid::{ Hash }
+
+let TEXTS = [
+  "a",
+  "ab",
+  "abc",
+  "b",
+  "a-b",
+  "a/b",
+  "a/b/c",
+  "a/x/y/c",
+  "x/a",
+  "x/y/a",
+  "A",
+  "aBc",
+  "a^",
+  "1",
+  "a1z",
+  "foo/bar",
+  "foo/bar/baz",
+  "foobar",
+  "-",
+  "a!",
+  "a,b",
+  "a/",
+  "a]b",
+]
+
+let PATTERNS = [
+  "a",
+  "?",
+  "*",
+  "a*",
+  "*b",
+  "a*c",
+  "a?b",
+  "a/*",
+  "a/**",
+  "**/a",
+  "**/c",
+  "a/**/c",
+  "a**c",
+  "**",
+  "**/*",
+  "*/a",
+  "x/**/a",
+  "foo/**",
+  "f**r",
+  "foo**bar",
+  "[a-c]",
+  "[!a]",
+  "[^a-z]*",
+  "a[!b]*",
+  "a[/]b",
+  "a[!x]b",
+  "[[:digit:]]",
+  "[[:upper:]]*",
+  "a[[:alnum:]]z",
+  "[[:none:]]",
+  "a[]]b",
+  "a[]-]b",
+  "[",
+  "a[b",
+  "\\a",
+  "a\\*",
+  "[\\a]",
+  "[a-\\c]",
+  "[-]",
+  "[a-]",
+  "",
+  "a//b",
+  "***/a",
+  "a*/*c",
+  "*/*/*",
+  "a\\",
+  "**a",
+  "a[,-.]b",
+]
+
+// `git tag --list` matches whole names, and `git for-each-ref` has the rules for paths.
+test "matches what git does" {
+  with let made = fixture::empty(Hash::Sha1).await? {
+    made.commit("One", "a.txt", "a").await?
+    // A name can't be a folder too, so each is in a folder of its own, as is each pattern.
+    for i in 0..TEXTS.length() {
+      // (Some can't be a ref.)
+      match made.git(["update-ref", "refs/tags/${i}/${TEXTS[i]}", "HEAD"]).await {
+        Result::Ok(_) => {},
+        Result::Err(_) => {},
+      }
+    }
+    let names = made.git(["tag", "--list"]).await?.lines()
+    assert(names.length() > 18)
+    for pattern in PATTERNS where pattern != "" {
+      let own = for i in 0..TEXTS.length() { "${i}/${pattern}" }
+      let across = made.git(["tag", "--list"] + own).await?.lines()
+      let paths = made
+        .git(
+          ["for-each-ref", "--format=%(refname:lstrip=2)"] + for one in own { "refs/tags/" + one },
+        ).await?
+        .lines()
+      for name in names {
+        let one = name.slice(0, name.index_of("/") + 1) + pattern
+        assert(matches(one, name) == across.contains(name), "`${one}` and `${name}`")
+        // (That takes the start of a name too, if it's written out.)
+        if is_pattern(pattern) {
+          assert(
+            compile(one.to_bytes(), paths=true).matches(name.to_bytes()) == paths.contains(name),
+            "`${one}` and the path `${name}`",
+          )
+        }
+      }
+    }
+  }
+}
+
+test "takes no notice of case when asked not to, and is never slow" {
+  let glob = compile(b"Mak*[a-f]ILE", any_case=true)
+  assert(
+    glob.matches(b"mAKEfile")
+      && glob.matches(b"make-File")
+      && !glob.matches(b"mAKile")
+      && compile(b"MAKE[F]ile", any_case=true).matches(b"makefile"),
+  )
+  assert(!matches("a*".repeat(30) + "b", "a".repeat(500)))
+}

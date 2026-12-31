@@ -1,0 +1,391 @@
+// What's different between a commit, the index and the working tree.
+use config
+use error::{ GitError }
+use file
+use fs
+use fs::{ Lock }
+use index
+use index::{ Entry, Index }
+use object
+use object::{ Kind }
+use oid::{ Oid }
+use pathspec
+use pathspec::{ Pathspec }
+use rename
+use rename::{ Side }
+use repository
+use repository::{ Repo }
+use revision
+use time
+use tree
+use untracked
+use untracked::{ Ignored, Others }
+use worktree
+use worktree::{ Current }
+
+// What was done to a file.
+// (`Copied` is only for `diff`.)
+pub enum Change { Added, Deleted, Modified, Retyped, Moved, Copied, Clash }
+
+// Which untracked files to look for. `Folders` has those in a folder with nothing else in it as one.
+pub enum Untracked { None, Folders, Each }
+
+pub struct Look {
+  paths: Pathspec = pathspec::ALL,
+  untracked: Untracked = Untracked::Folders,
+  ignored: Ignored = Ignored::Hidden, // `Only` isn't one of the choices here
+  moves: boolean = true,
+  move_look: rename::Look = rename::Look {},
+}
+
+// A file as one side has it: its mode is 0 if it has none.
+pub struct Version { mode: i32, id: Oid }
+
+// What's different in a submodule.
+pub struct Inside { commit: boolean, changed: boolean, untracked: boolean }
+
+pub let NOTHING_INSIDE = Inside { commit: false, changed: false, untracked: false }
+
+pub struct Row {
+  path: bytes,
+  staged: Option<Change>, // from the commit to the index
+  changed: Option<Change>, // from the index to the working tree
+  from: bytes, // where it was before, for one that's `Moved`
+  score: i32, // how much of that is the same: see rename.ds
+  head: Version,
+  index: Version,
+  mode: i32, // in the working tree
+  stages: [Entry], // for a `Clash`
+  inside: Inside,
+}
+
+pub struct Status {
+  rows: [Row], // by path
+  others: Others,
+  index: Index, // as it's to be written, if `fresher`
+  from: number, // when we began to read files, in milliseconds
+  fresher: boolean, // whether files were found to be as the index says, but not as they were then
+}
+
+// `head` is the tree to compare the index with, or `None` if there are no commits yet.
+pub f find(repo: Repo, top: string, head: Option<Oid>, look: Look): Task<Result<Status, GitError>> {
+  let from = time::now()
+  let index = index::open(repo.index, repo.hash).await?
+  let current = worktree::compare(repo, top, index, index.entries).await?
+  let is_asked = f(entry: Entry) =
+    look.paths.is_all() || matches(look.paths, entry.path, entry.mode)
+  let apart = tree::against(repo.store, head, index).await?
+  let of = f(entries: [Entry]) = for entry in entries where is_asked(entry) { entry }
+  let staged = staged(repo, of(apart.old), of(apart.new), look).await?
+  let changed = changed(repo, top, index, current, is_asked, look).await?
+  let others = if look.untracked is Untracked::None {
+    Others { files: [], ignored: [], closed: [] }
+  } else {
+    let own = untracked::Look {
+      paths: look.paths,
+      folded: look.untracked is Untracked::Folders,
+      ignored: look.ignored,
+    }
+    untracked::find(repo, top, index, own, files=worktree::files_of(index.entries, current)).await?
+  }
+  Status {
+    rows: joined(staged, changed),
+    others,
+    index: worktree::refreshed(index, current).with_known(apart.known),
+    from,
+    fresher: worktree::is_stale(index, current),
+  }
+}
+
+// Whether `paths` are for this one. A submodule is a folder too.
+pub f matches(paths: Pathspec, path: bytes, mode: i32): boolean =
+  paths.matches(path) || mode == object::SUBMODULE && paths.matches(path + b"/")
+
+// The type a mode is of. Files have the same one whether or not they can be run.
+f type_of(mode: i32): i32 = mode & 0xf000
+
+f nothing(repo: Repo): Version = Version { mode: 0, id: repo.hash.zero() }
+
+f row(repo: Repo, path: bytes): Row = Row {
+  path,
+  staged: Option::None,
+  changed: Option::None,
+  from: b"",
+  score: 0,
+  head: nothing(repo),
+  index: nothing(repo),
+  mode: 0,
+  stages: [],
+  inside: NOTHING_INSIDE,
+}
+
+// From the commit's files, `old`, to the index's, `new`: both are by path.
+pub f staged(repo: Repo, old: [Entry], new: [Entry], look: Look): Task<Result<[Row], GitError>> {
+  let none: [Row] = []
+  let version = f(entry: Entry) = Version { mode: entry.mode, id: entry.id }
+  let start = { at: 0i32, rows: none }
+  let gone = f(s: { at: i32, rows: [Row] }, end: Option<bytes>) = while s.at < old.length()
+    && match end { Option::Some(end) => old[s.at].path < end, Option::None => true } |s| |s| {
+    let entry = old[s.at]
+    let own = Row {
+      ...row(repo, entry.path),
+      staged: Option::Some(Change::Deleted),
+      head: version(entry),
+    }
+    { at: s.at + 1, rows: s.rows.push(own) }
+  }
+  // (One that's only promised is as if it weren't there.)
+  let done = for entry in new where !entry.intended |start| |s| {
+    let s = gone(s, Option::Some(entry.path))
+    let is_there = s.at < old.length() && old[s.at].path == entry.path
+    let last = s.rows.length() - 1
+    if entry.stage > 0 {
+      if last >= 0 && s.rows[last].path == entry.path {
+        let stages = s.rows[last].stages.push(entry)
+        { ...s, rows: s.rows.set(last, Row { ...s.rows[last], stages }) }
+      } else {
+        let own = Row {
+          ...row(repo, entry.path),
+          staged: Option::Some(Change::Clash),
+          stages: [entry],
+        }
+        { at: if is_there { s.at + 1 } else { s.at }, rows: s.rows.push(own) }
+      }
+    } else if !is_there {
+      let own = Row {
+        ...row(repo, entry.path),
+        staged: Option::Some(Change::Added),
+        index: version(entry),
+      }
+      { ...s, rows: s.rows.push(own) }
+    } else {
+      let before = old[s.at]
+      if before.mode == entry.mode && before.id == entry.id {
+        { ...s, at: s.at + 1 }
+      } else {
+        let kind = if type_of(before.mode) != type_of(entry.mode) {
+          Change::Retyped
+        } else {
+          Change::Modified
+        }
+        let own = Row {
+          ...row(repo, entry.path),
+          staged: Option::Some(kind),
+          head: version(before),
+          index: version(entry),
+        }
+        { at: s.at + 1, rows: s.rows.push(own) }
+      }
+    }
+  }
+  let rows = gone(done, Option::None).rows
+  if !look.moves {
+    rows
+  } else {
+    let from = for i in 0..rows.length() where rows[i].staged == Option::Some(Change::Deleted) { i }
+    let to = for i in 0..rows.length() where rows[i].staged == Option::Some(Change::Added) { i }
+    let moves = rename::find(
+      for i in from { Side { path: rows[i].path, mode: rows[i].head.mode, id: rows[i].head.id } },
+      for i in to { Side { path: rows[i].path, mode: rows[i].index.mode, id: rows[i].index.id } },
+      look.move_look,
+      f(side: Side): Task<Result<bytes, GitError>> =
+        repo.store.read_kind(side.id, Kind::Blob).await?,
+    ).await?
+    let moved = for move in moves |rows| |rows| rows.set(to[move.to], Row {
+      ...rows[to[move.to]],
+      staged: Option::Some(Change::Moved),
+      from: rows[from[move.from]].path,
+      score: move.score,
+      head: rows[from[move.from]].head,
+    })
+    let none: Map<i32, boolean> = [:]
+    let sources = for move in moves |none| |all| all.set(from[move.from], true)
+    for i in 0..moved.length() where !sources.has(i) { moved[i] }
+  }
+}
+
+// From the index to the working tree.
+pub f changed(
+  repo: Repo,
+  top: string,
+  index: Index,
+  current: [Current],
+  is_asked: f(Entry): boolean,
+  look: Look,
+): Task<Result<[Row], GitError>> {
+  let none: [Row] = []
+  // (Most are as they were. In a submodule there may be more to say.)
+  let may_differ = f(i: i32): boolean =
+    !current[i].same
+      || index.entries[i].stage > 0
+      || index.entries[i].intended
+      || index.entries[i].mode == object::SUBMODULE
+  let rows = for i in 0..index.entries.length() where may_differ(i)
+    && is_asked(index.entries[i]) |none| |rows| {
+    let entry = index.entries[i]
+    // (Git shows a pipe, or anything else that's odd, as a file.)
+    let now = if current[i].mode == worktree::ODD {
+      Current { ...current[i], mode: object::FILE }
+    } else {
+      current[i]
+    }
+    let last = rows.length() - 1
+    let start = Row {
+      ...row(repo, entry.path),
+      index: Version { mode: entry.mode, id: entry.id },
+      mode: now.mode,
+    }
+    if entry.stage > 0 {
+      if last >= 0 && rows[last].path == entry.path {
+        rows
+      } else {
+        rows.push(Row { ...start, index: nothing(repo), changed: Option::Some(Change::Clash) })
+      }
+    } else if entry.intended {
+      if now.mode == 0 {
+        rows.push(Row { ...start, changed: Option::Some(Change::Deleted) })
+      } else {
+        rows.push(Row { ...start, index: nothing(repo), changed: Option::Some(Change::Added) })
+      }
+    } else if now.mode == 0 {
+      rows.push(Row { ...start, changed: Option::Some(Change::Deleted) })
+    } else {
+      let inside = if entry.mode == object::SUBMODULE && now.mode == object::SUBMODULE {
+        inside(repo, top, entry, now).await?
+      } else {
+        NOTHING_INSIDE
+      }
+      if now.same && inside == NOTHING_INSIDE {
+        rows
+      } else {
+        let kind = if type_of(now.mode) != type_of(entry.mode) {
+          Change::Retyped
+        } else {
+          Change::Modified
+        }
+        rows.push(Row { ...start, changed: Option::Some(kind), inside })
+      }
+    }
+  }
+  let to = for i in 0..rows.length() where rows[i].changed == Option::Some(Change::Added) { i }
+  if !look.moves || to.length() == 0 {
+    rows
+  } else {
+    let from = for i in 0..rows.length() where rows[i].changed == Option::Some(Change::Deleted) {
+      i
+    }
+    let here = worktree::contents(repo, top, index, for i in to { rows[i].path }).await?
+    let new = for i in 0..to.length() {
+      Side {
+        path: rows[to[i]].path,
+        mode: rows[to[i]].mode,
+        id: object::id_of(repo.hash, Kind::Blob, here[i]),
+      }
+    }
+    let moves = rename::find(
+      for i in from { Side { path: rows[i].path, mode: rows[i].index.mode, id: rows[i].index.id } },
+      new,
+      look.move_look,
+      f(side: Side): Task<Result<bytes, GitError>> = match new.position(
+        f(one) = one.path == side.path,
+      ) {
+        Option::Some(at) => here[at],
+        Option::None => repo.store.read_kind(side.id, Kind::Blob).await?,
+      },
+    ).await?
+    let moved = for move in moves |rows| |rows| rows.set(to[move.to], Row {
+      ...rows[to[move.to]],
+      changed: Option::Some(Change::Moved),
+      from: rows[from[move.from]].path,
+      score: move.score,
+      index: rows[from[move.from]].index,
+    })
+    let none: Map<i32, boolean> = [:]
+    let sources = for move in moves |none| |all| all.set(from[move.from], true)
+    for i in 0..moved.length() where !sources.has(i) { moved[i] }
+  }
+}
+
+// What's different in the submodule at `entry`, if it's checked out.
+pub f inside(repo: Repo, top: string, entry: Entry, now: Current): Task<Result<Inside, GitError>> {
+  let place = worktree::place(top, entry.path).to_text_lossy()
+  let folder = repository::folder_in(place).await?
+  if folder == "" || !repository::is_nested(place.to_bytes()).await? {
+    NOTHING_INSIDE
+  } else {
+    let user = config::of_user().await?
+    let own = repository::at(folder, Option::Some(place), user).await?
+    let all = find(own, place, head_tree(own).await?, Look { moves: false }).await?
+    // One in it that only has new files in it isn't a change.
+    let is_change = f(row: Row) =
+      !(row.staged is Option::None)
+        || row.inside == NOTHING_INSIDE
+        || row.inside.commit
+        || row.inside.changed
+    Inside {
+      commit: !now.same,
+      changed: all.rows.any(is_change),
+      untracked: all.others.files.length() > 0 || all.rows.any(f(row) = row.inside.untracked),
+    }
+  }
+}
+
+// The tree of the commit that's checked out, or `None` if there are none yet.
+pub f head_tree(repo: Repo): Task<Result<Option<Oid>, GitError>> =
+  match repo.refs.resolve("HEAD").await? {
+    Option::Some(head) => revision::peel(repo.store, head.id, Option::Some(Kind::Tree)).await?,
+    Option::None => Option::None,
+  }
+
+// One row for each path that's in either. Both are by path, but for what was moved.
+f joined(staged: [Row], changed: [Row]): [Row] {
+  let none: Map<bytes, Row> = [:]
+  let start = for row in staged |none| |all| all.set(row.path, row)
+  let all = for row in changed |start| |all| match all.get(row.path) {
+    Option::Some(own) => {
+      let is_moved = row.from.length() > 0
+      all.set(row.path, Row {
+        ...own,
+        changed: row.changed,
+        from: if own.from.length() > 0 || !is_moved { own.from } else { row.from },
+        score: if own.from.length() > 0 || !is_moved { own.score } else { row.score },
+        index: if own.staged is Option::Some && own.index.mode != 0 {
+          own.index
+        } else {
+          row.index
+        },
+        mode: row.mode,
+        inside: row.inside,
+      })
+    },
+    Option::None => all.set(row.path, row),
+  }
+  for path in all.keys().sort() {
+    match all.get(path) { Option::Some(row) => row, Option::None => changed[0] }
+  }
+}
+
+// Writes the index anew if what's in it of files is out of date, so that it's quicker the next time. It does
+// nothing if another program is changing it, or has, or if it would have to wait: see `worktree::sure`.
+pub f save(repo: Repo, top: string, status: Status): Task<boolean> = if !status.fresher
+  || worktree::is_ending() {
+  false
+} else {
+  let saved = fs::locked(repo.index, f(lock: Lock): Task<Result<boolean, GitError>> {
+    match file::info(repo.index).await {
+      Result::Ok(info) => if info.modified_ns == status.index.written {
+        lock.replace(
+          index::write(
+            worktree::sure(top, status.index, status.from).await,
+            repo.hash,
+            summed=index::is_summed(repo.config),
+          ),
+        ).await?
+      } else {
+        false
+      },
+      Result::Err(_) => false,
+    }
+  }).await
+  match saved { Result::Ok(saved) => saved, Result::Err(_) => false }
+}

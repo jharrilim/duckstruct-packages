@@ -1,0 +1,913 @@
+// Merging two trees that were made from the same one. A file that one side moved and the other changed is merged where
+// it is now, and a file that one side put in a folder that the other moved goes along with it.
+use contents
+use contents::{ Ending, Manner, Texts }
+use root::src::attributes
+use root::src::diff::lines
+use root::src::error::{ GitError }
+use root::src::index
+use root::src::index::{ Entry }
+use root::src::merge::renames
+use root::src::merge::renames::{ Given }
+use root::src::merge::sides
+use root::src::merge::sides::{ ALL, BASE, Gathered, Item, OURS, THEIRS, Version }
+use root::src::merge::texts
+use root::src::merge::texts::{ Favor, Names, Style }
+use root::src::object
+use root::src::object::{ Kind, TreeEntry }
+use root::src::oid::{ Oid }
+use root::src::rename::{ Move, Side }
+use root::src::repository::{ Repo }
+
+// What becomes of a file that one side put in a folder that the other moved: it goes along, it does but that's a
+// conflict, so that someone looks at it, or it stays.
+pub enum Along { Goes, Asks, Stays }
+
+pub struct Look {
+  names: Names, // what to call the two sides, and what they were made from
+  favor: Favor = Favor::None,
+  style: Style = Style::Merge,
+  lines: lines::Look = lines::Look { by_rarest: true, by_indent: false },
+  finds_moves: boolean = true,
+  moves: renames::Look = renames::Look {},
+  along: Along = Along::Asks,
+  renormalizes: boolean = false,
+}
+
+// What's said of a file. `kind` is what sort of thing it is, and `paths` those that it's about.
+pub struct Said { kind: string, paths: [bytes], text: bytes, is_hint: boolean }
+
+pub struct Merged {
+  tree: Oid, // with conflicts as they're to be in the files
+  is_clean: boolean,
+  conflicts: [Entry], // the sides of each, as an index has them
+  said: [Said], // by path
+  submodules: [bytes], // those that have to be merged by hand
+  over: i32 = 0, // if it's more than 0, moved files weren't looked for, as there were too many: see renames.ds
+}
+
+struct Work {
+  paths: Map<bytes, Item>,
+  said: Map<bytes, [Said]>,
+  is_clean: boolean,
+  conflicts: [bytes], // those that are left
+  submodules: [bytes], // those of them that are submodules
+  folders: Map<bytes, [TreeEntry]>, // what's to be in each
+}
+
+// What doesn't change along the way. `depth` is how far in it is, if it's a merge of what others were made from.
+struct Around { repo: Repo, manner: Manner, look: Look, depth: i32 }
+
+// A file that was moved, or that's to go along with a folder. `side` is whose it is.
+struct Moved { from: bytes, to: bytes, side: i32, is_new: boolean }
+
+// `text` with each of `parts` in place of a `%`.
+f worded(text: string, parts: [bytes]): bytes {
+  let pieces = text.split("%")
+  for i in 1..pieces.length() |pieces[0].to_bytes()| |all| all + parts[i - 1] + pieces[i].to_bytes()
+}
+
+f say(
+  s: Work,
+  around: Around,
+  kind: string,
+  paths: [bytes],
+  text: string,
+  parts: [bytes],
+  is_hint: boolean = false,
+): Work = if around.depth > 0 {
+  s
+} else {
+  let own = match s.said.get(paths[0]) { Option::Some(own) => own, Option::None => [] }
+  let one = Said { kind, paths, text: worded(text, parts), is_hint }
+  Work { ...s, said: s.said.set(paths[0], own.push(one)) }
+}
+
+// `trees` are the ids of what both were made from, ours and theirs. `top` is the top of the working tree, or "".
+pub f merge(
+  repo: Repo,
+  top: string,
+  trees: [Oid],
+  look: Look,
+  depth: i32 = 0,
+): Task<Result<Merged, GitError>> {
+  let gathered = sides::gather(repo.store, trees).await?
+  let manner = Manner {
+    config: repo.config,
+    attributes: attributes_of(repo, top, gathered, look.renormalizes).await?,
+    hash: repo.hash,
+    top,
+    look: texts::Look {
+      style: look.style,
+      favor: if depth > 0 { Favor::None } else { look.favor },
+      lines: look.lines,
+    },
+    is_inner: depth > 0,
+    renormalizes: look.renormalizes,
+  }
+  let around = Around { repo, manner, look, depth }
+  let start = Work {
+    paths: gathered.paths,
+    said: [:],
+    is_clean: true,
+    conflicts: [],
+    submodules: [],
+    folders: [:],
+  }
+  let found = moved(around, start, gathered).await?
+  let done = entries(around, renamed(around, found.s, found.moved).await?).await?
+  let of_all = match done.folders.get(b"") { Option::Some(all) => all, Option::None => [] }
+  let conflicts = done.conflicts.distinct().sort()
+  let sides = (for path in conflicts {
+    match done.paths.get(path) {
+      Option::Some(item) => for i in 0..3 where (item.files >> i) & 1 != 0 {
+        Entry { path, mode: item.sides[i].mode, id: item.sides[i].id, stage: i + 1 }
+      },
+      Option::None => [],
+    }
+  }).flatten()
+  Merged {
+    tree: repo.store.write(Kind::Tree, object::write_tree(of_all)).await?,
+    is_clean: done.is_clean && conflicts.length() == 0,
+    conflicts: sides,
+    said: (for path in done.said.keys().sort() {
+      match done.said.get(path) { Option::Some(said) => said, Option::None => [] }
+    }).flatten(),
+    submodules: done.submodules.distinct().sort(),
+    over: found.over,
+  }
+}
+
+// The working tree's `.gitattributes` count. What the merge has for the one at the top only does if files are to be changed
+// as if they'd been checked out.
+f attributes_of(
+  repo: Repo,
+  top: string,
+  all: Gathered,
+  renormalizes: boolean,
+): Task<Result<attributes::Attributes, GitError>> {
+  let name = b".gitattributes"
+  let nothing: [Entry] = []
+  let own = match if renormalizes { all.paths.get(name) } else { Option::None } {
+    Option::Some(item) => {
+      let version =
+        if item.is_done { item.result }
+        else if item.sides[1].mode != 0 { item.sides[1] }
+        else { item.sides[2] }
+      if version.mode & 0xf000 == 0x8000 {
+        [Entry { path: name, mode: version.mode, id: version.id }]
+      } else {
+        nothing
+      }
+    },
+    Option::None => nothing,
+  }
+  let none: Map<bytes, boolean> = [:]
+  let folders = for { key, value } in all.paths |none| |all| if value.is_done || value.files == 0 {
+    all
+  } else {
+    let folder = renames::folder_of(key)
+    if folder == b"" { all } else { all.set(folder + b"/", true) }
+  }
+  attributes::read(repo, top, index::Index { ...index::EMPTY, entries: own }, folders.keys()).await?
+}
+
+// What someone is told of the submodules that they have to merge. It's empty if there are none.
+pub f by_hand(submodules: [bytes]): bytes = if submodules.length() == 0 {
+  b""
+} else {
+  let names = for path in submodules |b""| |all| all + b" " + path
+  b"Recursive merging with submodules currently only supports trivial cases.\nPlease manually handle the merging of each conflicted submodule.\nThis can be accomplished with the following steps:\n - come back to superproject and run:\n\n      git add"
+    + names
+    + b"\n\n   to record the above merge or update\n - resolve any other conflicts in the superproject\n - commit the resulting index in the superproject\n"
+}
+
+f is_file(mode: i32): boolean = mode & 0xf000 == 0x8000
+
+f none(around: Around): Version = Version { mode: 0, id: around.repo.hash.zero() }
+
+f our_name(around: Around, side: i32): bytes =
+  if side == 1 { around.look.names.ours } else { around.look.names.theirs }
+
+// Finds what each side moved, and what goes along with a folder that the other one moved.
+f moved(
+  around: Around,
+  s: Work,
+  all: Gathered,
+): Task<Result<{ s: Work, moved: [Moved], over: i32 }, GitError>> {
+  let nothing: [Moved] = []
+  if !around.look.finds_moves
+    || all.ours.matters.length() == 0 && all.theirs.matters.length() == 0 {
+    { s, moved: nothing, over: 0i32 }
+  } else {
+    let empty = object::id_of(around.repo.hash, Kind::Blob, b"")
+    let store = around.repo.store
+    let read = f(side: Side): Task<Result<bytes, GitError>> =
+      store.read_kind(side.id, Kind::Blob).await?
+    let given = f(given: Given): Given = Given {
+      ...given,
+      gone: for side in given.gone where side.id != empty { side },
+      new: for side in given.new where side.id != empty { side },
+    }
+    let (our_given, their_given) = (given(all.ours), given(all.theirs))
+    let ours = renames::find(our_given, around.look.moves, read).await?
+    let theirs = renames::find(their_given, around.look.moves, read).await?
+    let follows = around.depth == 0 && !(around.look.along is Along::Stays)
+    let empty_folders: Map<bytes, bytes> = [:]
+    let first = if follows { gone_to(around, s, ours.folders) } else { { s, to: empty_folders } }
+    let second = if follows {
+      gone_to(around, first.s, theirs.folders)
+    } else {
+      { s: first.s, to: empty_folders }
+    }
+    // What both sides moved isn't for either to say.
+    let our_folders = for { key, value } in first.to |empty_folders| |to|
+      if second.to.has(key) { to } else { to.set(key, value) }
+    let their_folders = for { key, value } in second.to |empty_folders| |to|
+      if first.to.has(key) { to } else { to.set(key, value) }
+    let our_new = new_ones(our_given, all.ours, ours.moves, 1)
+    let their_new = new_ones(their_given, all.theirs, theirs.moves, 2)
+    let ours_go = going(our_new, their_folders)
+    let theirs_go = going(their_new, our_folders)
+    let one = along(around, second.s, our_new, their_folders, our_folders, ours_go, theirs_go)
+    let other = along(around, one.s, their_new, our_folders, their_folders, theirs_go, ours_go)
+    {
+      s: other.s,
+      moved: (one.moved + other.moved).sort_by(f(move) = move.from),
+      over: if ours.over > theirs.over { ours.over } else { theirs.over },
+    }
+  }
+}
+
+// Every file that a side added, in order, and where it was before if it was moved.
+f new_ones(given: Given, all: Given, moves: [Move], side: i32): [Moved] {
+  let none: Map<bytes, bytes> = [:]
+  let from = for { from, to } in moves |none| |all|
+    all.set(given.new[to].path, given.gone[from].path)
+  for { path } in all.new {
+    match from.get(path) {
+      Option::Some(old) => Moved { from: old, to: path, side, is_new: false },
+      Option::None => Moved { from: path, to: path, side, is_new: true },
+    }
+  }
+}
+
+// Where each folder that's gone went, if most of its files went to the same one.
+f gone_to(
+  around: Around,
+  s: Work,
+  folders: Map<bytes,Map<bytes, i32>>,
+): { s: Work, to: Map<bytes, bytes> } {
+  let nowhere: Map<bytes, bytes> = [:]
+  for { key, value } in folders |{ s, to: nowhere }| |all| {
+    let most = renames::most_likely(value)
+    if most.count == 0 {
+      all
+    } else if most.count == most.next {
+      let said = say(
+        Work { ...all.s, is_clean: false },
+        around,
+        "CONFLICT(directory rename unclear split)",
+        [key],
+        "CONFLICT (directory rename split): Unclear where to rename % to; it was renamed to multiple other directories, with no destination getting a majority of the files.",
+        [key],
+      )
+      { ...all, s: said }
+    } else {
+      { ...all, to: all.to.set(key, most.folder) }
+    }
+  }
+}
+
+// The folder that `path` was in and that's been moved, with where to.
+f folder_for(path: bytes, folders: Map<bytes, bytes>): Option<{ from: bytes, to: bytes }> {
+  let folder = while folder != b"" && !folders.has(folder) |renames::folder_of(path)| |folder|
+    renames::folder_of(folder)
+  match folders.get(folder) {
+    Option::Some(to) => Option::Some({ from: folder, to }),
+    Option::None => Option::None,
+  }
+}
+
+f put_in(path: bytes, from: bytes, to: bytes): bytes =
+  if to == b"" { path.slice(from.length() + 1) } else { to + path.slice(from.length()) }
+
+// Which files are to go to each path along with their folders.
+f going(new: [Moved], folders: Map<bytes, bytes>): Map<bytes, [bytes]> {
+  let nothing: Map<bytes, [bytes]> = [:]
+  if folders.length() == 0 {
+    nothing
+  } else {
+    for one in new |nothing| |all| match folder_for(one.to, folders) {
+      Option::Some({ from, to }) => {
+        let path = put_in(one.to, from, to)
+        let others = match all.get(path) { Option::Some(others) => others, Option::None => [] }
+        all.set(path, others.push(one.to).distinct().sort())
+      },
+      Option::None => all,
+    }
+  }
+}
+
+// Has what one side added go along with the folders that the other side moved.
+f along(
+  around: Around,
+  s: Work,
+  new: [Moved],
+  folders: Map<bytes, bytes>,
+  own_folders: Map<bytes, bytes>, // those that this side moved
+  go: Map<bytes, [bytes]>,
+  others_go: Map<bytes, [bytes]>,
+): { s: Work, moved: [Moved] } {
+  let nothing: [Moved] = []
+  let none: Map<bytes, boolean> = [:]
+  let done = for one in new |{ s, moved: nothing, told: none }| |all| {
+    let stays = if one.is_new { all } else { { ...all, moved: all.moved.push(one) } }
+    let found = if others_go.has(one.to) { Option::None } else { folder_for(one.to, folders) }
+    match found {
+      Option::None => stays,
+      Option::Some({ from, to }) => if own_folders.has(to) {
+        let s = say(
+          all.s,
+          around,
+          "Directory rename skipped since directory was renamed on both sides",
+          [from, one.to, to],
+          "WARNING: Avoiding applying % -> % rename to %, because % itself was renamed.",
+          [from, to, one.to, to],
+          is_hint=true,
+        )
+        { ...stays, s }
+      } else {
+        let path = put_in(one.to, from, to)
+        let same = match go.get(path) { Option::Some(same) => same, Option::None => [] }
+        let is_taken = match all.s.paths.get(path) {
+          Option::Some(item) =>
+            item.is_done || (item.files | item.folders) & (1i32 << one.side) != 0,
+          Option::None => false,
+        }
+        if all.told.has(path) {
+          { ...stays, s: Work { ...all.s, is_clean: false } }
+        } else if is_taken || same.length() > 1 {
+          let names = for i in 1..same.length() |same[0]| |names| names + b", " + same[i]
+          let s = Work { ...all.s, is_clean: false }
+          let s = if is_taken {
+            say(
+              s,
+              around,
+              "CONFLICT (file in way of directory rename)",
+              [path] + same,
+              "CONFLICT (implicit dir rename): Existing file/dir at % in the way of implicit directory rename(s) putting the following path(s) there: %.",
+              [path, names],
+            )
+          } else {
+            say(
+              s,
+              around,
+              "CONFLICT (directory rename collision)",
+              [path] + same,
+              "CONFLICT (implicit dir rename): Cannot map more than one path to %; implicit directory renames tried to put these paths there: %",
+              [path, names],
+            )
+          }
+          { ...stays, s, told: all.told.set(path, true) }
+        } else {
+          let s = taken_along(around, all.s, one, path)
+          { ...all, s, moved: all.moved.push(Moved { ...one, to: path }) }
+        }
+      },
+    }
+  }
+  { s: done.s, moved: done.moved }
+}
+
+// Has what's known of the file `one` be at `path` instead.
+f taken_along(around: Around, s: Work, one: Moved, path: bytes): Work = match s.paths.get(one.to) {
+  Option::None => s,
+  Option::Some(item) => {
+    let nothing = none(around)
+    let (side, bit) = (one.side, 1i32 << one.side)
+    let version = item.sides[side]
+    // (A folder may still be there.)
+    let left = if item.folders == 0 {
+      s.paths.remove(one.to)
+    } else {
+      s.paths.set(one.to, Item {
+        ...item,
+        files: item.files & (ALL - bit),
+        sides: item.sides.set(side, nothing),
+        same: 0,
+      })
+    }
+    let above = for folder in index::folders_of(path) where !left.has(folder) |left| |all|
+      all.set(folder, Item {
+        sides: [nothing, nothing, nothing],
+        names: [folder, folder, folder],
+        files: 0,
+        folders: ALL,
+        same: 0,
+        result: nothing,
+      })
+    let there = match above.get(path) {
+      Option::Some(there) => there,
+      Option::None => Item {
+        sides: [nothing, nothing, nothing],
+        names: [path, path, path],
+        files: 0,
+        folders: 0,
+        same: 0,
+        result: nothing,
+      },
+    }
+    let asks = around.look.along is Along::Asks
+    let item = Item {
+      ...there,
+      sides: there.sides.set(side, version),
+      names: there.names.set(side, item.names[side]),
+      files: there.files | bit,
+      same: if there.files == 0 { item.same & bit } else { there.same },
+      apart: there.apart || asks,
+    }
+    let s = Work { ...s, paths: above.set(path, item) }
+    let (own, other) = (our_name(around, side), our_name(around, 3 - side))
+    match (asks, one.is_new) {
+      (true, true) => say(
+        s,
+        around,
+        "CONFLICT (directory rename suggested)",
+        [path, one.to],
+        "CONFLICT (file location): % added in % inside a directory that was renamed in %, suggesting it should perhaps be moved to %.",
+        [one.to, own, other, path],
+        is_hint=true,
+      ),
+      (true, false) => say(
+        s,
+        around,
+        "CONFLICT (directory rename suggested)",
+        [path, one.to],
+        "CONFLICT (file location): % renamed to % in %, inside a directory that was renamed in %, suggesting it should perhaps be moved to %.",
+        [one.from, one.to, own, other, path],
+        is_hint=true,
+      ),
+      (false, true) => say(
+        s,
+        around,
+        "Path updated due to directory rename",
+        [path, one.to],
+        "Path updated: % added in % inside a directory that was renamed in %; moving it to %.",
+        [one.to, own, other, path],
+        is_hint=true,
+      ),
+      _ => say(
+        s,
+        around,
+        "Path updated due to directory rename",
+        [path, one.to],
+        "Path updated: % renamed to % in %, inside a directory that was renamed in %; moving it to %.",
+        [one.from, one.to, own, other, path],
+        is_hint=true,
+      ),
+    }
+  },
+}
+
+f get(s: Work, around: Around, path: bytes): Item = match s.paths.get(path) {
+  Option::Some(item) => item,
+  Option::None => Item {
+    sides: [none(around), none(around), none(around)],
+    names: [path, path, path],
+    files: 0,
+    folders: 0,
+    same: 0,
+    result: none(around),
+  },
+}
+
+f set(s: Work, path: bytes, item: Item): Work = Work { ...s, paths: s.paths.set(path, item) }
+
+// Brings what both sides have of a file that was moved together, at its new path.
+f renamed(around: Around, s: Work, all: [Moved]): Task<Result<Work, GitError>> =
+  (while t.at < all.length() |{ at: 0i32, s }| |t| {
+    let one = all[t.at]
+    let is_known = match t.s.paths.get(one.from) {
+      Option::Some(item) => !item.is_done && item.files != 0,
+      Option::None => false,
+    }
+    if !is_known || one.is_new {
+      { ...t, at: t.at + 1 }
+    } else if t.at + 1 < all.length() && all[t.at + 1].from == one.from {
+      { at: t.at + 2, s: on_both(around, t.s, one, all[t.at + 1]).await? }
+    } else {
+      { at: t.at + 1, s: on_one(around, t.s, one).await? }
+    }
+  }).s
+
+f gone(item: Item, around: Around): Item = Item { ...item, is_done: true, result: none(around) }
+
+f on_both(around: Around, s: Work, one: Moved, other: Moved): Task<Result<Work, GitError>> {
+  let from = one.from
+  let base = get(s, around, from)
+  if one.to == other.to {
+    let item = get(s, around, one.to)
+    let whole = Item { ...item, sides: item.sides.set(0, base.sides[0]), files: item.files | BASE }
+    set(set(s, one.to, whole), from, gone(base, around))
+  } else {
+    let ours = get(s, around, one.to)
+    let theirs = get(s, around, other.to)
+    let merged = content(
+      around,
+      s,
+      from,
+      [base.sides[0], ours.sides[1], theirs.sides[2]],
+      [from, one.to, other.to],
+      1 + 2 * around.depth,
+    ).await?
+    // (What isn't text can't be merged. Then each keeps its own.)
+    let is_whole = !merged.is_clean && merged.result == ours.sides[1]
+    let their_own = if is_whole { theirs.sides[2] } else { merged.result }
+    let s =
+      set(merged.s, one.to, Item { ...ours, sides: ours.sides.set(1, merged.result), apart: true })
+    let s = set(s, other.to, Item {
+      ...get(s, around, other.to),
+      sides: theirs.sides.set(2, their_own),
+      apart: true,
+    })
+    let s = set(s, from, Item { ...get(s, around, from), apart: true })
+    say(
+      s,
+      around,
+      "CONFLICT (rename/rename)",
+      [from, one.to, other.to],
+      "CONFLICT (rename/rename): % renamed to % in % and to % in %.",
+      [from, one.to, around.look.names.ours, other.to, around.look.names.theirs],
+    )
+  }
+}
+
+f on_one(around: Around, s: Work, one: Moved): Task<Result<Work, GitError>> {
+  let { from, to, side } = one
+  let other = 3 - side
+  let (old, new) = (get(s, around, from), get(s, around, to))
+  let is_gone = old.files == BASE
+  let is_retyped = !is_gone && is_file(old.sides[other].mode) != is_file(new.sides[side].mode)
+  let is_taken = new.files & (1i32 << other) != 0 && !is_retyped
+  let says_gone = f(s: Work): Work = say(
+    s,
+    around,
+    "CONFLICT (rename/delete)",
+    [to, from],
+    "CONFLICT (rename/delete): % renamed to % in %, but deleted in %.",
+    [from, to, our_name(around, side), our_name(around, other)],
+  )
+  if is_taken && !is_gone {
+    let names = [from, from, from].set(side, to)
+    let sides = [old.sides[0], old.sides[0], old.sides[0]]
+      .set(side, new.sides[side])
+      .set(other, old.sides[other])
+    let merged = content(around, s, from, sides, names, 1 + 2 * around.depth).await?
+    let s = set(merged.s, to, Item { ...new, sides: new.sides.set(side, merged.result) })
+    let s = set(s, from, gone(old, around))
+    if merged.is_clean {
+      s
+    } else {
+      say(
+        s,
+        around,
+        "CONFLICT (rename involved in collision)",
+        [to, from],
+        "CONFLICT (rename involved in collision): rename of % -> % has content conflicts AND collides with another path; this may result in nested conflict markers.",
+        [from, to],
+      )
+    }
+  } else if is_taken {
+    says_gone(set(set(s, to, Item { ...new, apart: true }), from, gone(old, around)))
+  } else {
+    let whole = Item {
+      ...new,
+      sides: new.sides.set(0, old.sides[0]),
+      names: new.names.set(0, from),
+      files: new.files | BASE,
+    }
+    if is_retyped {
+      let left = Item {
+        ...old,
+        sides: old.sides.set(0, none(around)),
+        files: old.files & (OURS | THEIRS),
+      }
+      set(set(s, to, whole), from, left)
+    } else if is_gone {
+      says_gone(set(set(s, to, Item { ...whole, apart: true }), from, gone(old, around)))
+    } else {
+      let whole = Item {
+        ...whole,
+        sides: whole.sides.set(other, old.sides[other]),
+        names: whole.names.set(other, from),
+        files: whole.files | (1i32 << other),
+      }
+      set(set(s, to, whole), from, gone(old, around))
+    }
+  }
+}
+
+struct Content { s: Work, result: Version, is_clean: boolean }
+
+// Merges what the three have, which on both sides is the same kind of thing. `names` are the paths it had there.
+f content(
+  around: Around,
+  s: Work,
+  path: bytes,
+  sides: [Version],
+  names: [bytes],
+  longer: i32,
+): Task<Result<Content, GitError>> {
+  let (base, ours, theirs) = (sides[0], sides[1], sides[2])
+  let is_even = ours.mode == theirs.mode || ours.mode == base.mode
+  let mode = if is_even { theirs.mode } else { ours.mode }
+  let is_agreed = is_even || theirs.mode == base.mode
+  let is_same_kind = base.mode & 0xf000 == ours.mode & 0xf000
+  let store = around.repo.store
+  if ours.id == theirs.id || ours.id == base.id {
+    Content { s, result: Version { mode, id: theirs.id }, is_clean: is_agreed }
+  } else if theirs.id == base.id {
+    Content { s, result: Version { mode, id: ours.id }, is_clean: is_agreed }
+  } else if is_file(ours.mode) {
+    let read = f(version: Version): Task<Result<bytes, GitError>> =
+      store.read_kind(version.id, Kind::Blob).await?
+    let texts = Texts {
+      base: if is_same_kind { read(base).await? } else { b"" },
+      ours: read(ours).await?,
+      theirs: read(theirs).await?,
+    }
+    let is_one = names[0] == names[1] && names[1] == names[2]
+    let own = around.look.names
+    let name = f(name: bytes, i: i32): bytes = if is_one { name } else { name + b":" + names[i] }
+    let called = Names {
+      ours: name(own.ours, 1),
+      base: name(own.base, 0),
+      theirs: name(own.theirs, 2),
+    }
+    let merged = contents::merge(around.manner, path, texts, called, longer=longer).await?
+    let s = if merged.ending is Ending::Binary {
+      say(
+        s,
+        around,
+        "CONFLICT (binary)",
+        [path],
+        "warning: Cannot merge binary files: % (% vs. %)",
+        [path, called.ours, called.theirs],
+      )
+    } else {
+      s
+    }
+    let id = store.write(Kind::Blob, merged.data).await?
+    Content {
+      s: say(s, around, "Auto-merging", [path], "Auto-merging %", [path], is_hint=true),
+      result: Version { mode, id },
+      is_clean: is_agreed && merged.ending is Ending::Clean,
+    }
+  } else if ours.mode == object::SUBMODULE {
+    let s = say(
+      s,
+      around,
+      "CONFLICT (submodule not initialized)",
+      [names[0]],
+      "Failed to merge submodule % (not checked out)",
+      [names[0]],
+    )
+    Content {
+      s: if around.depth > 0 { s } else { Work { ...s, submodules: s.submodules.push(names[0]) } },
+      result: if around.depth > 0 { base } else { Version { mode, id: ours.id } },
+      is_clean: false,
+    }
+  } else if around.depth > 0 {
+    Content { s, result: base, is_clean: false }
+  } else {
+    match around.look.favor {
+      Favor::Theirs => Content { s, result: Version { mode, id: theirs.id }, is_clean: is_agreed },
+      Favor::Ours => Content { s, result: Version { mode, id: ours.id }, is_clean: is_agreed },
+      _ => Content { s, result: Version { mode, id: ours.id }, is_clean: false },
+    }
+  }
+}
+
+// Decides on each path, from the inside out, and writes the trees they're in.
+f entries(around: Around, s: Work): Task<Result<Work, GitError>> {
+  let depth_of = f(path: bytes): i32 = path.split(b"/").length()
+  let paths = s.paths.keys().sort().sort_by(f(path) = -depth_of(path))
+  for path in paths |s| |s| {
+    let item = get(s, around, path)
+    // What came of what's in it, if it's a folder.
+    let inside = match s.folders.get(path) {
+      Option::Some(all) => Option::Some(Version {
+        mode: object::FOLDER,
+        id: around.repo.store.write(Kind::Tree, object::write_tree(all)).await?,
+      }),
+      Option::None => Option::None,
+    }
+    match inside {
+      Option::Some(folder) => {
+        let s = recorded(s, path, folder)
+        if item.is_done || item.files == 0 { s }
+        else { entry(around, s, path, item, true).await? }
+      },
+      Option::None =>
+        if item.is_done { recorded(s, path, item.result) }
+        else if item.files == 0 { s }
+        else { entry(around, s, path, item, false).await? },
+    }
+  }
+}
+
+f recorded(s: Work, path: bytes, result: Version): Work = if result.mode == 0 {
+  s
+} else {
+  let folder = renames::folder_of(path)
+  let name = if folder == b"" { path } else { path.slice(folder.length() + 1) }
+  let all = match s.folders.get(folder) { Option::Some(all) => all, Option::None => [] }
+  Work {
+    ...s,
+    folders: s.folders.set(folder, all.push(TreeEntry { mode: result.mode, name, id: result.id })),
+  }
+}
+
+// `path` with whose it is after it, and a number if that's taken.
+f other_path(s: Work, path: bytes, whose: bytes): bytes {
+  let whole =
+    path + b"~" + (for byte in whose { if byte == 47u8 { 95u8 } else { byte } }).to_bytes()
+  if !s.paths.has(whole) {
+    whole
+  } else {
+    let i = while s.paths.has(whole + "_${i}".to_bytes()) |0i32| |i| i + 1
+    whole + "_${i}".to_bytes()
+  }
+}
+
+f only(item: Item, files: i32, around: Around): Item = Item {
+  ...item,
+  files,
+  sides: for i in 0..3 { if (files >> i) & 1 != 0 { item.sides[i] } else { none(around) } },
+}
+
+// Decides on a file. With `is_folder`, there's a folder at its path, which stays.
+f entry(
+  around: Around,
+  s: Work,
+  path: bytes,
+  item: Item,
+  is_folder: boolean,
+): Task<Result<Work, GitError>> {
+  let same = if item.folders == 0 { item.same } else { item.same & (ALL - item.folders) }
+  let item = Item { ...only(item, item.files, around), same }
+  if !is_folder {
+    decided(around, s, path, Item { ...item, folders: 0 }, 0).await?
+  } else if item.files == BASE {
+    // Both sides took it away.
+    s
+  } else {
+    let side = if item.folders & OURS != 0 { 2i32 } else { 1i32 }
+    let whose = our_name(around, side)
+    let other = other_path(s, path, whose)
+    let said = say(
+      s,
+      around,
+      "CONFLICT (file/directory)",
+      [other, path],
+      "CONFLICT (file/directory): directory in the way of % from %; moving it to % instead.",
+      [path, whose, other],
+    )
+    decided(around, said, other, Item { ...item, folders: 0 }, side).await?
+  }
+}
+
+f settled(s: Work, path: bytes, item: Item, result: Version, is_clean: boolean): Work {
+  let s = Work { ...s, paths: s.paths.set(path, Item { ...item, result, is_done: is_clean }) }
+  recorded(
+    if is_clean { s } else { Work { ...s, conflicts: s.conflicts.push(path) } },
+    path,
+    result,
+  )
+}
+
+// `moved_for` is the side whose file had to make way for a folder, or 0.
+f decided(
+  around: Around,
+  s: Work,
+  path: bytes,
+  item: Item,
+  moved_for: i32,
+): Task<Result<Work, GitError>> {
+  let is_fine = moved_for == 0 && !item.apart
+  let (base, ours, theirs) = (item.sides[0], item.sides[1], item.sides[2])
+  let nothing = none(around)
+  if item.same == (OURS | THEIRS) {
+    settled(s, path, item, ours, is_fine)
+  } else if item.same != 0 {
+    // Only one side changed it.
+    let result = if item.same == (BASE | OURS) { theirs } else { ours }
+    settled(s, path, item, result, is_fine || result.mode == 0)
+  } else if item.files >= (OURS | THEIRS) && ours.mode & 0xf000 != theirs.mode & 0xf000 {
+    if around.depth > 0 {
+      settled(s, path, item, base, false)
+    } else {
+      retyped(around, s, path, item)
+    }
+  } else if item.files >= (OURS | THEIRS) {
+    let merged = content(around, s, path, item.sides, item.names, 2 * around.depth).await?
+    let item = if merged.is_clean && moved_for != 0 {
+      let alone = only(item, 1i32 << moved_for, around)
+      Item { ...alone, sides: alone.sides.set(moved_for, merged.result) }
+    } else {
+      item
+    }
+    let s = if merged.is_clean {
+      merged.s
+    } else {
+      let what =
+        if merged.result.mode == object::SUBMODULE { "submodule" }
+        else if item.files == (OURS | THEIRS) { "add/add" }
+        else { "content" }
+      say(
+        merged.s,
+        around,
+        "CONFLICT (contents)",
+        [path],
+        "CONFLICT (${what}): Merge conflict in %",
+        [path],
+      )
+    }
+    settled(s, path, item, merged.result, merged.is_clean && is_fine)
+  } else if item.files == (BASE | OURS) || item.files == (BASE | THEIRS) {
+    let side = if item.files == (BASE | OURS) { 1i32 } else { 2i32 }
+    let left = item.sides[side]
+    let result = if around.depth > 0 { base } else { left }
+    let is_unchanged = around.look.renormalizes && is_alike(around, path, base, left).await?
+    if is_unchanged && !item.apart {
+      settled(s, path, item, nothing, true)
+    } else if is_unchanged || item.apart && base.id == left.id {
+      settled(s, path, item, result, false)
+    } else {
+      let (kept, lost) = (our_name(around, side), our_name(around, 3 - side))
+      let s = say(
+        s,
+        around,
+        "CONFLICT (modify/delete)",
+        [path],
+        "CONFLICT (modify/delete): % deleted in % and modified in %.  Version % of % left in tree.",
+        [path, lost, kept, kept, path],
+      )
+      settled(s, path, item, result, false)
+    }
+  } else if item.files == BASE {
+    settled(s, path, item, nothing, !item.apart)
+  } else {
+    settled(s, path, item, if item.files == OURS { ours } else { theirs }, is_fine)
+  }
+}
+
+// Whether the two are the same but for what's changed as files are added and checked out.
+f is_alike(
+  around: Around,
+  path: bytes,
+  one: Version,
+  other: Version,
+): Task<Result<boolean, GitError>> = if one.mode != other.mode || !is_file(one.mode) {
+  false
+} else if one.id == other.id {
+  true
+} else {
+  let store = around.repo.store
+  contents::is_alike(
+    around.manner,
+    path,
+    store.read_kind(one.id, Kind::Blob).await?,
+    store.read_kind(other.id, Kind::Blob).await?,
+  )?
+}
+
+// A file on one side and a link on the other, say. Both are kept, and what's a file gets another name.
+f retyped(around: Around, s: Work, path: bytes, item: Item): Work {
+  let (base, ours, theirs) = (item.sides[0], item.sides[1], item.sides[2])
+  let moves_ours = is_file(ours.mode) || !is_file(theirs.mode)
+  let moves_theirs = !is_file(ours.mode)
+  let our_path = if moves_ours { other_path(s, path, around.look.names.ours) } else { path }
+  let their_path = if moves_theirs { other_path(s, path, around.look.names.theirs) } else { path }
+  let is_both = moves_ours && moves_theirs
+  let s = say(
+    s,
+    around,
+    "CONFLICT (distinct modes)",
+    if is_both {
+      [path, our_path, their_path]
+    } else {
+      [path, if moves_ours { our_path } else { their_path }]
+    },
+    "CONFLICT (distinct types): % had different types on each side; renamed ${if is_both { "both" } else { "one" }} of them so each can be recorded somewhere.",
+    [path],
+  )
+  let kept = f(side: i32): Item {
+    let has_base = base.mode & 0xf000 == item.sides[side].mode & 0xf000
+    only(item, (1i32 << side) | (if has_base { BASE } else { 0 }), around)
+  }
+  let s = if is_both { Work { ...s, paths: s.paths.remove(path) } } else { s }
+  let s = settled(s, their_path, kept(2), theirs, false)
+  settled(s, our_path, kept(1), ours, false)
+}

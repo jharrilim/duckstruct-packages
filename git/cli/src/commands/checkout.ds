@@ -1,0 +1,509 @@
+use flags::{ FlagError, Flags, Parsed }
+use git::branch::{ Follow }
+use git::error::{ GitError }
+use git::glob
+use git::head
+use git::head::{ Place }
+use git::merge::texts
+use git::merge::texts::{ Style }
+use git::refspec::{ Refspec }
+use git::remote
+use git::repository::{ Repo }
+use git::revision
+use os
+use root::src::args
+use root::src::args::{ Usage }
+use root::src::asked
+use root::src::bringing
+use root::src::bringing::{ Bring }
+use root::src::commands::branch::{ follow_of }
+use root::src::going
+use root::src::going::{ Way }
+use root::src::listed
+use root::src::out
+use root::src::out::{ Out }
+use root::src::paths
+use root::src::setup::{ Setup }
+
+pub f flags(): Flags = with_flags(
+  Flags::new(
+    "dgit checkout",
+    "Goes to another branch, or to a commit, with the files it has, or brings back files by name.",
+  )
+    .option("b", "b", "", "Make this branch, and go to it")
+    .option("B", "B", "", "The same, even if it's there already: then it's moved")
+    .switch("l", "l", "Keep a log of the new branch"),
+)
+  .switch("ours", "2", "For files with conflicts, bring back our side's")
+  .switch("theirs", "3", "For files with conflicts, bring back their side's")
+  .switch(
+    "overlay",
+    "",
+    "Leave files alone that aren't in the commit they're brought back from (the default)",
+  )
+  .switch("no-overlay", "", "Take those files away")
+  .switch("no-progress", "", "Don't say how far it is, which it never does")
+  .positional(
+    "name",
+    "The branch or commit, or `-` for the last one, and files to bring back from there. Without a commit, they're from the index",
+  )
+
+// Those that `switch` has, too.
+pub f with_flags(start: Flags): Flags = start
+  .switch("quiet", "q", "Say nothing, unless it can't")
+  .switch("force", "f", "Throw away what's been changed, and what's in the way")
+  .switch(
+    "merge",
+    "m",
+    "Take along what's been changed, even if it has to be merged. For files, show their conflicts again",
+  )
+  .option("conflict", "", "", "The same, with conflicts shown so: merge, diff3 or zdiff3")
+  .switch("detach", "d", "To the commit alone, even if it's given as a branch")
+  .optional(
+    "track",
+    "t",
+    "",
+    "direct",
+    "Have the new branch follow the one it starts from, or with `inherit`, what that follows",
+  )
+  .switch("no-track", "", "Don't have the new branch follow anything")
+  .switch(
+    "guess",
+    "",
+    "If there's no such branch, make it from a remote's of that name (the default)",
+  )
+  .switch("no-guess", "", "Don't")
+  .option("orphan", "", "", "Make this branch, with no history")
+  .switch("ignore-other-worktrees", "", "Even if the branch is checked out elsewhere")
+
+pub f run(
+  setup: Setup,
+  args: [string],
+): Task<Result<i32, GitError | FlagError | ProcessError | Usage>> {
+  let (status, out) = done(setup, args).await?
+  out.flush()?
+  status
+}
+
+f bad<T>(why: string): Result<T, GitError> = Result::Err(GitError::Invalid { why })
+
+pub f done(
+  setup: Setup,
+  args: [string],
+  out: Out = out::NOTHING,
+): Task<Result<(i32, Out), GitError | FlagError | ProcessError | Usage>> {
+  let args = listed::joined(args)
+  let given = flags().parse(args)?
+  let repo = setup.open().await?
+  let top = paths::top(repo)?
+  let from = head::find(repo).await?
+  let words = given.rest()
+  let (first, after, has_dashes) = match given.after_dashes() {
+    Option::Some(after) => (words.slice(0, words.length() - after.length()), after, true),
+    Option::None => (words, words.slice(words.length()), false),
+  }
+  let own = way_of(repo, given, args, first, given.get("b"), given.get("B"), false)?
+  // (That's as git has it: with any other flag, it looks at the files, and says what's changed.)
+  let way = Way { ...own, stays: args.length() == 2 && args[0] == "-b" }
+  let sides = (if given.on("ours") { 1 } else { 0 }) + (if given.on("theirs") { 1 } else { 0 })
+  let side = if sides == 0 {
+    0
+  } else if given.on("theirs") && args::is_last(args, "theirs", "ours", short="2") {
+    3
+  } else {
+    2
+  }
+
+  // Where it's to, and which files it's about.
+  let (to, files, way) = if first.length() == 0 {
+    (Option::None, after, way)
+  } else if first.length() > 1 && has_dashes {
+    bad("only one reference expected, ${first.length()} given.")?
+  } else {
+    let name = if first[0] == "-" { "@{-1}" } else { first[0] }
+    let found = head::place(repo, name).await?
+    match found {
+      Option::Some(_) => {
+        if first.length() > 1 && asked::is_there(repo, name).await? {
+          bad("ambiguous argument '${name}': both revision and filename\n${asked::HOW}")?
+        }
+        (found, first.slice(1) + after, way)
+      },
+      Option::None => {
+        let may_guess =
+          way.new == ""
+            && given.get("track") == ""
+            && first.length() + after.length() == 1
+            && (has_dashes || !glob::is_pattern(name))
+            && guesses(repo, given, args)
+        let is_file = !has_dashes && asked::is_there(repo, name).await?
+        let theirs = if may_guess { guess(repo, name, is_file).await? } else { "" }
+        if theirs != "" {
+          (head::place(repo, theirs).await?, [], Way { ...way, new: name })
+        } else if has_dashes {
+          bad("invalid reference: ${name}")?
+        } else {
+          (Option::None, first, way)
+        }
+      },
+    }
+  }
+
+  let has_commit = match to { Option::Some(place) => place.commit is Option::Some, _ => false }
+  if files.length() == 1 && way.new != "" && !has_commit {
+    bad("'${files[0]}' is not a commit and a branch '${way.new}' cannot be created from it")?
+  }
+  if files.length() > 0 && way.alone {
+    bad("git checkout: --detach does not take a path argument '${files[0]}'")?
+  }
+  let manners = [side > 0, way.forced, way.merges]
+  if files.length() > 0 && manners.count(f(one) = one) > 1 {
+    bad("git checkout: --ours/--theirs, --force and --merge are incompatible when\nchecking out of the index.")?
+  }
+  going::can_make(repo, way).await?
+  if files.length() == 0 {
+    if given.on("overlay") || given.on("no-overlay") {
+      bad("'--[no]-overlay' cannot be used with switching branches")?
+    }
+    if side > 0 { bad("'--ours/--theirs' cannot be used with switching branches")? }
+    going::go(repo, top, from, to, way, out=out).await?
+  } else {
+    let clash = f(flag: string) = bad("'${flag}' cannot be used with updating paths")?
+    if given.get("track") != "" || given.on("no-track") { clash("--track")? }
+    if way.logs { clash("-l")? }
+    if way.new != "" {
+      bad("Cannot update paths and switch to branch '${way.new}' at the same time.")?
+    }
+    if way.merges && to is Option::Some {
+      bad("'--merge', '--ours', or '--theirs' cannot be used when checking out of a tree")?
+    }
+    let status = bringing::bring(repo, top, Bring {
+      paths: files,
+      from: to,
+      staged: true,
+      removes: given.on("no-overlay") && args::is_last(args, "no-overlay", "overlay"),
+      side,
+      merges: if way.merges { Option::Some(way.style) } else { Option::None },
+      passes: way.forced,
+      quiet: way.quiet,
+      counts: !way.quiet && !has_dashes,
+    }).await?
+    (status, out)
+  }
+}
+
+// How to show conflicts.
+pub f style_in(repo: Repo, given: Parsed): Result<Style, GitError> {
+  let name = given.get("conflict")
+  if name == "" {
+    texts::style_of(repo.config)?
+  } else {
+    match texts::style_named(name) {
+      Result::Ok(style) => style,
+      Result::Err(_) => bad("unknown style '${name}' given for 'merge.conflictstyle'")?,
+    }
+  }
+}
+
+// How to go there, by what the flags say. `make` and `remake` are what the flags for a new branch have, and `words` what
+// comes after the flags.
+pub f way_of(
+  repo: Repo,
+  given: Parsed,
+  args: [string],
+  words: [string],
+  make: string,
+  remake: string,
+  is_switch: boolean,
+): Result<Way, GitError> {
+  let orphan = given.get("orphan")
+  let flags = if is_switch { ("-c", "-C") } else { ("-b", "-B") }
+  if [make, remake, orphan].count(f(name) = name != "") > 1 {
+    bad("options '${flags.0}', '${flags.1}', and '--orphan' cannot be used together")?
+  }
+  let follow = follow_of(given, args)?
+  let named = make + remake + orphan
+  // What `--track origin/topic` makes is `topic`.
+  let new = if named != "" || follow is Follow::Usual {
+    named
+  } else if words.length() == 0 {
+    bad("--track needs a branch name")?
+  } else {
+    let cut = f(text: string, start: string) = match text.strip_prefix(start) {
+      Option::Some(rest) => rest,
+      Option::None => text,
+    }
+    let theirs = cut(cut(words[0], "refs/"), "remotes/")
+    let slash = theirs.index_of("/")
+    if slash < 0 || slash == theirs.length() - 1 {
+      bad("missing branch name; try ${flags.0}")?
+    } else {
+      theirs.slice(slash + 1)
+    }
+  }
+  Way {
+    is_switch,
+    stays: is_switch,
+    quiet: given.on("quiet"),
+    forced: given.on("force"),
+    merges: given.on("merge") || given.get("conflict") != "",
+    style: style_in(repo, given)?,
+    alone: given.on("detach"),
+    anywhere: given.on("ignore-other-worktrees"),
+    new,
+    resets: remake != "",
+    begins: orphan != "",
+    follow,
+    logs: !is_switch && given.on("l"),
+  }
+}
+
+// Whether a branch that isn't there may be made from a remote's.
+pub f guesses(repo: Repo, given: Parsed, args: [string]): boolean = if given.on("guess")
+  || given.on("no-guess") {
+  given.on("guess") && args::is_last(args, "guess", "no-guess")
+} else {
+  repo.config.is_on("checkout.guess", true)
+}
+
+let HOW = "hint: If you meant to check out a remote tracking branch on, e.g. 'origin',
+hint: you can do so by fully qualifying the name with the --track option:
+hint: 
+hint:     git checkout --track origin/<name>
+hint: 
+hint: If you'd like to always have checkouts of an ambiguous <name> prefer
+hint: one remote, e.g. the 'origin' remote, consider setting
+hint: checkout.defaultRemote=origin in your config."
+
+// The ref that a remote's branch `name` has here, or "" if there's none.
+pub f guess(repo: Repo, name: string, is_file: boolean): Task<Result<string, GitError>> {
+  let found = (for remote in remote::names(repo.config) {
+    let none: [{ remote: string, ref: string }] = []
+    for spec in repo.config.values("remote.${remote}.fetch") |none| |all|
+      match Refspec::parse(spec).map("refs/heads/" + name) {
+        Option::Some(ref) => if all.length() == 0
+          && revision::find(repo, ref).await? is Option::Some {
+          all.push({ remote, ref })
+        } else {
+          all
+        },
+        Option::None => all,
+      }
+  }).flatten()
+  let usual = match repo.config.get("checkout.defaultremote") {
+    Option::Some(remote) => found.find(f(one) = one.remote == remote),
+    Option::None => Option::None,
+  }
+  let ref = match usual {
+    Option::Some(one) => one.ref,
+    Option::None => if found.length() == 1 { found[0].ref } else { "" },
+  }
+  if ref != "" && is_file {
+    bad("'${name}' could be both a local file and a tracking branch.\nPlease use -- (and optionally --no-guess) to disambiguate")?
+  }
+  if ref == "" && found.length() > 1 {
+    if repo.config.is_on("advice.checkoutambiguousremotebranchname", true) { os::eprint(HOW) }
+    bad("'${name}' matched multiple (${found.length()}) remote tracking branches")?
+  }
+  ref
+}
+
+use file
+use git::fixture
+use git::fixture::{ Fixture }
+use root::src::compared
+use git::oid::{ Hash }
+
+test "goes where git does, and notes it as git does" {
+  for hash in [Hash::Sha1, Hash::Sha256] {
+    with let ours = fixture::history(hash).await? {
+      with let theirs = fixture::history(hash).await? {
+        let state = f(made: Fixture) {
+          let on = made.git(["rev-parse", "--symbolic-full-name", "HEAD"]).await?
+          let log = made.git(["reflog", "--format=%H %gd %gs"]).await?
+          on
+            + log
+            + made.git(["ls-files", "-s"]).await?
+            + made.git(["status", "--porcelain"]).await?
+        }
+        for made in [ours, theirs] { made.git(["checkout", "-q", "-f", "main"]).await? }
+        assert(state(ours).await? == state(theirs).await?)
+        let setup = Setup { repository: ours.path + "/.git", work_tree: ours.path }
+        for args in [
+          "side",
+          "-",
+          "main~3",
+          "main~3",
+          "HEAD",
+          "side~1",
+          "--detach side",
+          "light",
+          "-",
+          "@{-2}",
+          "side --",
+          "-f main",
+          "main",
+          "--detach",
+          "-d main",
+          "none",
+          "HEAD^{tree}",
+        ] {
+          let args = ["-q"] + args.split(" ")
+          let did = run(setup, args).await
+          let status = match did { Result::Ok(status) => status, Result::Err(_) => 128 }
+          let git = theirs.git(["checkout"] + args).await
+          assert((status == 0) == (git is Result::Ok), args.join(" "))
+          assert(state(ours).await? == state(theirs).await?, args.join(" "))
+        }
+        assert(!file::exists(ours.path + "/.git/HEAD.lock").await)
+      }
+    }
+  }
+}
+
+test "makes branches, and brings back files, as git does" {
+  for hash in [Hash::Sha1, Hash::Sha256] {
+    with let ours = fixture::branched(hash).await? {
+      with let theirs = fixture::branched(hash).await? {
+        let setup = compared::as_git(ours)
+        let run = f(args: [string]) = done(setup, args.slice(1), out=out::KEPT).await
+        let name = ours.git(["ls-files"]).await?.lines()[0]
+        let steps = [
+          ("", "", ["-b", "new"]),
+          (name, "changed\n", ["-b", "next"]),
+          ("", "", ["-b", "after", "--no-track", "origin/main"]),
+          ("", "", ["-B", "after", "main"]),
+          ("", "", ["-b", "after"]),
+          ("", "", ["-t", "origin/dev"]),
+          ("", "", ["-t", "dev"]),
+          ("", "", ["main...feat/one"]),
+          ("", "", ["-l", "-b", "logged"]),
+          ("", "", [name]),
+          (name, "changed\n", ["--", name]),
+          ("", "", ["main~3", "--", "."]),
+          ("", "", ["--no-overlay", "main~4", "--", "."]),
+          ("", "", ["HEAD", name, "nothing"]),
+          ("", "", ["-b", "both", "main", name]),
+          ("", "", ["-d", "main", name]),
+          ("", "", ["main", "side", "--", name]),
+          ("", "", ["-f"]),
+          ("", "", ["--orphan", "first", "main~1"]),
+          ("", "", ["-f", "main"]),
+        ]
+        let steps = for (name, text, args) in steps { (name, text, ["checkout"] + args) }
+        compared::same_after(ours, theirs, steps, run).await?
+      }
+    }
+  }
+}
+
+test "brings back the sides of a conflict" {
+  with let ours = fixture::empty(Hash::Sha1).await? {
+    with let theirs = fixture::empty(Hash::Sha1).await? {
+      for made in [ours, theirs] {
+        made.commit("Base", "a", "base\n").await?
+        made.git(["checkout", "-q", "-b", "side"]).await?
+        made.commit("Theirs", "a", "theirs\n").await?
+        made.git(["checkout", "-q", "main"]).await?
+        made.commit("Ours", "a", "ours\n").await?
+        assert(made.git(["merge", "side"]).await is Result::Err)
+      }
+      let setup = compared::as_git(ours)
+      let run = f(args: [string]) = done(setup, args.slice(1), out=out::KEPT).await
+      let read = f(made: Fixture): Task<Result<bytes, FileError>> =
+        file::read_bytes(made.path + "/a").await?
+      for args in [
+        ["--", "a"],
+        ["side"],
+        ["--ours", "--", "a"],
+        ["--theirs", "--", "a"],
+        ["-f", "--", "a"],
+        ["side", "--", "a"],
+        ["-f", "main"],
+      ] {
+        compared::same(ours, theirs, [["checkout"] + args], run).await?
+        assert(read(ours).await? == read(theirs).await?, args.join(" "))
+      }
+    }
+  }
+}
+
+test "ends a merge, and leaves alone a branch that's checked out elsewhere" {
+  with let made = fixture::history(Hash::Sha1).await? {
+    made.git(["checkout", "-q", "-f", "main"]).await?
+    let setup = Setup { repository: made.path + "/.git", work_tree: made.path }
+    let path = f(name: string) = "${made.path}/.git/${name}"
+    let head = made.git(["rev-parse", "HEAD"]).await?
+    for name in ["MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "SQUASH_MSG", "CHERRY_PICK_HEAD"] {
+      file::write(path(name), head).await?
+    }
+    file::make_folder(path("sequencer")).await?
+    file::write(path("sequencer/todo"), "pick 1\npick 2\n").await?
+    assert(run(setup, ["-q", "side"]).await? == 0)
+    for name in ["MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "SQUASH_MSG", "CHERRY_PICK_HEAD"] {
+      assert(!file::exists(path(name)).await, name)
+    }
+    assert(file::exists(path("sequencer")).await)
+    file::write(path("REVERT_HEAD"), head).await?
+    file::write(path("sequencer/todo"), "revert 2\n").await?
+    assert(run(setup, ["-q", "main"]).await? == 0 && !file::exists(path("sequencer")).await)
+
+    file::write(path("MERGE_AUTOSTASH"), head).await?
+    assert(run(setup, ["-q", "side"]).await? == 0 && !file::exists(path("MERGE_AUTOSTASH")).await)
+    assert(made.git(["rev-parse", "stash"]).await? == head)
+    assert(run(setup, ["-q", "main"]).await? == 0)
+    made.git(["worktree", "add", "-q", made.path + "/other", "side"]).await?
+    assert(run(setup, ["-q", "side"]).await is Result::Err)
+    assert(run(setup, ["-q", "--detach", "side"]).await? == 0)
+    assert(run(setup, ["-q", "--ignore-other-worktrees", "side"]).await? == 0)
+    assert(run(setup, ["-q", "main"]).await? == 0)
+  }
+}
+
+test "takes changes along, and merges conflicts again, as git does" {
+  for hash in [Hash::Sha1, Hash::Sha256] {
+    let steps = [
+      ">numbers mine",
+      "checkout left",
+      "checkout -m left",
+      "!reset -q --hard",
+      ">docs/x mine",
+      "checkout -m easy",
+      "!reset -q --hard",
+      ">docs/x mine",
+      "checkout --conflict=diff3 left",
+      "!checkout -q main",
+      "checkout --conflict=diff3 easy",
+      "!reset -q --hard",
+      "!checkout -q left",
+      ">both mine",
+      "!add both",
+      "checkout -m right",
+      "!reset -q --hard",
+      ">src/new mine",
+      "checkout -m right",
+      "!clean -fdq",
+      "!merge right",
+      "checkout -m -- both",
+      "checkout --conflict=zdiff3 -- both",
+      ">both solved",
+      "checkout -m .",
+      "checkout -m main",
+      "checkout --conflict=none -- both",
+      "!reset -q --hard",
+      "!checkout -q -b new13",
+      "checkout -",
+    ]
+    with let ours = fixture::parted(hash).await? {
+      with let theirs = fixture::parted(hash).await? {
+        let setup = compared::as_git(ours)
+        let run = f(args: [string]): Task<Result<(i32, Option<string>), Error>> {
+          let (status, out) = done(setup, args.slice(1), out=out::KEPT).await?
+          // (If something is in the way, that's printed right away.)
+          (status, if status == 0 { Option::Some(out.held.to_text_lossy()) } else { Option::None })
+        }
+        compared::played(ours, theirs, steps, run).await?
+      }
+    }
+  }
+}

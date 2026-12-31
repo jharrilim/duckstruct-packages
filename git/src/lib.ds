@@ -1,0 +1,874 @@
+// Git repositories, read and written as git does, without running it.
+//
+// A `Repository` is a handle on one: what it gives is what's on disk at the time. Threads can share
+// one. For more than it does, use the modules below, as the `dgit` command does.
+//
+// - repository.ds  finding a repository, making one, and what its settings say it uses
+// - store.ds       objects, wherever they are: store/loose.ds, store/pack.ds and store/delta.ds
+// - object.ds      commits, trees, tags and blobs, to and from bytes; tree.ds goes through trees
+// - oid.ds         ids, and the two hashes they're made with
+// - refs.ds        branches, tags, `HEAD` and what they led to before; refspec.ds maps their names
+// - revision.ds    `HEAD~2`, `main..topic`, `v1.0^{tree}`, `main:README.md`
+// - walk.ds        history, in each of git's orders; history.ds picks some of it, and objects.ds lists
+//                  what it needs
+// - format.ds      commits as `git log` shows them, with date.ds, mailmap.ds and notes.ds
+// - index.ds       what the next commit will hold; names.ds says which paths it may have
+// - add.ds         puts what's in the working tree in the index, remove.ds takes files out of both, and
+//                  move.ds moves them
+// - checkout.ds    goes to another commit; head.ds says where `HEAD` is and moves it, reset.ds has the branch it's on
+//                  go to another commit, and restore.ds brings back files by name
+// - commit.ds      makes a commit, and person.ds says who's making it; message.ds tidies what they wrote, and hooks.ds
+//                  runs the programs that git's users have it run
+// - branch.ds      makes branches and has them follow others, and tag.ds makes tags. refs/picked.ds picks some of either,
+//                  and refs/layout.ds shows and sorts them
+// - merge.ds       merges two commits, whatever they were made from, and join.ds does that for the branch we're on, to the
+//                  end. In merge/: texts.ds merges a file's lines, contents.ds a file as its attributes say, renames.ds
+//                  finds what was moved, sides.ds goes through the trees, and trees.ds puts it together. simple.ds merges
+//                  several at once, landing.ds has the files be as that, and wording.ds says what was merged
+// - pick.ds        does what a commit did on top of another, or undoes it, with sequence.ds for several; and rebase.ds
+//                  moves a branch, leaving out what patches.ds finds there already
+// - stash.ds       puts what's been changed aside, and carry.ds takes it along to another commit
+// - status.ds      what's different between a commit, the index and the working tree: worktree.ds compares
+//                  those two, untracked.ds finds what's there besides, and rename.ds what was moved
+// - diff.ds        which files are different, and in diff/ how: lines.ds finds the lines, or histogram.ds does, patch.ds makes
+//                  hunks of them, show.ds writes patches, combined.ds those of a merge, and stat.ds counts
+// - pathspec.ds    the paths that commands are given; ignore.ds and attributes.ds what `.gitignore` and
+//                  `.gitattributes` say, with pattern.ds for theirs
+// - convert.ds     what git changes in a file as it adds it, and as it checks it out
+// - remote.ds      fetches from another repository, and clone.ds makes a new one of it. forward.ds has a branch go on to
+//                  what was fetched. store/index_pack.ds takes in what a server sends, and whole.ds checks that nothing's
+//                  missing. remote/known.ds has those that the settings name
+// - push.ds        sends commits to another repository: push/pairs.ds says which refs go where, needed.ds which objects it
+//                  takes, and store/write_pack.ds packs them, with store/delta.ds
+// - remote/link.ds a server that's being talked to, over http.ds or ssh.ds there, with address.ds and credential.ds. pkt.ds
+//                  has how things are written, advert.ds what a server says first, protocol.ds and older.ds what can be
+//                  asked, haves.ds how to tell it what's here, and incoming.ds what it sends
+// - blame.ds       finds which commit each line of a file is from; ranges.ds reads which lines are meant, with basic.ds for
+//                  patterns
+// - gc.ds          tidies up: repack.ds puts objects together in packs, prune.ds takes away what uses.ds says isn't in use,
+//                  expire.ds shortens the logs of refs, commit_graph.ds writes what each commit leads to, and
+//                  server_info.ds what a web server needs. store/graph.ds and store/several.ds read what's written to be
+//                  quicker
+// - fsck.ds        checks everything; in fsck/, content.ds looks at one object, special.ds at files that git heeds, files.ds
+//                  at what's there to be quicker, and rules.ds says what's how bad
+// - config.ds      settings, and config/edit.ds changes them
+use add
+use add::{ Change }
+use attributes
+use blame
+use blame::{ Piece }
+use branch
+use branch::{ Follow }
+use checkout
+use clone
+use clone::{ Wish }
+use commit
+use commit::{ New }
+use config
+use config::edit
+use convert
+use date
+use diff
+use diff::{ Source }
+use diff::combined
+use diff::lines
+use diff::patch
+use diff::show
+use diff::stat
+use error
+use error::{ GitError, fail, need }
+use forward
+use forward::{ Way }
+use format
+use fs
+use glob
+use head
+use head::{ Under }
+use history
+use history::{ Choice, History }
+use hooks
+use ignore
+use index
+use index::{ Index }
+use join
+use join::{ Joined }
+use mailmap
+use merge
+use merge::contents
+use merge::hashed
+use merge::landing
+use merge::renames
+use merge::sides
+use merge::simple
+use merge::texts
+use merge::trees
+use merge::wording
+use merge::wording::{ Part }
+use message
+use move
+use names
+use needed
+use notes
+use object
+use object::{ Commit, Kind, Object }
+use objects
+use oid
+use oid::{ Hash, Oid }
+use pathspec
+use person
+use person::{ Role }
+use pattern
+use push
+use push::{ Pushed }
+use push::pairs
+use queue
+use refs
+use refs::{ Ref, Target }
+use refs::layout
+use refs::picked
+use refspec
+use refspec::{ Refspec }
+use remote
+use remote::{ Order, Updated }
+use remote::address
+use remote::advert
+use remote::credential
+use remote::haves
+use remote::http
+use remote::incoming
+use remote::incoming::{ News }
+use remote::known
+use remote::link
+use remote::netrc
+use remote::older
+use remote::pkt
+use remote::protocol
+use remote::ssh
+use rename
+use repository
+use repository::{ Repo }
+use reset
+use reset::{ How }
+use restore
+use revision
+use status
+use status::{ Status }
+use store
+use tag
+use store::delta
+use store::entries
+use store::index_pack
+use store::loose
+use store::pack
+use store::write_pack
+use text
+use tree
+use tree::{ Found }
+use untracked
+use walk
+use walk::{ Point, Route }
+use whole
+use worktree
+
+pub opaque struct Repository { repo: Repo }
+
+pub struct Entry { id: Oid, commit: Commit }
+
+impl Repository {
+  // The repository that the folder `path` is in, as git finds it: `path` can be a folder of its
+  // working tree, `.git`, or a bare repository.
+  f open(path: string = "."): Task<Result<Repository, GitError>> = Repository {
+    repo: repository::find(path, config::of_user().await?).await?,
+  }
+
+  // A new repository in the folder `path`, which is made if it isn't there. If it has one already,
+  // that's left as it is, and given.
+  f init(
+    path: string,
+    hash: Hash = Hash::Sha1,
+    branch: string = "main",
+    bare: boolean = false,
+  ): Task<Result<Repository, GitError>> {
+    repository::create(path, hash, branch, bare).await?
+    Repository { repo: repository::find(path, config::of_user().await?).await? }
+  }
+
+  // A new repository in the folder `path`, with what the one at `address` has, and its files checked out unless
+  // it's `bare`. `branch` can be a tag, too; with "", it's the branch that one is on. With a `depth`, it's only so many
+  // commits back, and only that branch. If the server wants a password, git's helper programs are asked for it.
+  f clone(
+    address: string,
+    path: string,
+    bare: boolean = false,
+    branch: string = "",
+    depth: i32 = 0,
+  ): Task<Result<Repository, GitError>> {
+    let wish = Wish {
+      address,
+      folder: path,
+      bare,
+      branch,
+      depth: deepest(depth),
+      only_that: depth > 0,
+    }
+    let done = clone::clone(config::of_user().await?, wish, credential::nobody, Option::None).await?
+    if !bare { clone::fill(done).await? }
+    Repository { repo: done.repo }
+  }
+
+  // Gets what another repository has and this one doesn't, and has our refs lead to it. `from` is its address, or
+  // its name in the settings, such as `origin`. `specs` are as git has them: `main`, `+main:theirs` or an id; with none, it's
+  // what the settings say. It gives the repository as it is after, and what became of each ref: one that couldn't go
+  // where it should is `Refused`.
+  f fetch(
+    self,
+    from: string = "origin",
+    specs: [string] = [],
+    depth: i32 = 0,
+  ): Task<Result<(Repository, [Updated]), GitError>> {
+    let order = Order {
+      remote: remote::find(self.repo.config, from),
+      specs: for spec in specs { Refspec::parse(spec) },
+      depth: deepest(depth),
+    }
+    let done = remote::fetch(self.repo, order, credential::nobody, Option::None).await?
+    (Repository { repo: done.repo }, done.refs)
+  }
+
+  // Fetches, and merges what that is for into the branch we're on: what the settings say the branch follows, or the one
+  // thing that `specs` name. It gives the repository as it is after, and what came of it, as `merge` has it. `from` is as
+  // for `fetch`, but for the one that the branch follows if it isn't given.
+  f pull(
+    self,
+    from: string = "",
+    specs: [string] = [],
+  ): Task<Result<(Repository, Joined), GitError>> {
+    let top = top_of(self.repo)?
+    let name = if from == "" { remote::usual(self.repo).await? } else { from }
+    let order = Order {
+      remote: remote::find(self.repo.config, name),
+      specs: for spec in specs { Refspec::parse(spec) },
+      why: "pull",
+    }
+    let { repo } = remote::fetch(self.repo, order, credential::nobody, Option::None).await?
+    let all = forward::fetched(repo).await?
+    if all.length() != 1 {
+      fail(GitError::Invalid { why: "there are ${all.length()} commits to go on to, not one" })?
+    }
+    let on = head::find(repo).await?
+    if on.commit is Option::None {
+      let { refused } = forward::go(repo, top, on, all[0], "initial pull").await?
+      if refused != checkout::NOTHING { fail(GitError::WouldLose { paths: refused.paths() })? }
+      (Repository { repo }, Joined { commit: all[0], conflicts: [] })
+    } else {
+      let part = Part { id: all[0], said: forward::said(repo).await? }
+      let done = join::join(repo, top, all[0], part, all[0].hex(), "", "pull").await?
+      (Repository { repo }, done)
+    }
+  }
+
+  // Merges what `name` leads to into the branch we're on, as git does. If that has nothing of its own, it only goes on to
+  // it. It gives where the branch is then, and the files that have conflicts: with any, the branch is where it was. Once
+  // they're solved and added, `make_commit` ends the merge. If it would lose what's been changed, it's a
+  // `GitError::WouldLose`, and nothing is done.
+  f merge(self, name: string, message: string = ""): Task<Result<Joined, GitError>> {
+    let top = top_of(self.repo)?
+    let id = self.resolve(name).await?
+    let part = wording::part(self.repo, name, id).await?
+    let theirs = peeled(self.repo, id, Kind::Commit).await?
+    join::join(self.repo, top, theirs, part, name, message, "merge ${name}").await?
+  }
+
+  // Sends another repository what it's missing, and has its refs lead to that. `specs` are as git has them: `main`,
+  // `main:theirs`, `+main` to lose what's there, or `:gone` to take a branch away; with none, it's what the settings say. It
+  // gives what became of each ref there: one that couldn't go where it should is `Refused` by us, or `Failed` if the server
+  // said no.
+  f push(self, to: string = "origin", specs: [string] = []): Task<Result<[Pushed], GitError>> {
+    let repo = self.repo
+    let none: [Refspec] = []
+    let asked = for spec in specs |none| |all| all.push(pairs::placed(repo, to, spec).await?)
+    for spec in asked { pairs::check(spec)? }
+    let own = if asked.length() > 0 { asked } else { pairs::usual(repo, to).await?.specs }
+    let nothing: [Pushed] = []
+    for address in push::addresses(repo.config, to) |nothing| |all| {
+      let order = push::Order {
+        remote: remote::find(repo.config, to),
+        address,
+        specs: own,
+        quiet: true,
+      }
+      let quiet = f(_news: News) = true
+      let done = push::push(repo, order, credential::nobody, quiet).await?
+      if done.wrong.length() > 0 { fail(GitError::Invalid { why: done.wrong.join("\n") })? }
+      if done.trouble != "" { fail(GitError::Remote { why: "unpack failed: ${done.trouble}" })? }
+      if done.stopped { fail(GitError::Invalid { why: "the hook `pre-push` didn't want it" })? }
+      all + done.refs
+    }
+  }
+
+  // Its own folder: `.git`, or all of it if it's bare.
+  f folder(self): string = self.repo.folder
+
+  // The folder its files are checked out in, unless it's bare.
+  f work_tree(self): Option<string> = self.repo.work_tree
+
+  // What its ids are made with.
+  f hash(self): Hash = self.repo.hash
+
+  // The last value its settings, or the user's, have for `name`, such as `user.email`.
+  f setting(self, name: string): Option<string> = self.repo.config.get(name)
+
+  // What `name` leads to, as people write it: `main`, `HEAD~2`, `v1.0^{tree}` or the start of an id.
+  // It's an error if that's nothing.
+  f resolve(self, name: string): Task<Result<Oid, GitError>> =
+    revision::resolve(self.repo, name).await?
+
+  // The same, but `None` if it's nothing.
+  f find(self, name: string): Task<Result<Option<Oid>, GitError>> =
+    revision::find(self.repo, name).await?
+
+  // The start of `id` that's enough to tell it from the others there are.
+  f short(self, id: Oid): Task<Result<string, GitError>> = self.repo.short(id).await?
+
+  // The object `id`, which is checked to be what its id says.
+  f read(self, id: Oid): Task<Result<Object, GitError>> = self.repo.store.read(id).await?
+
+  f has(self, id: Oid): Task<Result<boolean, GitError>> = self.repo.store.has(id).await?
+
+  // Keeps an object, unless it's there, and gives its id. `data` isn't checked to be of its kind.
+  f write(self, kind: Kind, data: bytes): Task<Result<Oid, GitError>> =
+    self.repo.store.write(kind, data).await?
+
+  // The commit `id`, or the one that the tag `id` leads to.
+  f commit(self, id: Oid): Task<Result<Commit, GitError>> {
+    let own = peeled(self.repo, id, Kind::Commit).await?
+    object::read_commit(self.repo.store.read_kind(own, Kind::Commit).await?, self.repo.hash)?
+  }
+
+  // The commit `from` and those before it, the latest first: `most` of them, or all if that's -1. It
+  // leaves out those that the commits `without` lead to.
+  f log(self, from: Oid, most: i32 = -1, without: [Oid] = []): Task<Result<[Entry], GitError>> {
+    let first = Point { id: peeled(self.repo, from, Kind::Commit).await?, wanted: true }
+    let others = for id in without {
+      Point { id: peeled(self.repo, id, Kind::Commit).await?, wanted: false }
+    }
+    let route = Route { points: [first] + others }
+    let begun = walk::start(revision::source_of(self.repo), route).await?
+    let steps = history::all(History { walk: begun, choice: Choice { most } }).await?
+    for step in steps { Entry { id: step.id, commit: self.commit(step.id).await? } }
+  }
+
+  // Which commit each line of the file `path` is from, in the order of the file, as it is in the commit `from`. Lines that
+  // are next to each other and were put in together are one piece.
+  f blame(self, path: bytes, from: Oid): Task<Result<[Piece], GitError>> {
+    let id = peeled(self.repo, from, Kind::Commit).await?
+    let text = match self.file(id, path).await? {
+      Option::Some(text) => text,
+      Option::None => Result::Err(GitError::NotFound { what: path.to_text_lossy() })?,
+    }
+    let order = blame::Order { source: revision::source_of(self.repo) }
+    let all = (0i32, lines::split(text).length())
+    blame::joined(blame::run(self.repo, order, id, path, [all]).await?)
+  }
+
+  // The commits both lead to that are the best to merge from. There's one, unless their histories
+  // have nothing in common or have merged each other.
+  f merge_bases(self, one: Oid, other: Oid): Task<Result<[Oid], GitError>> =
+    walk::merge_bases(revision::source_of(self.repo), one, [other]).await?
+
+  // Whether `other` leads to `id`, or is it.
+  f is_ancestor(self, id: Oid, other: Oid): Task<Result<boolean, GitError>> =
+    walk::is_ancestor(revision::source_of(self.repo), id, other).await?
+
+  // Every file, link and submodule in a commit or tree, with its whole path.
+  f files(self, of: Oid): Task<Result<[Found], GitError>> {
+    let top = peeled(self.repo, of, Kind::Tree).await?
+    let all = tree::list(self.repo.store, top, b"", f(_: Found) = true).await?
+    for found in all where !found.entry.is_folder() { found }
+  }
+
+  // What's in the file `path` of a commit or tree, or `None` if it has no such file.
+  f file(self, of: Oid, path: bytes): Task<Result<Option<bytes>, GitError>> {
+    let top = peeled(self.repo, of, Kind::Tree).await?
+    match tree::at(self.repo.store, top, path).await? {
+      Option::Some(entry) => if entry.kind() is Kind::Blob {
+        Option::Some(self.repo.store.read_kind(entry.id, Kind::Blob).await?)
+      } else {
+        Option::None
+      },
+      Option::None => Option::None,
+    }
+  }
+
+  // Its branches, tags and other refs whose names start with `prefix`, in order. Those that lead
+  // nowhere are left out.
+  f refs(self, prefix: string = "refs/"): Task<Result<[Ref], GitError>> =
+    self.repo.refs.list(prefix).await?.refs
+
+  // What's been changed: in the index next to the commit that's checked out, and in the working tree next to
+  // the index, with the files that aren't in the index in `others`.
+  f status(self): Task<Result<Status, GitError>> {
+    let head = status::head_tree(self.repo).await?
+    status::find(self.repo, top_of(self.repo)?, head, status::Look {}).await?
+  }
+
+  // Puts what's in the working tree in the index, for the files and folders `paths`, and takes out those that
+  // are gone. Paths are from the top of the working tree, and can be as `*.md` and `:!docs`. It's an error to
+  // name something that's ignored, unless it's `forced`. It gives what's changed.
+  f add(self, paths: [string] = ["."], forced: boolean = false): Task<Result<[Change], GitError>> {
+    let top = top_of(self.repo)?
+    let named = pathspec::read(paths, "", top)?
+    worktree::change(self.repo, top, f(index: Index): Task<Result<(Index, [Change]), GitError>> {
+      let added = add::find(self.repo, top, index, add::Look { paths: named, forced }).await?
+      if added.ignored.length() > 0 {
+        let first = added.ignored[0].to_text_lossy()
+        Result::Err(GitError::Invalid { why: "`${first}` is ignored" })?
+      }
+      (added.index, added.changes)
+    }).await?
+  }
+
+  // Makes a tree of what's in the index, and gives its id.
+  f write_tree(self): Task<Result<Oid, GitError>> {
+    let index = index::open(self.repo.index, self.repo.hash).await?
+    tree::write_index(self.repo.store, index).await?.id
+  }
+
+  // Makes a commit of a tree, and gives its id. No branch changes. Who made it is as git has it: from the
+  // environment, or else from settings. It's an error if they don't say.
+  f commit_tree(self, tree: Oid, parents: [Oid], message: string): Task<Result<Oid, GitError>> =
+    commit::write(self.repo.store, New {
+      tree,
+      parents,
+      author: person::find(self.repo.config, Role::Author)?,
+      committer: person::find(self.repo.config, Role::Committer)?,
+      message: message.to_bytes(),
+    }).await?
+
+  // Makes a commit of what's in the index, has the branch that's checked out go to it, and gives its id. If there's a merge
+  // under way, it's that merge. No hooks are run. It's an error if there's nothing new to commit, or there are conflicts.
+  f make_commit(self, message: string): Task<Result<Oid, GitError>> {
+    let head = head::find(self.repo).await?
+    let under = head::under(self.repo).await
+    if under is Under::Pick {
+      fail(GitError::Invalid { why: "a cherry-pick isn't done yet" })?
+    }
+    let more = for id in head::merged(self.repo).await? {
+      peeled(self.repo, id, Kind::Commit).await?
+    }
+    let tree = self.write_tree().await?
+    if more.length() == 0 && status::head_tree(self.repo).await? == Option::Some(tree) {
+      fail(GitError::Invalid { why: "there's nothing new to commit" })?
+    }
+    let (parents, start) = match head.commit {
+      Option::Some(id) => (
+        [id] + more,
+        if more.length() > 0 { "commit (merge)" } else { "commit" },
+      ),
+      Option::None => ([], "commit (initial)"),
+    }
+    let id = self.commit_tree(tree, parents, message).await?
+    let subject = message.trim().split("\n")[0]
+    head::advance(self.repo, head, id, "${start}: ${subject}").await?
+    if more.length() > 0 { landing::forget(self.repo).await? }
+    id
+  }
+
+  // Makes the branch `name` at the commit that `from` leads to, and gives that commit's id. We stay where we are.
+  f make_branch(self, name: string, from: string = "HEAD"): Task<Result<Oid, GitError>> {
+    let ref = branch::ref_of(self.repo, name).await?
+    let start = branch::start_of(self.repo, from, Follow::Usual).await?
+    branch::make(self.repo, ref, start, Follow::Usual, false).await?
+    start.commit
+  }
+
+  // Makes the tag `name` of what `of` leads to. With a message, it's an object of its own, whose id is given.
+  f tag(
+    self,
+    name: string,
+    of: string = "HEAD",
+    message: string = "",
+  ): Task<Result<Oid, GitError>> {
+    let ref = tag::ref_of(name)?
+    let on = self.resolve(of).await?
+    let to = if message == "" {
+      on
+    } else {
+      tag::write(self.repo, name, on, message.to_bytes()).await?
+    }
+    tag::put(self.repo, ref, to, on).await?
+    to
+  }
+
+  // Has the branch that's checked out go to the commit `name`, and the index be as in that. The working tree stays, unless
+  // it's `hard`: then all that's been changed is lost.
+  f reset(self, name: string = "HEAD", hard: boolean = false): Task<Result<Oid, GitError>> {
+    let to = peeled(self.repo, self.resolve(name).await?, Kind::Commit).await?
+    let from = head::find(self.repo).await?
+    let how = if hard { How::Hard } else { How::Mixed }
+    let done = reset::files(self.repo, top_of(self.repo)?, from, Option::Some(to), how).await?
+    if done.refused != checkout::NOTHING {
+      Result::Err(GitError::WouldLose { paths: done.refused.paths() })?
+    }
+    reset::move(self.repo, from, to, name).await?
+    to
+  }
+
+  // Brings back the files `paths`, as they are in the index, or as they were in the commit `from`: then the index has them
+  // like that, too. What's been changed in them is lost. It gives how many were written.
+  f restore(self, paths: [string], from: string = ""): Task<Result<i32, GitError>> {
+    let top = top_of(self.repo)?
+    let tree = if from == "" {
+      Option::None
+    } else {
+      Option::Some(peeled(self.repo, self.resolve(from).await?, Kind::Tree).await?)
+    }
+    let named = pathspec::read(paths, "", top)?
+    let look = restore::Look { paths: named, from: tree, staged: from != "" }
+    let done = restore::restore(self.repo, top, look).await?
+    if done.missing.length() > 0 {
+      fail(GitError::NotFound { what: "a file for `${done.missing[0]}`" })?
+    }
+    if done.conflicts.length() > 0 {
+      let first = done.conflicts[0].to_text_lossy()
+      fail(GitError::Invalid { why: "`${first}` has a conflict" })?
+    }
+    if done.refused != checkout::NOTHING {
+      Result::Err(GitError::WouldLose { paths: done.refused.paths() })?
+    }
+    done.count
+  }
+
+  // How the files of two commits differ, as a patch that `git apply` takes, but for files that aren't text.
+  f diff(self, from: string, to: string): Task<Result<bytes, GitError>> {
+    let tree = f(name: string): Task<Result<Option<Oid>, GitError>> =
+      Option::Some(peeled(self.repo, self.resolve(name).await?, Kind::Tree).await?)
+    let pairs = diff::trees(self.repo.store, tree(from).await?, tree(to).await?).await?
+    let top = match self.repo.work_tree { Option::Some(top) => top, Option::None => "" }
+    let index = index::open(self.repo.index, self.repo.hash).await?
+    let attributes = diff::attributes_for(self.repo, top, index, pairs).await?
+    let source = Source { repo: self.repo, top, index, attributes }
+    let moved = diff::with_moves(source, pairs).await?
+    for pair in moved |b""| |all| all + show::text_of(source, pair, show::Manner {}).await?
+  }
+
+  // Goes to the branch or commit `name`, and gives the commit's id. What's been changed stays if both commits
+  // have the same there. If it would be lost, it's a `GitError::WouldLose`, and nothing is done, unless
+  // it's `forced`.
+  f checkout(self, name: string, forced: boolean = false): Task<Result<Oid, GitError>> {
+    let top = top_of(self.repo)?
+    let from = head::find(self.repo).await?
+    let to = need(head::spot(self.repo, name).await?, GitError::NotFound { what: "`${name}`" })?
+    let place = if to.branch == "" || to.branch == from.branch {
+      Option::None
+    } else {
+      head::elsewhere(self.repo, to.branch).await?
+    }
+    match place {
+      Option::Some(other) =>
+        Result::Err(GitError::Invalid { why: "`${name}` is checked out in `${other}`" })?,
+      Option::None => {
+        let refused = (checkout::go(self.repo, top, from, to, forced=forced).await?).0.refused
+        if refused != checkout::NOTHING {
+          Result::Err(GitError::WouldLose { paths: refused.paths() })?
+        }
+        to.commit
+      },
+    }
+  }
+
+  // The branch that's checked out, even if it has no commits yet, or `None` if there's none.
+  f branch(
+    self,
+  ): Task<Result<Option<string>, GitError>> = match self.repo.refs.read("HEAD").await? {
+    Option::Some(Target::Name(name)) => name.strip_prefix("refs/heads/"),
+    _ => Option::None,
+  }
+}
+
+f deepest(depth: i32): [string] = if depth > 0 { ["deepen ${depth}"] } else { [] }
+
+f top_of(repo: Repo): Result<string, GitError> = match repo.work_tree {
+  Option::Some(top) => top,
+  Option::None => Result::Err(GitError::Invalid { why: "it's bare: there's no working tree" })?,
+}
+
+// What `id` leads to that's of this kind: a tag's commit, or a commit's tree.
+f peeled(repo: Repo, id: Oid, kind: Kind): Task<Result<Oid, GitError>> =
+  match revision::peel(repo.store, id, Option::Some(kind)).await? {
+    Option::Some(own) => own,
+    Option::None =>
+      Result::Err(GitError::Invalid { why: "${id} doesn't lead to a ${kind.name()}" })?,
+  }
+
+use file
+use fixture
+use os
+
+test "a repository gives what git gives" {
+  for hash in [Hash::Sha1, Hash::Sha256] {
+    with let made = fixture::history(hash).await? {
+      let repo = Repository::open(made.path + "/src").await?
+      let git = f(args: [string]) = made.git(args).await?.trim()
+      assert(repo.hash() == hash)
+      assert(repo.branch().await? == Option::Some("main"))
+      assert(repo.work_tree() == Option::Some(git(["rev-parse", "--show-toplevel"]).await?))
+
+      let head = repo.resolve("HEAD").await?
+      let tag = repo.resolve("v1.0").await?
+      assert(head.hex() == git(["rev-parse", "HEAD"]).await?)
+      assert(repo.short(head).await? == git(["rev-parse", "--short", "HEAD"]).await?)
+      assert(repo.find("nothing").await? is Option::None)
+
+      let shown = f(all: [Entry]) =
+        (for one in all { "${one.id} ${one.commit.subject().to_text_lossy()}" }).join("\n")
+      assert(shown(repo.log(head).await?) == git(["log", "--format=%H %s"]).await?)
+      assert(shown(repo.log(head, most=5).await?) == git(["log", "-5", "--format=%H %s"]).await?)
+      assert(
+        shown(repo.log(head, without=[tag]).await?)
+          == git(["log", "--format=%H %s", "v1.0..HEAD"]).await?,
+      )
+
+      let topic = repo.resolve("topic/one").await?
+      let bases = for id in repo.merge_bases(head, topic).await? { id.hex() }
+      assert(bases.join("\n") == git(["merge-base", "HEAD", "topic/one"]).await?)
+      assert(repo.is_ancestor(repo.resolve("HEAD~3").await?, head).await?)
+      assert(!repo.is_ancestor(head, topic).await?)
+
+      let file = b"src/deep/er/file.txt"
+      let blamed = (for { count, place } in repo.blame(file, head).await? {
+        for _ in 0..count { place.commit.hex() }
+      }).flatten()
+      let theirs = git(["blame", "-l", "-s", "--root", "HEAD", "--", file.to_text_lossy()]).await?
+      assert(blamed == for line in theirs.lines() { line.split(" ")[0] }, theirs)
+
+      // By a commit, a tag or a tree.
+      let files = repo.files(tag).await?
+      let paths = (for found in files { found.path.to_text_lossy() + "\0" }).join("")
+      let ids = (for found in files { found.entry.id.hex() }).join("\n")
+      assert(paths == git(["ls-tree", "-r", "-z", "--name-only", "v1.0"]).await?)
+      assert(ids == git(["ls-tree", "-r", "--object-only", "v1.0"]).await?)
+      assert(repo.file(head, b"README").await? == Option::Some(b"A pond.\n"))
+      assert(repo.file(head, b"src/deep/er/file.txt").await? == Option::Some(b"deep\n"))
+      assert(repo.file(head, b"src").await? is Option::None)
+      assert(repo.file(head, b"src/none").await? is Option::None)
+
+      let refs = for one in repo.refs("refs/heads/").await? { "${one.id} ${one.name}" }
+      assert(
+        refs.join("\n")
+          == git(["for-each-ref", "--format=%(objectname) %(refname)", "refs/heads/"]).await?,
+      )
+    }
+  }
+}
+
+test "a new repository is one for git too" {
+  with let folder = file::temp_folder("git-").await? {
+    for hash in [Hash::Sha1, Hash::Sha256] {
+      let path = "${folder.path}/${hash.name()}/new"
+      let repo = Repository::init(path, hash=hash, branch="trunk").await?
+      assert(repo.branch().await? == Option::Some("trunk"))
+      assert(repo.find("HEAD").await? is Option::None)
+      let id = repo.write(Kind::Blob, b"quack\n").await?
+      assert(repo.read(id).await?.data == b"quack\n")
+
+      let git = os::run("git", ["cat-file", "blob", id.hex()], cwd=path).await?
+      assert(git.ok() && git.text() == "quack\n")
+
+      // It's left as it is the next time.
+      let again = Repository::init(path, hash=hash, branch="other").await?
+      assert(again.branch().await? == Option::Some("trunk") && again.has(id).await?)
+    }
+    let none = Repository::open(folder.path).await
+    assert(none is Result::Err)
+  }
+}
+
+test "a repository's files can be changed, kept and gone back to" {
+  for hash in [Hash::Sha1, Hash::Sha256] {
+    with let made = fixture::empty(hash).await? {
+      for (name, value) in [("user.name", "A Duck"), ("user.email", "duck@example.com")] {
+        made.git(["config", name, value]).await?
+      }
+      let repo = Repository::open(made.path).await?
+      let path = f(name: string) = made.path + "/" + name
+      file::write(path("a.txt"), "one\n").await?
+      file::write(path("b.txt"), "one\n").await?
+      file::write(path(".gitignore"), "*.o\n").await?
+      file::write(path("a.o"), "\n").await?
+      assert(repo.status().await?.others.files == [b".gitignore", b"a.txt", b"b.txt"])
+      assert(repo.add().await?.length() == 3 && repo.add().await? == [])
+      assert(repo.add(["a.o"]).await is Result::Err && repo.add(["none"]).await is Result::Err)
+      let one = repo.commit_tree(repo.write_tree().await?, [], "One\n").await?
+      assert(repo.checkout(one.hex()).await? == one && repo.branch().await? is Option::None)
+
+      file::write(path("a.txt"), "two\n").await?
+      file::remove(path("b.txt")).await?
+      let rows = for row in repo.status().await?.rows { (row.path, row.staged, row.changed) }
+      assert(
+        rows
+          == [
+            (b"a.txt", Option::None, Option::Some(status::Change::Modified)),
+            (b"b.txt", Option::None, Option::Some(status::Change::Deleted)),
+          ],
+      )
+      let changes = for change in repo.add([":!b.txt"]).await? { change.path }
+      assert(changes == [b"a.txt"] && repo.add().await?.length() == 1)
+      let two = repo.commit_tree(repo.write_tree().await?, [one], "Two\n").await?
+      made.git(["branch", "two", two.hex()]).await?
+      assert(repo.checkout("two").await? == two)
+      assert(repo.branch().await? == Option::Some("two") && repo.status().await?.rows == [])
+
+      file::write(path("a.txt"), "three\n").await?
+      assert(match repo.checkout("HEAD~1").await {
+        Result::Err(GitError::WouldLose { paths }) => paths == [b"a.txt"],
+        _ => false,
+      })
+      assert(file::read(path("a.txt")).await? == "three\n")
+      assert(repo.checkout("HEAD~1", forced=true).await? == one)
+      assert(file::read(path("a.txt")).await? == "one\n" && file::exists(path("b.txt")).await)
+      assert(made.git(["status", "--porcelain"]).await? == "")
+      made.git(["fsck", "--strict"]).await?
+    }
+  }
+}
+
+test "a repository's branches go where they're told" {
+  with let made = fixture::empty(Hash::Sha1).await? {
+    for (name, value) in [("user.name", "A Duck"), ("user.email", "duck@example.com")] {
+      made.git(["config", name, value]).await?
+    }
+    let repo = Repository::open(made.path).await?
+    let write = f(name: string, text: string) = file::write("${made.path}/${name}", text).await?
+    let read = f(name: string) = file::read("${made.path}/${name}").await?
+    write("a.txt", "one\n").await?
+    write("b.txt", "one\n").await?
+    repo.add().await?
+    let one = repo.make_commit("One\n\nof two\n").await?
+    assert(repo.make_commit("Again").await is Result::Err)
+    assert(repo.make_branch("side").await? == one && repo.make_branch("side").await is Result::Err)
+    assert(repo.tag("v1").await? == one)
+    assert(repo.tag("v2", message="Two\n").await? != one)
+    write("a.txt", "two\n").await?
+    repo.add().await?
+    let two = repo.make_commit("Two").await?
+    assert(repo.branch().await? == Option::Some("main") && repo.resolve("main").await? == two)
+    assert(repo.diff("v2", "main").await? == made.git(["diff", "v2", "main"]).await?.to_bytes())
+    assert(
+      made.git(["log", "-g", "--format=%gs", "main"]).await?
+        == "commit: Two\ncommit (initial): One\n",
+    )
+
+    assert(repo.restore(["*.txt"], from="side").await? == 1 && read("a.txt").await? == "one\n")
+    assert(made.git(["status", "--porcelain"]).await? == "M  a.txt\n")
+    write("b.txt", "three\n").await?
+    assert(repo.restore(["b.txt"]).await? == 1 && read("b.txt").await? == "one\n")
+    assert(repo.restore(["none"]).await is Result::Err)
+    assert(repo.reset().await? == two)
+    assert(made.git(["status", "--porcelain"]).await? == " M a.txt\n")
+    assert(repo.reset("side", hard=true).await? == one && repo.status().await?.rows == [])
+    assert(made.git(["log", "-g", "-1", "--format=%gs"]).await? == "reset: moving to side\n")
+    made.git(["fsck", "--strict"]).await?
+  }
+}
+
+test "a repository can merge, and says what has conflicts" {
+  for hash in [Hash::Sha1, Hash::Sha256] {
+    with let made = fixture::branched(hash).await? {
+      made.git(["checkout", "-q", "-f", "main"]).await?
+      let repo = Repository::open(made.path).await?
+      let git = f(args: [string]) = made.git(args).await?.trim()
+      let main = repo.resolve("main").await?
+      repo.make_branch("own").await?
+      repo.checkout("own").await?
+      file::write(made.path + "/own.txt", "own\n").await?
+      repo.add().await?
+      let own = repo.make_commit("Own").await?
+      repo.checkout("main").await?
+      // Going on, and being there already.
+      assert(repo.merge("own").await? == Joined { commit: own, conflicts: [] })
+      assert(repo.merge("own").await? == Joined { commit: own, conflicts: [] })
+      assert(git(["log", "-g", "-1", "--format=%gs"]).await? == "merge own: Fast-forward")
+      repo.reset("HEAD~1", hard=true).await?
+      file::write(made.path + "/more.txt", "more\n").await?
+      repo.add().await?
+      let more = repo.make_commit("More").await?
+      let done = repo.merge("own").await?
+      assert(done.conflicts == [] && done.commit == repo.resolve("main").await?)
+      assert(git(["log", "-1", "--format=%P %B"]).await? == "${more} ${own} Merge branch 'own'")
+      assert(repo.status().await?.rows == [])
+
+      repo.make_branch("other", from=main.hex()).await?
+      repo.checkout("other").await?
+      file::write(made.path + "/own.txt", "other\n").await?
+      assert(match repo.merge("main").await {
+        Result::Err(GitError::WouldLose { paths }) => paths == [b"own.txt"],
+        _ => false,
+      })
+      repo.add().await?
+      let other = repo.make_commit("Other").await?
+      assert(repo.merge("main").await? == Joined { commit: other, conflicts: [b"own.txt"] })
+      assert(
+        file::read(made.path + "/own.txt").await?
+          == "<<<<<<< HEAD\nother\n=======\nown\n>>>>>>> main\n",
+      )
+      assert(
+        repo.make_commit("Both").await is Result::Err && repo.merge("main").await is Result::Err,
+      )
+      file::write(made.path + "/own.txt", "both\n").await?
+      repo.add().await?
+      repo.make_commit("Both").await?
+      assert(git(["log", "-1", "--format=%P %s"]).await? == "${other} ${done.commit} Both")
+      assert(
+        git(["status", "--porcelain"]).await? == ""
+          && !file::exists(made.path + "/.git/MERGE_HEAD").await,
+      )
+      made.git(["fsck", "--strict"]).await?
+    }
+  }
+}
+
+use remote::{ Outcome }
+use remote::served
+use remote::served::{ Manner, Served }
+
+test "a repository can be cloned, and then fetched from" {
+  for hash in [Hash::Sha1, Hash::Sha256] {
+    with let made = fixture::history(hash).await? {
+      with let server = served::serve(made.path, Manner {}).await? {
+        with let folder = file::temp_folder("git-").await? {
+          let address = server.address + "/.git"
+          let one = Repository::clone(address, folder.path + "/one").await?
+          assert(one.status().await?.rows == [] && one.branch().await? == Option::Some("main"))
+          let short = Repository::clone(address, folder.path + "/two", bare=true, depth=1).await?
+          assert(short.log(short.resolve("HEAD").await?).await?.length() == 1)
+
+          made.git(["checkout", "-q", "-f", "main"]).await?
+          let new = made.commit("New", "new.txt", "new\n").await?
+          let (one, refs) = one.fetch().await?
+          let main = refs.find(f(ref) = ref.ours == "refs/remotes/origin/main")
+          assert(match main { Option::Some(ref) => ref.outcome == Outcome::Forward, _ => false })
+          assert(one.resolve("origin/main").await?.hex() == new)
+          assert(one.checkout(new).await?.hex() == new)
+          one.checkout("main").await?
+          file::write(folder.path + "/one/new.txt", "mine\n").await?
+          assert(one.pull().await is Result::Err)
+          file::remove(folder.path + "/one/new.txt").await?
+          let (one, now) = one.pull().await?
+          assert(now.commit.hex() == new && one.status().await?.rows == [])
+          assert(file::read(folder.path + "/one/new.txt").await? == "new\n")
+          let (one, now) = one.pull("origin", ["side"]).await?
+          assert(now.commit.hex() == new)
+          made.git(["config", "http.receivepack", "true"]).await?
+          one.make_branch("pond").await?
+          let refs = one.push("origin", ["pond", "pond:refs/heads/main"]).await?
+          assert(refs.length() == 2 && refs.any(f(ref) = ref.outcome is push::Outcome::New))
+          assert(made.git(["rev-parse", "pond"]).await?.trim() == new)
+          let (more, refs) =
+            short.fetch("origin", ["refs/heads/main:refs/heads/main"], depth=2).await?
+          assert(refs.length() == 1 && more.log(more.resolve("main").await?).await?.length() == 2)
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,209 @@
+use flags::{ FlagError, Flags }
+use git::date
+use git::error::{ GitError }
+use git::expire
+use git::refs
+use git::refs::{ Logged }
+use git::repository::{ Repo }
+use git::revision
+use os
+use root::src::args::{ Usage }
+use root::src::commands::log
+use root::src::setup::{ Setup }
+
+let HELP = "dgit reflog - Shows what a branch, or HEAD, has been, and what was done to it.
+
+Usage: dgit reflog [show] [<flags of dgit log>] [<ref>]
+       dgit reflog exists <ref>
+       dgit reflog delete [--rewrite] [--updateref] [--dry-run] <ref>@{<number>}...
+       dgit reflog expire [--expire=<time>] [--expire-unreachable=<time>] [--rewrite]
+                          [--updateref] [--dry-run] [--verbose] [--all | <ref>...]"
+
+pub f run(
+  setup: Setup,
+  args: [string],
+): Task<Result<i32, GitError | FlagError | ProcessError | Usage>> {
+  let first = if args.length() == 0 { "" } else { args[0] }
+  let rest = args.slice(if args.length() == 0 { 0 } else { 1 })
+  match first {
+    "-h" | "--help" => { print(HELP); 0 },
+    "exists" => exists(setup, rest).await?,
+    "delete" => delete(setup, rest).await?,
+    "expire" => expired(setup, rest).await?,
+    _ => log::run(setup, asking(if first == "show" { rest } else { args })).await?,
+  }
+}
+
+// It's `log` with these.
+pub f asking(args: [string]): [string] = ["--walk-reflogs", "--oneline"] + args
+
+f exists(setup: Setup, args: [string]): Task<Result<i32, GitError | FlagError | Usage>> {
+  let given = Flags::new("dgit reflog exists", "Says by its status whether a ref has a log.")
+    .positional("ref", "The whole name of the ref")
+    .parse(args)?
+  let names = given.rest()
+  if names.length() != 1 { Result::Err(Usage { why: "it takes one ref" })? }
+  let repo = setup.open().await?
+  if !refs::is_valid(names[0]) && !refs::is_valid("refs/" + names[0]) {
+    Result::Err(GitError::Invalid { why: "invalid ref format: ${names[0]}" })?
+  }
+  if repo.refs.has_log(names[0]).await { 0 } else { 1 }
+}
+
+f expired(setup: Setup, args: [string]): Task<Result<i32, GitError | FlagError | Usage>> {
+  let given = Flags::new("dgit reflog expire", "Forgets what refs were long ago.")
+    .option("expire", "", "", "What's older than this goes: 90 days, or as `gc.reflogExpire` says")
+    .option("expire-unreachable", "", "", "The same for what isn't in the ref's history: 30 days")
+    .switch("rewrite", "", "Have each change that's left start from where the one before it ended")
+    .switch("updateref", "", "Have the ref be what the last change that's left made it")
+    .switch("dry-run", "n", "Change nothing")
+    .switch("verbose", "", "Say what goes, and what stays")
+    .switch("all", "", "For every ref that has a log")
+    .switch("single-worktree", "", "Only for this working tree")
+    .positional("ref", "What to do it for")
+    .parse(args)?
+  let repo = setup.open().await?
+  let now = date::now()
+  let limit = f(name: string): Result<Option<i64>, GitError> = match given.get(name) {
+    "" => Option::None,
+    _ => match date::expiry(given.get(name), now) {
+      Result::Ok(time) => Option::Some(time),
+      Result::Err(_) => Result::Err(GitError::Invalid {
+        why: "invalid timestamp '${given.get(name)}' given to '--${name}'",
+      })?,
+    },
+  }
+  let order = expire::Order {
+    all: limit("expire")?,
+    apart: limit("expire-unreachable")?,
+    mends: given.on("rewrite"),
+    puts: given.on("updateref"),
+    tries: given.on("dry-run"),
+  }
+  let every = if given.on("all") { expire::logged(repo).await? } else { [] }
+  let start = { names: every, status: 0 }
+  let asked = for name in given.rest() |start| |s| match revision::log_of(repo, name).await? {
+    Option::Some(ref) => { ...s, names: s.names.push(ref) },
+    Option::None => {
+      os::eprint("error: ${name} points nowhere!")
+      { ...s, status: 255 }
+    },
+  }
+  let done = expire::run(repo, asked.names, order, now).await?
+  if given.on("verbose") {
+    for { all } in done {
+      for (one, goes) in all {
+        let what = if !goes { "keep" } else if order.tries { "would prune" } else { "prune" }
+        print("${what} ${one.why.to_text_lossy()}")
+      }
+    }
+  }
+  asked.status
+}
+
+f delete(setup: Setup, args: [string]): Task<Result<i32, GitError | FlagError | Usage>> {
+  let given = Flags::new("dgit reflog delete", "Takes changes out of the log of a ref.")
+    .switch("rewrite", "", "Have each change that's left start from where the one before it ended")
+    .switch("updateref", "", "Have the ref be what the last change that's left made it")
+    .switch("dry-run", "n", "Change nothing")
+    .positional("change", "`main@{2}`, or `main@{yesterday}` for the last one before then")
+    .parse(args)?
+  let names = given.rest()
+  if names.length() == 0 {
+    Result::Err(GitError::Invalid { why: "no reflog specified to delete" })?
+  }
+  let repo = setup.open().await?
+  let status = for name in names |0| |status| {
+    let open = name.index_of("@{")
+    let wrong = f(why: string): i32 {
+      os::eprint("error: ${why}")
+      255
+    }
+    if open < 0 {
+      wrong("not a reflog: ${name}")
+    } else {
+      match revision::log_of(repo, name.slice(0, open)).await? {
+        Option::None => wrong("no reflog for '${name}'"),
+        Option::Some(ref) => {
+          let inside = name.slice(open + 2, name.length() - 1)
+          let drops = match inside.to_number() {
+            Option::Some(number) => f(_: Logged, at: i32): boolean = at == number as i32,
+            Option::None => {
+              // (That's only the last one, as git has it.)
+              let time = date::parse(inside, date::now())?
+              let last = repo.refs.log(ref).await?.position(f(one) = one.by.time < time)
+              let own = match last { Option::Some(at) => at, Option::None => -1 }
+              f(_: Logged, at: i32): boolean = at == own
+            },
+          }
+          repo.refs.forget(
+            ref,
+            drops,
+            mends=given.on("rewrite"),
+            tries=given.on("dry-run"),
+            puts=given.on("updateref"),
+          ).await?
+          status
+        },
+      }
+    }
+  }
+  status
+}
+
+use git::fixture
+use git::fixture::{ Fixture }
+use git::oid::{ Hash }
+use root::src::compared
+use root::src::out
+
+// Each of these, and then each once more, with a commit graph.
+f with_graphs(all: [[string]]): [([string], boolean)] =
+  (for args in all { (args, false) }) + for args in all { (args, true) }
+
+test "shows and changes logs as git does" {
+  for hash in [Hash::Sha1, Hash::Sha256] {
+    with let ours = fixture::branched(hash).await? {
+      with let theirs = fixture::branched(hash).await? {
+        let setup = compared::as_git(ours)
+        // (`run` prints, so what's shown is compared through `log`.) With a commit graph, which has less of a commit than
+        // is shown, it's all the same.
+        for (args, has_graph) in with_graphs([
+          [],
+          ["main"],
+          ["-2", "feat/one"],
+          ["feat/one@{1}"],
+          ["HEAD@{2023-12-01}"],
+          ["--date=iso", "main", "HEAD@{1}"],
+          ["--all", "--format=%h %gd %gD %gs %gn %ge %gN %gE"],
+          ["--format=fuller", "-p", "-3"],
+          ["--no-merges", "--since=2023-11-01", "--skip=1"],
+          ["--stat", "--", "docs"],
+          ["--format=raw", "-1"],
+          ["v1.10"],
+        ]) {
+          if has_graph {
+            for made in [ours, theirs] { made.git(["commit-graph", "write", "--reachable"]).await? }
+          }
+          let shown = log::shown(setup, asking(args)).await?.out.held.to_text_lossy()
+          assert(shown == compared::its(theirs, [], ["reflog"] + args).await?, args.join(" "))
+        }
+        let run = f(args: [string]) = (run(setup, args.slice(1)).await?, out::KEPT)
+        let commands = [
+          ["exists", "HEAD"],
+          ["exists", "main"],
+          ["exists", "refs/heads/main"],
+          ["delete", "main@{0}"],
+          ["delete", "--rewrite", "HEAD@{1}"],
+          ["delete", "--updateref", "feat/one@{0}"],
+          ["delete", "--dry-run", "HEAD@{0}"],
+          ["delete", "HEAD@{2023-12-01}"],
+          ["delete", "nowhere@{1}"],
+          ["delete", "main"],
+          ["delete"],
+        ]
+        compared::same(ours, theirs, for args in commands { ["reflog"] + args }, run).await?
+      }
+    }
+  }
+}

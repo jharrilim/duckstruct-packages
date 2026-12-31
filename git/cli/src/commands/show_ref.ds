@@ -1,0 +1,99 @@
+use flags::{ FlagError, Flags }
+use git::error::{ GitError }
+use git::object::{ Kind }
+use git::oid::{ Oid }
+use git::refs::{ Ref }
+use git::repository::{ Repo }
+use git::revision
+use root::src::out
+use root::src::out::{ Out }
+use root::src::setup::{ Setup }
+
+pub f flags(): Flags = Flags::new("dgit show-ref", "Lists refs, and what they lead to.")
+  .switch("head", "", "HEAD too")
+  .switch("heads", "", "Only branches")
+  .switch("branches", "", "The same as --heads")
+  .switch("tags", "", "Only tags")
+  .switch("dereference", "d", "Also what each tag is of")
+  .optional("hash", "s", "", "0", "Only the ids, of this many digits")
+  .optional("abbrev", "", "", "7", "Short ids, of at least this many digits")
+  .switch("verify", "", "Only the refs named, whose whole names are given")
+  .switch("quiet", "q", "Say nothing: end with 0 if there are any")
+  .positional(
+    "patterns",
+    "The last parts of their names: `main` is for refs/heads/main and refs/remotes/origin/main",
+  )
+
+pub f run(setup: Setup, args: [string]): Task<Result<i32, GitError | FlagError | ProcessError>> {
+  let given = flags().parse(args)?
+  let repo = setup.open().await?
+  let digits = if given.get("hash") != "" { given.get("hash") } else { given.get("abbrev") }
+  let least = match digits.to_number() { Option::Some(count) => count as i32, Option::None => 0 }
+  let show = f(out: Out, id: Oid, name: string) {
+    let text = if least > 0 { repo.store.short(id, least).await? } else { id.hex() }
+    if given.on("quiet") {
+      out
+    } else {
+      out.line(if given.get("hash") != "" { text } else { "${text} ${name}" })?
+    }
+  }
+  let none: [Ref] = []
+  let refs = if given.on("verify") {
+    for name in given.rest() |none| |all| match repo.refs.resolve(name).await? {
+      Option::Some(one) => all.push(one),
+      Option::None => if given.on("quiet") {
+        all
+      } else {
+        Result::Err(GitError::Invalid { why: "'${name}' - not a valid ref" })?
+      },
+    }
+  } else {
+    chosen(
+      repo,
+      given.on("head"),
+      given.on("heads") || given.on("branches"),
+      given.on("tags"),
+      given.rest(),
+    ).await?
+  }
+  let done = for one in refs |out::NOTHING| |out| {
+    let shown = show(out, one.id, one.name).await?
+    if !given.on("dereference") {
+      shown
+    } else {
+      match revision::peel(repo.store, one.id, Option::None).await? {
+        Option::Some(id) => if id == one.id {
+          shown
+        } else {
+          show(shown, id, one.name + "^{}").await?
+        },
+        Option::None => shown,
+      }
+    }
+  }
+  done.flush()?
+  if refs.length() > 0 { 0 } else { 1 }
+}
+
+f chosen(
+  repo: Repo,
+  head: boolean,
+  branches: boolean,
+  tags: boolean,
+  patterns: [string],
+): Task<Result<[Ref], GitError>> {
+  let first = if !head {
+    []
+  } else {
+    match repo.refs.resolve("HEAD").await? { Option::Some(one) => [one], Option::None => [] }
+  }
+  let is_kind = f(name: string) =
+    !branches && !tags
+      || branches && name.starts_with("refs/heads/")
+      || tags && name.starts_with("refs/tags/")
+  let is_named = f(name: string) =
+    patterns.length() == 0
+      || patterns.any(f(pattern) = name == pattern || name.ends_with("/" + pattern))
+  first
+    + for one in repo.refs.list().await?.refs where is_kind(one.name) && is_named(one.name) { one }
+}

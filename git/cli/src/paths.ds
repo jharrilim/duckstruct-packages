@@ -1,0 +1,33 @@
+// Paths as people see them: from the folder they're in.
+use git::error::{ GitError }
+use git::repository::{ Repo }
+use git::text
+
+// `path` from the folder `from`, which is "" or ends in `/`. The folders that's in are `../`, and so on.
+pub f relative(path: bytes, from: bytes): bytes = if from.length() == 0 {
+  path
+} else {
+  let ours = from.slice(0, from.length() - 1).split(b"/")
+  let theirs = path.split(b"/")
+  let same = while i < ours.length() && i < theirs.length() && ours[i] == theirs[i] |0i32| |i| i + 1
+  let up = for _ in same..ours.length() |b""| |all| all + b"../"
+  let down = for part in theirs.slice(same) |b""| |all| all + b"/" + part
+  if up.length() + down.length() <= 1 { b"./" } else { up + down.slice(1) }
+}
+
+// The same, as a line of output shows it: quoted if it has odd characters, unless they're to be left alone.
+pub f shown(repo: Repo, path: bytes, from: string): bytes {
+  let path = relative(path, from.to_bytes())
+  if text::are_plain(path) {
+    path
+  } else {
+    text::quoted(path, whole=!repo.config.is_on("core.quotepath", true))
+  }
+}
+
+// The top of the working tree. It's an error if there's none, or we're in `.git`.
+pub f top(repo: Repo): Result<string, GitError> = match repo.work_tree {
+  Option::Some(top) => top,
+  Option::None =>
+    Result::Err(GitError::Invalid { why: "this operation must be run in a work tree" })?,
+}

@@ -1,0 +1,147 @@
+// Who's making a commit, and when: from the environment, as in `GIT_AUTHOR_NAME`, or else from settings.
+use config::{ Config }
+use date
+use error::{ GitError, fail }
+use object::{ Person }
+use os
+use text
+use time::{ DateTime }
+
+pub enum Role { Author, Committer }
+
+// With `strict`, it's an error if there's no telling who it is. That's for commits. Otherwise it's whoever is
+// at this machine.
+pub f find(
+  config: Config,
+  role: Role,
+  strict: boolean = true,
+  is_now: boolean = false,
+): Result<Person, GitError> {
+  let who = match role { Role::Author => "author", Role::Committer => "committer" }
+  let env = f(name: string) = os::env("GIT_${who.to_uppercase()}_${name}")
+  let set = f(name: string): Option<string> = match config.get("${who}.${name}") {
+    Option::Some(value) => Option::Some(value),
+    Option::None => config.get("user.${name}"),
+  }
+  let own = config.is_on("user.useconfigonly", false)
+  let unknown = f(what: string) = GitError::Invalid {
+    why: "the ${who}'s ${what} isn't known. Set `user.name` and `user.email`, in `~/.gitconfig` for all repositories",
+  }
+  let user = match os::username() { Option::Some(name) => name, Option::None => "unknown" }
+
+  let email = match (env("EMAIL"), set("email"), os::env("EMAIL")) {
+    (Option::Some(value), _, _) => value,
+    (_, Option::Some(value), _) => value,
+    (_, _, Option::Some(value)) => if value != "" && !own { value } else { "" },
+    _ => "",
+  }
+  let is_said = env("EMAIL") is Option::Some || set("email") is Option::Some
+  let email = if email != "" || is_said {
+    email
+  } else {
+    let host = os::hostname()
+    if strict && (own || !host.contains(".")) { Result::Err(unknown("email"))? }
+    if host.contains(".") { "${user}@${host}" } else { "${user}@${host}.(none)" }
+  }
+  let name = match (env("NAME"), set("name")) {
+    (Option::Some(value), _) => value,
+    (_, Option::Some(value)) => value,
+    _ => {
+      if strict { Result::Err(unknown("name"))? }
+      user
+    },
+  }
+  if strict && name == "" {
+    fail(GitError::Invalid { why: "empty ident name (for <${email}>) not allowed" })?
+  }
+  let plain = cleaned(if name == "" { user } else { name })
+  if strict && plain == "" {
+    fail(GitError::Invalid { why: "name consists only of disallowed characters: ${name}" })?
+  }
+  let given = match env("DATE") { Option::Some(value) where !is_now => value, _ => "" }
+  let (time, zone) = if given == "" {
+    let now = date::now()
+    (now, DateTime::local((now as f64) * 1000).offset)
+  } else {
+    match date::exact(given) {
+      Option::Some(found) => found,
+      Option::None => Result::Err(GitError::Invalid { why: "invalid date format: ${given}" })?,
+    }
+  }
+  Person {
+    name: plain.to_bytes(),
+    email: cleaned(email).to_bytes(),
+    time,
+    offset: zone,
+    zone: date::zone(zone).to_bytes(),
+  }
+}
+
+// Who's the author of a commit that's made of another one, which `from` wrote, or that's said to be by `who`, a name and an
+// email, or from `when`, a time and minutes from UTC. What isn't said is as `find` has it.
+pub f author(
+  config: Config,
+  from: Option<Person>,
+  who: Option<(string, string)>,
+  when: Option<(i64, i32)>,
+): Result<Person, GitError> {
+  let own = match from {
+    Option::Some(from) => from,
+    // (If we're told who, it doesn't matter that nobody else is known.)
+    Option::None => find(config, Role::Author, strict=who is Option::None)?,
+  }
+  let named = match who {
+    Option::Some((name, email)) =>
+      Person { ...own, name: cleaned(name).to_bytes(), email: cleaned(email).to_bytes() },
+    Option::None => own,
+  }
+  if named.name.length() == 0 {
+    fail(GitError::Invalid {
+      why: "empty ident name (for <${named.email.to_text_lossy()}>) not allowed",
+    })?
+  }
+  match when {
+    Option::Some((time, offset)) =>
+      Person { ...named, time, offset, zone: date::zone(offset).to_bytes() },
+    Option::None => named,
+  }
+}
+
+// Whether we've been told who's making commits, and it isn't only guessed from this machine's names.
+pub f is_given(config: Config): boolean {
+  let is_said = f(name: string) =
+    os::env("GIT_COMMITTER_${name.to_uppercase()}") is Option::Some
+      || config.get("committer.${name}") is Option::Some
+      || config.get("user.${name}") is Option::Some
+  is_said("name") && (is_said("email") || os::env("EMAIL") is Option::Some)
+}
+
+// Without what would end a name or an email, or what makes no sense at either end of one.
+f cleaned(name: string): string {
+  let odd = f(char: string) = char <= " " || ",:;<>\"\\'".contains(char)
+  let start = name.chars().skip_while(odd)
+  let whole = start.reverse().skip_while(odd).reverse()
+  (for char in whole where !"\n<>".contains(char) { char }).join("")
+}
+
+test "takes who it is from settings, and leaves out what can't be in a name" {
+  let config = f(lines: [string]) = for line in lines |Config { all: [] }| |all| {
+    let at = line.index_of("=")
+    all.set(line.slice(0, at), Option::Some(line.slice(at + 1)))
+  }
+  let shown = f(lines: [string], role: Role) {
+    let who = find(config(lines), role)?
+    "${who.name.to_text_lossy()} <${who.email.to_text_lossy()}>"
+  }
+  let both = ["user.name= \"A\" <Duck>, Jr., ", "user.email=<duck@example.com>\n", "author.name=B"]
+  assert(shown(both, Role::Committer)? == "A\" Duck, Jr. <duck@example.com>")
+  assert(shown(both, Role::Author)? == "B <duck@example.com>")
+  for lines in [
+    ["user.name=", "user.email=a@b"],
+    ["user.name=<>", "user.email=a@b"],
+    ["user.email=a@b"],
+  ] {
+    assert(find(config(lines), Role::Author) is Result::Err)
+    assert(find(config(lines), Role::Author, strict=false) is Result::Ok)
+  }
+}

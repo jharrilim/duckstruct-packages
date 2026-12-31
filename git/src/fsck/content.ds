@@ -1,0 +1,563 @@
+// Looking at what's inside commits, tags and trees: what they lead to, and whether they're as git writes them.
+use root::src::fsck::rules::{ Broken }
+use root::src::names
+use root::src::object
+use root::src::object::{ Kind }
+use root::src::oid::{ Hash, Oid }
+use root::src::refs
+use root::src::text
+
+pub struct Link { id: Oid, kind: Kind }
+
+pub struct Looked {
+  // There's something, with why if there's more to say, if it can't be read at all. All the rest is empty then.
+  unread: Option<string>,
+  links: [Link],
+  broken: [Broken],
+  stops: boolean, // whether what comes after an error in `broken` doesn't count
+  modules: [Oid], // the files `.gitmodules` in a tree, which are to be looked at too
+  attributes: [Oid], // the same for `.gitattributes`
+}
+
+let no_links: [Link] = []
+let none_broken: [Broken] = []
+let no_ids: [Oid] = []
+
+let FINE = Looked {
+  unread: Option::None,
+  links: no_links,
+  broken: none_broken,
+  stops: true,
+  modules: no_ids,
+  attributes: no_ids,
+}
+
+f unread(why: string): Looked = Looked { ...FINE, unread: Option::Some(why) }
+
+// Looks at the object `id`. Whatever its content, this gives something.
+pub f look(id: Oid, kind: Kind, data: bytes, hash: Hash, is_strict: boolean): Looked = match kind {
+  Kind::Blob => FINE,
+  Kind::Commit => commit(id, data, hash),
+  Kind::Tag => tag(id, data, hash),
+  Kind::Tree => tree(data, hash, is_strict),
+}
+
+f starts_at(data: bytes, at: i32, word: bytes): boolean = data.slice(at, at + word.length()) == word
+
+// The id on a line that starts at `at` with `word`, if it's as it should be.
+f id_at(data: bytes, at: i32, word: bytes, hash: Hash): Option<Oid> {
+  let start = at + word.length()
+  let end = start + hash.width() * 2
+  if starts_at(data, at, word) && end < data.length() && data[end] == text::NEWLINE {
+    Oid::read(data.slice(start, end), hash)
+  } else {
+    Option::None
+  }
+}
+
+f commit(id: Oid, data: bytes, hash: Hash): Looked {
+  let digits = hash.width() * 2
+  let first = digits + 6
+  if data.length() <= first || !starts_at(data, 0, b"tree ") || data[first - 1] != text::NEWLINE {
+    unread("bogus commit object ${id}")
+  } else {
+    match id_at(data, 0, b"tree ", hash) {
+      Option::None => unread("bad tree pointer in commit ${id}"),
+      Option::Some(tree) => {
+        let start = { at: first, links: [Link { id: tree, kind: Kind::Tree }], wrong: false }
+        let read = while !s.wrong
+          && s.at + digits + 7 < data.length()
+          && starts_at(data, s.at, b"parent ") |start| |s| match id_at(
+          data,
+          s.at,
+          b"parent ",
+          hash,
+        ) {
+          Option::Some(parent) => {
+            ...s,
+            at: s.at + digits + 8,
+            links: s.links.push(Link { id: parent, kind: Kind::Commit }),
+          },
+          Option::None => { ...s, wrong: true },
+        }
+        if read.wrong {
+          unread("bad parents in commit ${id}")
+        } else {
+          Looked { ...FINE, links: read.links, broken: wrong_in_commit(data, read.at) }
+        }
+      },
+    }
+  }
+}
+
+// What's wrong with a commit, whose `author` should be at `at`.
+f wrong_in_commit(data: bytes, at: i32): [Broken] {
+  let start = { at, count: 0i32, broken: in_headers(data) }
+  let authors = while starts_at(data, s.at, b"author ") |start| |s| {
+    at: text::line_end(data, s.at) + 1,
+    count: s.count + 1,
+    broken: s.broken + in_person(line_at(data, s.at, 7)),
+  }
+  let broken = if authors.count < 1 {
+    authors.broken.push(Broken {
+      rule: "missingAuthor",
+      why: "invalid format - expected 'author' line",
+    })
+  } else if authors.count > 1 {
+    authors.broken.push(Broken {
+      rule: "multipleAuthors",
+      why: "invalid format - multiple 'author' lines",
+    })
+  } else {
+    authors.broken
+  }
+  let broken = if starts_at(data, authors.at, b"committer ") {
+    broken + in_person(line_at(data, authors.at, 10))
+  } else {
+    broken.push(Broken {
+      rule: "missingCommitter",
+      why: "invalid format - expected 'committer' line",
+    })
+  }
+  if text::find(data, 0u8, 0) < 0 {
+    broken
+  } else {
+    broken.push(Broken { rule: "nulInCommit", why: "NUL byte in the commit object body" })
+  }
+}
+
+// What's after the first `skipped` bytes of the line at `at`.
+f line_at(data: bytes, at: i32, skipped: i32): bytes =
+  data.slice(at + skipped, text::line_end(data, at))
+
+// Headers end with an empty line, or with the object.
+f in_headers(data: bytes): [Broken] {
+  let length = data.length()
+  let end = while at < length
+    && data[at] != 0u8
+    && !(data[at] == text::NEWLINE && at + 1 < length && data[at + 1] == text::NEWLINE) |0i32| |at|
+    at + 1
+  if end < length && data[end] == 0u8 {
+    [Broken { rule: "nulInHeader", why: "unterminated header: NUL at offset ${end}" }]
+  } else if end == length && (length == 0 || data[length - 1] != text::NEWLINE) {
+    [Broken { rule: "unterminatedHeader", why: "unterminated header" }]
+  } else {
+    []
+  }
+}
+
+// What's wrong with who did something, and when: `A Name <a@b> 1700000000 +0100`.
+f in_person(line: bytes): [Broken] {
+  let wrong = f(rule: string, why: string): [Broken] =
+    [Broken { rule, why: "invalid author/committer line - ${why}" }]
+  let open = one_of(line, 0)
+  let close = one_of(line, open + 1)
+  let has = f(at: i32, byte: u8): boolean = at >= 0 && at < line.length() && line[at] == byte
+  if has(0, 60u8) {
+    wrong("missingNameBeforeEmail", "missing space before email")
+  } else if has(open, 62u8) {
+    wrong("badName", "bad name")
+  } else if !has(open, 60u8) {
+    wrong("missingEmail", "missing email")
+  } else if !has(open - 1, text::SPACE) {
+    wrong("missingSpaceBeforeEmail", "missing space before email")
+  } else if !has(close, 62u8) {
+    wrong("badEmail", "bad email")
+  } else if !has(close + 1, text::SPACE) {
+    wrong("missingSpaceBeforeDate", "missing space before date")
+  } else if has(close + 2, 48u8) && !has(close + 3, text::SPACE) {
+    wrong("zeroPaddedDate", "zero-padded date")
+  } else {
+    let from = while has(at, text::SPACE) |close + 2| |at| at + 1
+    let end = while at < line.length() && text::is_digit(line[at]) |from| |at| at + 1
+    let zone = line.slice(end + 1)
+    let digits = zone.slice(1).to_array()
+    if end > from && is_too_late(line.slice(from, end)) {
+      wrong("badDateOverflow", "date causes integer overflow")
+    } else if end == from || !has(end, text::SPACE) {
+      wrong("badDate", "bad date")
+    } else if zone.length() != 5
+      || zone[0] != 43u8 && zone[0] != 45u8
+      || !digits.all(text::is_digit) {
+      wrong("badTimezone", "bad time zone")
+    } else {
+      []
+    }
+  }
+}
+
+// Where the first `<` or `>` is from `at` on, or the line's end.
+f one_of(line: bytes, at: i32): i32 = while at < line.length()
+  && line[at] != 60u8
+  && line[at] != 62u8 |at| |at| at + 1
+
+// The last second that a time can be.
+let LAST = "9223372036854775807"
+
+f is_too_late(digits: bytes): boolean {
+  let first = while at < digits.length() - 1 && digits[at] == 48u8 |0i32| |at| at + 1
+  let text = digits.slice(first).to_text_lossy()
+  text.length() > LAST.length() || text.length() == LAST.length() && text > LAST
+}
+
+f tag(id: Oid, data: bytes, hash: Hash): Looked {
+  let second = hash.width() * 2 + 8
+  let third = text::line_end(data, second) + 1
+  let word = if starts_at(data, second, b"type ") { line_at(data, second, 5) } else { b"" }
+  match id_at(data, 0, b"object ", hash) {
+    Option::Some(target) where starts_at(data, second, b"type ")
+      && third < data.length() => match Kind::named(word) {
+      Option::None => unread("unknown tag type '${word.to_text_lossy()}' in ${id}"),
+      Option::Some(kind) => {
+        let end = text::line_end(data, third)
+        if starts_at(data, third, b"tag ") && end < data.length() {
+          Looked {
+            ...FINE,
+            links: [Link { id: target, kind }],
+            broken: in_headers(data)
+              + in_name(line_at(data, third, 4).to_text_lossy())
+              + in_rest(data, end + 1),
+          }
+        } else {
+          unread("")
+        }
+      },
+    },
+    _ => unread(""),
+  }
+}
+
+f in_name(name: string): [Broken] = if refs::is_valid("refs/tags/" + name) {
+  []
+} else {
+  [Broken { rule: "badTagName", why: "invalid 'tag' name: ${name}" }]
+}
+
+// What's wrong with a tag's `tagger`, which should be at `at`, and after it.
+f in_rest(data: bytes, at: i32): [Broken] {
+  let has = starts_at(data, at, b"tagger ")
+  let broken = if has {
+    in_person(line_at(data, at, 7))
+  } else {
+    [Broken { rule: "missingTaggerEntry", why: "invalid format - expected 'tagger' line" }]
+  }
+  let next = if has { text::line_end(data, at) + 1 } else { at }
+  if next < data.length() && data[next] != text::NEWLINE {
+    broken.push(Broken {
+      rule: "extraHeaderEntry",
+      why: "invalid format - extra header(s) after 'tagger'",
+    })
+  } else {
+    broken
+  }
+}
+
+// Longer names than this are doubtful.
+let LONGEST_NAME = 4096
+
+// What an entry of a tree can have wrong, each with a bit of its own, in the order that they're told.
+let NULL = 1
+let FULL = 2
+let DOT = 4
+let DOTS = 8
+let GIT = 16
+let PADDED = 32
+let MODE = 64
+let TWICE = 128
+let UNSORTED = 256
+let LARGE = 512
+
+let IN_TREES = [
+  (NULL, "nullSha1", "contains entries pointing to null sha1"),
+  (FULL, "fullPathname", "contains full pathnames"),
+  (DOT, "hasDot", "contains '.'"),
+  (DOTS, "hasDotdot", "contains '..'"),
+  (GIT, "hasDotgit", "contains '.git'"),
+  (PADDED, "zeroPaddedFilemode", "contains zero-padded file modes"),
+  (MODE, "badFilemode", "contains bad file modes"),
+  (TWICE, "duplicateEntries", "contains duplicate file entries"),
+  (UNSORTED, "treeNotSorted", "not properly sorted"),
+  (LARGE, "largePathname", "contains excessively large pathname"),
+]
+
+struct Tree {
+  at: i32,
+  why: string, // why it can't be read on
+  wrong: i32,
+  links: [Link],
+  last: bytes, // the name of the entry before, with a `/` if it's a folder
+  files: [bytes], // names that a folder could still have, too: each is the start of the next
+  links_to: [Broken], // links in place of files that git reads
+  modules: [Oid],
+  attributes: [Oid],
+}
+
+let no_names: [bytes] = []
+
+f tree(data: bytes, hash: Hash, is_strict: boolean): Looked {
+  let start = Tree {
+    at: 0,
+    why: "",
+    wrong: 0,
+    links: no_links,
+    last: b"",
+    files: no_names,
+    links_to: none_broken,
+    modules: no_ids,
+    attributes: no_ids,
+  }
+  let read = while s.at < data.length() && s.why == "" |start| |s| entry(s, data, hash, is_strict)
+  if read.why != "" {
+    Looked {
+      ...FINE,
+      broken: [
+        Broken { rule: "", why: read.why },
+        Broken { rule: "badTree", why: "cannot be parsed as a tree" },
+      ],
+      stops: false,
+    }
+  } else {
+    let broken = if read.wrong == 0 {
+      read.links_to
+    } else {
+      read.links_to
+        + (for (bit, rule, why) in IN_TREES where read.wrong & bit != 0 { Broken { rule, why } })
+    }
+    Looked {
+      unread: Option::None,
+      links: read.links,
+      broken,
+      stops: false,
+      modules: read.modules,
+      attributes: read.attributes,
+    }
+  }
+}
+
+let SHORT = "too-short tree object"
+
+f entry(tree: Tree, data: bytes, hash: Hash, is_strict: boolean): Tree {
+  let (width, length, at) = (hash.width(), data.length(), tree.at)
+  // (Every entry ends in an id, with a 0 before it: the last one, too.)
+  if length - at < width + 3 || data[length - width - 1] != 0u8 {
+    Tree { ...tree, why: SHORT }
+  } else {
+    let (space, mode) = while i < length && data[i] >= 48u8 && data[i] <= 55u8 && i < at + 9 |(
+      at,
+      0i32,
+    )| |(i, mode)| (i + 1, mode * 8 + ((data[i] - 48u8) as i32))
+    let end = text::find(data, 0u8, space)
+    if space == at || data[space] != text::SPACE {
+      Tree { ...tree, why: "malformed mode in tree entry" }
+    } else if end == space + 1 {
+      Tree { ...tree, why: "empty filename in tree entry" }
+    } else if end < 0 || end + 1 + width > length {
+      Tree { ...tree, why: SHORT }
+    } else {
+      let name = data.slice(space + 1, end)
+      let next = end + 1 + width
+      let id = Oid { raw: data.slice(end + 1, next) }
+      let is_folder = mode == object::FOLDER
+      let full = if is_folder { name + b"/" } else { name }
+      let (files, order) = placed(tree, name, full, is_folder)
+      let wrong =
+        tree.wrong
+          | in_mode(mode, is_strict)
+          | (if data[at] == 48u8 { PADDED } else { 0 })
+          | order
+          | (if data[end + 1] == 0u8 && id.is_zero() { NULL } else { 0 })
+          | (if name.length() > LONGEST_NAME { LARGE } else { 0 })
+      // (A mode that isn't of a file, a link or a folder is taken for a submodule's.)
+      let links = match mode & 0xf000 {
+        0x4000 => tree.links.push(Link { id, kind: Kind::Tree }),
+        0x8000 | 0xa000 => tree.links.push(Link { id, kind: Kind::Blob }),
+        _ => tree.links,
+      }
+      let done = Tree { ...tree, at: next, wrong, links, last: full, files }
+      if is_plain(name) { done } else { named(done, name, mode, id) }
+    }
+  }
+}
+
+f in_mode(mode: i32, is_strict: boolean): i32 = if mode == object::FILE
+  || mode == object::FOLDER
+  || mode == object::EXECUTABLE
+  || mode == object::LINK
+  || mode == object::SUBMODULE
+  || mode == 0x81b4 && !is_strict { // 100664, which git once wrote
+  0
+} else {
+  MODE
+}
+
+// Most names have nothing about them that has to be looked at more closely.
+f is_plain(name: bytes): boolean {
+  let first = name[0]
+  let is_letter =
+    first > 64u8
+      && first < 128u8
+      && first != 71u8
+      && first != 103u8
+      && first != 77u8
+      && first != 109u8
+      && first != 126u8
+  (is_letter || first > 47u8 && first < 58u8 || first == 95u8)
+    && !name
+      .to_array()
+      .any(f(byte) = byte == 47u8 || byte == 92u8)
+}
+
+// What's wrong with the place of the next entry, and the names that a folder after it could have, too. A folder counts as
+// ending in `/`, so `a.b` comes between the file `a` and the folder `a`.
+f placed(tree: Tree, name: bytes, full: bytes, is_folder: boolean): ([bytes], i32) {
+  let last = tree.last
+  if last.length() == 0 {
+    (if is_folder { tree.files } else { tree.files.push(name) }, 0)
+  } else {
+    let same = last == full || last.length() == name.length() + 1 && last == name + b"/"
+    let files = while files.length() > 0
+      && !name.starts_with(files[files.length() - 1]) |tree.files| |files|
+      files.slice(0, files.length() - 1)
+    let is_twice = same || files.length() > 0 && files[files.length() - 1] == name
+    let order = if is_twice { TWICE } else if last < full { 0 } else { UNSORTED }
+    (if is_folder { files } else { files.push(name) }, order)
+  }
+}
+
+f named(tree: Tree, name: bytes, mode: i32, id: Oid): Tree {
+  let parts = name.split(b"\\")
+  let wrong =
+    (if name.contains(b"/") { FULL } else { 0 })
+      | (if name == b"." { DOT } else { 0 })
+      | (if name == b".." { DOTS } else { 0 })
+      | (if name != b"." && name != b".." && names::is_git(name)
+        || parts.slice(1).any(names::is_git) {
+        GIT
+      } else {
+        0
+      })
+  let tree = Tree { ...tree, wrong: tree.wrong | wrong }
+  let is_link = mode & 0xf000 == object::LINK
+  let with_link = f(tree: Tree, rule: string, why: string): Tree =
+    Tree { ...tree, links_to: tree.links_to.push(Broken { rule, why }) }
+  if parts.any(names::is_modules) {
+    if is_link {
+      with_link(tree, "gitmodulesSymlink", ".gitmodules is a symbolic link")
+    } else {
+      Tree { ...tree, modules: tree.modules.push(id) }
+    }
+  } else if names::is_attributes(name) {
+    if is_link {
+      with_link(tree, "gitattributesSymlink", ".gitattributes is a symlink")
+    } else {
+      Tree { ...tree, attributes: tree.attributes.push(id) }
+    }
+  } else if is_link && names::is_ignore(name) {
+    with_link(tree, "gitignoreSymlink", ".gitignore is a symlink")
+  } else if is_link && names::is_mailmap(name) {
+    with_link(tree, "mailmapSymlink", ".mailmap is a symlink")
+  } else {
+    tree
+  }
+}
+
+let ZERO = Hash::Sha1.zero()
+
+test "knows what's wrong with a commit" {
+  let head = "tree ${ZERO}\n"
+  let (author, committer) = ("author A <a@b> 1 +0000\n", "committer A <a@b> 1 +0000\n")
+  let rules = f(text: string): [string] {
+    let looked = look(ZERO, Kind::Commit, text.to_bytes(), Hash::Sha1, false)
+    assert(looked.unread is Option::None, text)
+    for one in looked.broken { one.rule }
+  }
+  assert(rules(head + "parent ${ZERO}\n" + author + committer + "\nx\n") == [])
+  assert(rules(head + author + committer) == [])
+  assert(rules(head + author + committer + "x") == ["unterminatedHeader"])
+  assert(
+    rules(head + author + "\0" + committer + "\nx")
+      == ["nulInHeader", "missingCommitter", "nulInCommit"],
+  )
+  assert(rules(head + author + author + committer + "\nx\0") == ["multipleAuthors", "nulInCommit"])
+  assert(rules(head + committer + "\nx") == ["missingAuthor"])
+  for (person, rule) in [
+    ("<a@b> 1 +0000", "missingNameBeforeEmail"),
+    ("A a@b> 1 +0000", "badName"),
+    ("A a@b 1 +0000", "missingEmail"),
+    ("", "missingEmail"),
+    ("A<a@b> 1 +0000", "missingSpaceBeforeEmail"),
+    ("A <a@b 1 +0000", "badEmail"),
+    ("A <a<b> 1 +0000", "badEmail"),
+    ("A <a@b>1 +0000", "missingSpaceBeforeDate"),
+    ("A <a@b> 01 +0000", "zeroPaddedDate"),
+    ("A <a@b> x +0000", "badDate"),
+    ("A <a@b> 1", "badDate"),
+    ("A <a@b> 9223372036854775808 +0000", "badDateOverflow"),
+    ("A <a@b> 1 0000", "badTimezone"),
+    ("A <a@b> 1  +0000", "badTimezone"),
+    ("A <a@b> 1 +00000", "badTimezone"),
+    ("A <a@b> 9223372036854775807 +0000", ""),
+    ("A <a@b>  1 -9999", ""),
+    (" <> 0 +0000", ""),
+  ] {
+    let found = rules(head + "author ${person}\n" + committer + "\nx\n")
+    assert(found == (if rule == "" { [] } else { [rule] }), "${person}: ${found.join(" ")}")
+  }
+  for text in ["", "tree", head, "tree x\n" + author, head + "parent x\n" + author + committer] {
+    assert(
+      look(ZERO, Kind::Commit, text.to_bytes(), Hash::Sha1, false).unread is Option::Some,
+      text,
+    )
+  }
+}
+
+test "knows what's wrong with a tree" {
+  let rules = f(entries: [(string, string)], strict: boolean): [string] {
+    let data = for (mode, name) in entries |b""| |all|
+      all + "${mode} ${name}\0".to_bytes() + b"abcdefghijklmnopqrst"
+    let looked = look(ZERO, Kind::Tree, data, Hash::Sha1, strict)
+    for one in looked.broken { one.rule }
+  }
+  let (file, folder) = ("100644", "40000")
+  assert(
+    rules([(file, "a"), (file, "a.b"), (folder, "a.c"), (folder, "b"), (file, "b0")], true) == [],
+  )
+  assert(rules([(folder, "a"), (file, "a.b")], false) == ["treeNotSorted"])
+  assert(rules([(file, "b"), (file, "a")], false) == ["treeNotSorted"])
+  for twice in [
+    [(file, "a"), (file, "a")],
+    [(folder, "a"), (folder, "a")],
+    [(folder, "a"), (file, "a")],
+    [(file, "a"), (folder, "a")],
+    [(file, "a"), (file, "a-b"), (file, "a.b"), (folder, "a")],
+    [(file, "a"), (file, "a-b"), (folder, "a-b"), (folder, "b")],
+  ] { assert(rules(twice, false) == ["duplicateEntries"]) }
+  for (mode, name, rule) in [
+    (file, "a/b", "fullPathname"),
+    (file, ".", "hasDot"),
+    (folder, "..", "hasDotdot"),
+    (file, "GIT~1", "hasDotgit"),
+    (file, "a\\.git", "hasDotgit"),
+    ("0100644", "a", "zeroPaddedFilemode"),
+    ("100600", "a", "badFilemode"),
+    ("1", "a", "badFilemode"),
+    ("120000", "gitmod~1", "gitmodulesSymlink"),
+    ("120000", ".gitattributes", "gitattributesSymlink"),
+    ("120000", ".gitignore", "gitignoreSymlink"),
+    ("120000", ".mailmap", "mailmapSymlink"),
+    (file, "x".repeat(4097), "largePathname"),
+    ("8", "a", ""),
+    (file, "", ""),
+  ] {
+    let found = rules([(mode, name)], false)
+    assert(
+      found == (if rule == "" { ["", "badTree"] } else { [rule] }),
+      "${mode} ${name.slice(0, 20)}: ${found.join(" ")}",
+    )
+  }
+  assert(rules([("100664", "a")], false) == [] && rules([("100664", "a")], true) == ["badFilemode"])
+  let whole = b"100644 a\0abcdefghijklmnopqrst"
+  for end in 1..whole.length() {
+    assert(look(ZERO, Kind::Tree, whole.slice(0, end), Hash::Sha1, false).broken.length() == 2)
+  }
+}

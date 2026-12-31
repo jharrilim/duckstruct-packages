@@ -1,0 +1,134 @@
+// Listing refs, as `branch` and `tag` do: which ones, in what order, and how each is shown.
+use args::{ Usage }
+use flags::{ Flags, Parsed }
+use git::error::{ GitError }
+use git::object::{ Kind }
+use git::oid::{ Oid }
+use git::refs::{ Ref }
+use git::refs::layout
+use git::refs::layout::{ Item, Scene }
+use git::refs::picked::{ Pick }
+use git::repository::{ Repo }
+use git::revision
+use out::{ Out }
+
+// Without a commit, those flags are about `HEAD`.
+pub f with_flags(start: Flags, what: string): Flags = start
+  .optional("contains", "", "", "HEAD", "Only ${what} that have a commit in their history")
+  .optional("with", "", "", "HEAD", "The same as --contains")
+  .optional("no-contains", "", "", "HEAD", "Only those that don't")
+  .optional("without", "", "", "HEAD", "The same as --no-contains")
+  .optional("merged", "", "", "HEAD", "Only ${what} that a commit has in its history")
+  .optional("no-merged", "", "", "HEAD", "Only those that it hasn't")
+  .option("points-at", "", "", "Only ${what} that are on this")
+  .many("sort", "", "What to sort by, such as `-committerdate`: the largest first, with a `-`")
+  .option("format", "", "", "How to show each, such as `%(refname:short) %(subject)`")
+  .switch("omit-empty", "", "Leave out those of which there's nothing to show")
+  .switch("ignore-case", "i", "Big and small letters are the same")
+  .optional("column", "", "", "always", "In columns")
+  .switch("no-column", "", "Each on its own line")
+
+let PICKS = ["contains", "with", "no-contains", "without", "merged", "no-merged", "points-at"]
+
+// These take what comes after them, too, whatever that is, as in `--contains main`: it's put as `--contains=main`.
+pub f joined(args: [string]): [string] {
+  let none: [string] = []
+  let start = { all: none, at: 0i32 }
+  let done = while s.at < args.length() |start| |s| {
+    let arg = args[s.at]
+    if arg == "--" {
+      { all: s.all + args.slice(s.at), at: args.length() }
+    } else if PICKS.any(f(name) = arg == "--${name}" && name != "points-at")
+      && s.at + 1 < args.length() {
+      { all: s.all.push("${arg}=${args[s.at + 1]}"), at: s.at + 2 }
+    } else {
+      { all: s.all.push(arg), at: s.at + 1 }
+    }
+  }
+  done.all
+}
+
+// What comes after `--`.
+pub f after(given: Parsed): [string] =
+  match given.after_dashes() { Option::Some(all) => all, Option::None => [] }
+
+pub f is_asked(given: Parsed): boolean = PICKS.any(f(name) = given.get(name) != "")
+
+pub f pick_of(repo: Repo, given: Parsed, patterns: [string]): Task<Result<Pick, GitError | Usage>> {
+  if given.get("column") != "" && !given.on("no-column") && given.get("column") != "never" {
+    Result::Err(GitError::Unsupported { what: "`--column`" })?
+  }
+  // (Only for some is it a mistake in how the command was called.)
+  let ids = f(name: string): Task<Result<[Oid], GitError | Usage>> = if given.get(name) == "" {
+    []
+  } else {
+    let text = given.get(name)
+    let commit = Option::Some(Kind::Commit)
+    match (revision::find(repo, text, want=revision::Want::Commit).await?, name) {
+      (Option::Some(id), "points-at") => [id],
+      (Option::Some(id), _) => match revision::peel(repo.store, id, commit).await? {
+        Option::Some(id) => [id],
+        Option::None => if name.ends_with("merged") {
+          Result::Err(GitError::Invalid { why: "option `${name}' must point to a commit" })?
+        } else {
+          Result::Err(Usage { why: "no such commit ${text}" })?
+        },
+      },
+      (_, "merged" | "no-merged") =>
+        Result::Err(GitError::Invalid { why: "malformed object name ${text}" })?,
+      (_, "points-at") => Result::Err(Usage { why: "malformed object name '${text}'" })?,
+      _ => Result::Err(Usage { why: "malformed object name ${text}" })?,
+    }
+  }
+  Pick {
+    patterns,
+    any_case: given.on("ignore-case"),
+    with: ids("contains").await? + ids("with").await?,
+    without: ids("no-contains").await? + ids("without").await?,
+    merged: ids("merged").await?,
+    unmerged: ids("no-merged").await?,
+    points_at: ids("points-at").await?,
+  }
+}
+
+// Shows `refs` as `format` says, in the order that's asked for: by flags, or by the setting `setting`. `first` comes
+// before all others.
+pub f put(
+  out: Out,
+  scene: Scene,
+  first: [Ref],
+  refs: [Ref],
+  format: string,
+  given: Parsed,
+  setting: string,
+): Task<Result<Out, GitError | ProcessError>> {
+  let own = given.all("sort")
+  let keys = for text in if own.length() > 0 { own } else { scene.repo.config.values(setting) } {
+    layout::key(text)?
+  }
+  let layout = layout::parse(format)?
+  let is_plain = f(name: string) =
+    ["refname", "HEAD", "objectname", "upstream", "symref"].contains(name)
+  let reads = layout.reads || keys.any(f(key) = key.field.inner || !is_plain(key.field.name))
+  let none: [Item] = []
+  let read = f(refs: [Ref]): Task<Result<[Item], GitError>> =
+    for one in refs |none| |all| all.push(layout::item(scene.repo, one, reads).await?)
+  let items =
+    read(first).await?
+      + layout::sorted(scene, read(refs).await?, keys, any_case=given.on("ignore-case")).await?
+  for item in items |out| |out| {
+    let text = layout::shown(scene, layout, item).await?
+    if text.length() == 0 && given.on("omit-empty") { out } else { out.put(text + b"\n")? }
+  }
+}
+
+test "takes what comes after a flag" {
+  assert(
+    joined(["-v", "--contains", "main", "-a", "x", "--merged"])
+      == ["-v", "--contains=main", "-a", "x", "--merged"],
+  )
+  assert(
+    joined(["--contains", "-a", "--", "--contains", "y"])
+      == ["--contains=-a", "--", "--contains", "y"],
+  )
+}

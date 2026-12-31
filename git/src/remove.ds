@@ -1,0 +1,151 @@
+// Taking files out of the index and the working tree, as `git rm` does, without losing anyone's work.
+use error::{ GitError, fail }
+use file
+use file::{ FileKind }
+use index
+use index::{ Entry, Index }
+use object
+use oid::{ Oid }
+use pathspec::{ Pathspec }
+use repository
+use repository::{ Repo }
+use status
+use tree
+use worktree
+use worktree::{ Current }
+
+pub struct Look {
+  paths: Pathspec,
+  folders: boolean = false, // take out all that's in a folder that's named
+  kept: boolean = false, // leave the working tree as it is
+  forced: boolean = false, // whatever is lost
+  any: boolean = false, // paths that are for nothing are all right
+}
+
+// What there is to take out: for a conflict, it's an entry for each side.
+pub f find(index: Index, look: Look): Result<[Entry], GitError> {
+  let found = for entry in index.entries where status::matches(look.paths, entry.path, entry.mode) {
+    entry
+  }
+  // (A path isn't in vain if others say to leave out all that it's for.)
+  let paths = for entry in index.entries {
+    if entry.mode == object::SUBMODULE { entry.path + b"/" } else { entry.path }
+  }
+  for item in look.paths.items where !item.except {
+    let is_used = paths.any(f(path) = item.is_for(path))
+    if !is_used && !look.any {
+      fail(GitError::Invalid { why: "pathspec '${item.given}' did not match any files" })?
+    }
+    if is_used && !look.folders && item.is_folder(for entry in index.entries { entry.path }) {
+      fail(GitError::Invalid { why: "not removing '${item.given}' recursively without -r" })?
+    }
+  }
+  found
+}
+
+// What would be lost for good, by path.
+pub struct Lost {
+  both: [bytes], // what the index has is neither in the working tree nor in the last commit
+  staged: [bytes], // it's not in the last commit
+  changed: [bytes], // it's not what's in the working tree
+}
+
+pub let NOTHING = Lost { both: [], staged: [], changed: [] }
+
+// What would be lost if `entries` were taken out. `head` is the tree of the last commit, if there's one.
+pub f lost(
+  repo: Repo,
+  top: string,
+  index: Index,
+  entries: [Entry],
+  head: Option<Oid>,
+  look: Look,
+): Task<Result<Lost, GitError>> {
+  // (There's nobody's work in a conflict that's left as it was. If it isn't, git doesn't look either.)
+  let whole = for entry in entries where entry.stage == 0 { entry }
+  let current = worktree::compare(repo, top, index, whole).await?
+  let none: Map<bytes, Entry> = [:]
+  let old = match head {
+    Option::Some(id) => for entry in tree::entries(repo.store, id).await? |none| |all|
+      all.set(entry.path, entry),
+    Option::None => none,
+  }
+  for i in 0..whole.length() where current[i].mode != 0 |NOTHING| |lost| {
+    let entry = whole[i]
+    let is_staged = match old.get(entry.path) {
+      Option::Some(its) => its.id != entry.id || its.mode != entry.mode,
+      Option::None => true,
+    }
+    let is_changed = !current[i].same || is_worked_on(repo, top, entry, current[i]).await?
+    if is_staged && is_changed {
+      if look.kept && entry.intended {
+        lost
+      } else {
+        Lost { ...lost, both: lost.both.push(entry.path) }
+      }
+    } else if look.kept {
+      lost
+    } else if is_staged {
+      Lost { ...lost, staged: lost.staged.push(entry.path) }
+    } else if is_changed {
+      Lost { ...lost, changed: lost.changed.push(entry.path) }
+    } else {
+      lost
+    }
+  }
+}
+
+// Whether `entry` is a submodule with something in it that's nowhere else.
+f is_worked_on(
+  repo: Repo,
+  top: string,
+  entry: Entry,
+  now: Current,
+): Task<Result<boolean, GitError>> {
+  if entry.mode != object::SUBMODULE {
+    false
+  } else {
+    let has_own = match file::info(worktree::place(top, entry.path + b"/.git")).await {
+      Result::Ok(info) => info.kind is FileKind::Folder,
+      Result::Err(_) => false,
+    }
+    has_own || status::inside(repo, top, entry, now).await? != status::NOTHING_INSIDE
+  }
+}
+
+// Takes `entries` out of the index, and out of the working tree unless they're to be kept there. If the
+// first can't be removed, nothing changes. After that, it does what it can.
+pub f remove(
+  repo: Repo,
+  top: string,
+  index: Index,
+  entries: [Entry],
+  look: Look,
+): Task<Result<Index, GitError>> {
+  if !look.kept {
+    for entry in entries where entry.mode == object::SUBMODULE {
+      if repository::is_nested(worktree::place(top, entry.path)).await?
+        || index.get(b".gitmodules") is Option::Some {
+        fail(GitError::Unsupported {
+          what: "removing the submodule `${entry.path.to_text_lossy()}` from the working tree",
+        })?
+      }
+    }
+    for entry in entries |false| |has_removed| match worktree::remove(
+      repo,
+      top,
+      entry.path,
+      is_folder=entry.mode == object::SUBMODULE,
+    ).await {
+      Result::Ok(_) => true,
+      Result::Err(error) => if has_removed {
+        true
+      } else {
+        Result::Err(GitError::Invalid { why: "git rm: ${error.message()}" })?
+      },
+    }
+  }
+  let none: Map<bytes, [Entry]> = [:]
+  let gone = for entry in entries |none| |all| all.set(entry.path, [])
+  index.with(gone)
+}

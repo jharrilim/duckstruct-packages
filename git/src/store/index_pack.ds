@@ -1,0 +1,283 @@
+// Taking in a pack that came from elsewhere. It comes with no index, and doesn't say what the ids of its
+// objects are, so every one has to be made. That also finds anything that's wrong with it.
+//
+// A server can leave out the bases of some deltas, when it knows that we have them. They're added to the
+// pack, as what's in the repository doesn't lean on what's outside it. When only a few objects come, they're
+// put in files of their own instead, as git does, so that fetching often doesn't leave hundreds of packs.
+use compress::{ crc32, Zlib }
+use file
+use file::{ OpenMode }
+use os
+use root::src::error::{ GitError, io, need }
+use root::src::fs
+use root::src::object
+use root::src::object::{ Kind, Object }
+use root::src::oid::{ Hash, Oid }
+use root::src::store::{ Store }
+use root::src::store::entries
+use root::src::store::entries::{ Base, Entries }
+use root::src::store::loose
+use root::src::store::whole_pack
+use root::src::store::whole_pack::{ Made, Whole, Work }
+use root::src::store::write_index
+use root::src::store::write_index::{ Row }
+
+// What was in a pack that has been taken in.
+pub struct Taken {
+  ids: [Oid],
+  // What its objects lead to that isn't in it, so has to be here already.
+  missing: [Oid],
+  // The file that keeps `git gc` from removing the pack, until something leads to what's in it. It's "" if there's
+  // none. Whoever asked for the pack removes it: see `release`.
+  keep: string,
+}
+
+// Takes in the pack `path`, a file in `objects/pack`, which is gone afterwards. The parents of the commits in
+// `shallow` don't count as missing. If there are fewer than `few` objects, they get files of their own.
+pub f take_in(
+  store: Store,
+  path: string,
+  shallow: Map<Oid, boolean>,
+  few: i32,
+): Task<Result<Taken, GitError>> {
+  let hash = store.hash
+  let entries = entries::open(path, hash).await?
+  let is_few = entries.count < (few as i64)
+  let work = Work {
+    start: Found { links: [:], parents: [], objects: [:] },
+    add: f(found: Found, made: Made): Result<Found, GitError> = with(found, made, hash, is_few)?,
+    join: joined,
+  }
+  let whole = whole_pack::each(entries, work, f(id: Oid) = store.read_if_there(id).await?).await?
+  let ids = for row in whole.rows { row.id }
+  let missing = missing_from(ids, whole.state, shallow)
+  let keep = if is_few {
+    fs::each(ids.enumerate(), f((at, id): (i32, Oid)): Task<Result<boolean, GitError>> {
+      let object = need(whole.state.objects.get(at), GitError::NotFound { what: "an object" })?
+      if store.has(id).await? {
+        false
+      } else {
+        loose::write(store.folders[0], id, object.kind, object.data).await?
+      }
+    }).await?
+    io(file::remove(path).await)?
+    ""
+  } else {
+    placed(store, entries, whole).await?
+  }
+  Taken { ids, missing, keep }
+}
+
+// What there is to say about the objects of a pack: what they lead to, and the objects themselves by their places, if
+// they're to be kept.
+struct Found {
+  links: Map<Oid, boolean>,
+  parents: [{ of: Oid, id: Oid }], // of commits, which aren't in `links`
+  objects: Map<i32, Object>,
+}
+
+f with(found: Found, made: Made, hash: Hash, keeps: boolean): Result<Found, GitError> {
+  let { id, object } = made
+  let objects = if keeps { found.objects.set(made.at, object) } else { found.objects }
+  match object.kind {
+    Kind::Blob => Found { ...found, objects },
+    Kind::Tree =>
+      Found { ...found, objects, links: object::ids_in_tree(found.links, object.data, hash)? },
+    Kind::Tag => Found {
+      ...found,
+      objects,
+      links: found.links.set(object::read_tag(object.data, hash)?.target, true),
+    },
+    Kind::Commit => {
+      let links = object::read_links(object.data, hash)?
+      Found {
+        objects,
+        links: found.links.set(links.tree, true),
+        parents: for parent in links.parents |found.parents| |all| all.push({ of: id, id: parent }),
+      }
+    },
+  }
+}
+
+f joined(one: Found, other: Found): Found = Found {
+  links: for { key } in other.links |one.links| |links| links.set(key, true),
+  parents: one.parents + other.parents,
+  objects: for { key, value } in other.objects |one.objects| |all| all.set(key, value),
+}
+
+// Lets `git gc` do as it likes with the pack.
+pub f release(taken: Taken): Task<boolean> {
+  if taken.keep != "" {
+    let _ = file::remove(taken.keep).await
+    fs::not_ours(taken.keep)
+  }
+  true
+}
+
+// What the objects `ids` of the pack need, and isn't in it.
+f missing_from(ids: [Oid], found: Found, shallow: Map<Oid, boolean>): [Oid] {
+  let none: Map<Oid, boolean> = [:]
+  let own = for id in ids |none| |own| own.set(id, true)
+  let links = for { key } in found.links where !own.has(key) |none| |all| all.set(key, true)
+  let all = for { of, id } in found.parents where !own.has(id) && !shallow.has(of) |links| |all|
+    all.set(id, true)
+  all.keys()
+}
+
+// Moves the pack to where it'll stay, with an index. It gives the file that keeps it there.
+f placed(store: Store, entries: Entries, all: Whole<Found>): Task<Result<string, GitError>> {
+  let whole = if all.bases.length() == 0 {
+    { rows: all.rows, sum: all.sum }
+  } else {
+    completed(store, entries, all.rows, all.bases).await?
+  }
+  let to = "${store.folders[0]}/pack/pack-${whole.sum.to_hex()}"
+  let index = write_index::index_of(whole.rows, whole.sum, store.hash)
+  let mode = file::default_mode("444").await
+  let keep = match file::open(to + ".keep", OpenMode::New, permissions=mode).await {
+    Result::Ok(made) => {
+      fs::ours(to + ".keep")
+      with let made = made { io(made.write_text("dgit fetch ${os::pid()}\n").await)? }
+      to + ".keep"
+    },
+    // Someone wants it kept, so it's theirs.
+    Result::Err(FileError::Exists) => "",
+    Result::Err(error) => Result::Err(GitError::File { error })?,
+  }
+  io(file::set_mode(entries.path, mode).await)?
+  io(file::rename(entries.path, to + ".pack").await)?
+  // The index is last, as nobody looks for a pack without one.
+  fs::place(to + ".idx", index, mode="444").await?
+  keep
+}
+
+// Adds the objects `bases` to the end of the pack, whose others are `rows`.
+f completed(
+  store: Store,
+  entries: Entries,
+  rows: [Row],
+  bases: [Oid],
+): Task<Result<{ rows: [Row], sum: bytes }, GitError>> {
+  let start = { at: entries.size - (store.hash.width() as i64), rows }
+  with let to = io(file::open(entries.path, OpenMode::Update).await)? {
+    let all = for id in bases |start| |s| {
+      let object = store.read(id).await?
+      let size = object.data.length() as i64
+      let head = entries::start_of(Option::Some(object.kind), Base::None, s.at, size)
+      let entry = head + Zlib::compress(object.data)
+      io(to.write_at(s.at as f64, entry).await)?
+      let row = Row { id, at: s.at, crc: crc32(entry) as u32 }
+      { at: s.at + (entry.length() as i64), rows: s.rows.push(row) }
+    }
+    io(to.write_at(8, (all.rows.length() as u32).to_be_bytes()).await)?
+    let sum = whole_pack::summed(entries, all.at).await?
+    io(to.write_at(all.at as f64, sum).await)?
+    io(to.sync_to_disk().await)?
+    { rows: all.rows, sum }
+  }
+}
+
+use root::src::fixture
+use root::src::fixture::{ Fixture }
+use root::src::store
+
+let none_shallow: Map<Oid, boolean> = [:]
+
+test "gives a pack the index git does" {
+  for hash in [Hash::Sha1, Hash::Sha256] {
+    with let made = fixture::history(hash).await? {
+      with let other = fixture::empty(hash).await? {
+        let store = store::open(other.path + "/.git/objects", hash).await?
+        // With each way that a delta can say what its base is.
+        for option in ["--no-reuse-delta", "--delta-base-offset"] {
+          let pack = fixture::packed_by(made, "", options=["--all", option]).await?.stdout
+          let folder = other.path + "/.git/objects/pack"
+          file::write_bytes(folder + "/tmp_pack_1", pack).await?
+          let taken = take_in(store, folder + "/tmp_pack_1", none_shallow, 5).await?
+          assert(taken.missing == [] && !file::exists(folder + "/tmp_pack_1").await)
+          assert(file::exists(taken.keep).await)
+          release(taken).await
+          let own = taken.keep.slice(0, taken.keep.length() - 5)
+          let index = file::read_bytes(own + ".idx").await?
+          other.git(["index-pack", "--no-rev-index", "-o", "theirs.idx", own + ".pack"]).await?
+          assert(index == file::read_bytes(other.path + "/theirs.idx").await?)
+          for id in taken.ids { assert(store.has(id).await?) }
+          assert(
+            file::list(folder).await?.length() == 2
+              && file::info(own + ".idx").await?.mode == "444",
+          )
+          file::remove(own + ".pack").await?
+          file::remove(own + ".idx").await?
+        }
+      }
+    }
+  }
+}
+
+test "adds what a pack leaves out, or says that it's missing" {
+  for hash in [Hash::Sha1, Hash::Sha256] {
+    with let made = fixture::history(hash).await? {
+      let first = fixture::packed_by(made, "main~4\n").await?.stdout
+      let rest = fixture::packed_by(made, "main\n^main~4\n", options=["--thin"]).await?.stdout
+      let tip = need(
+        Oid::parse(made.git(["rev-parse", "main"]).await?.trim(), hash),
+        GitError::Invalid { why: "" },
+      )?
+      let before = need(
+        Oid::parse(made.git(["rev-parse", "main~4"]).await?.trim(), hash),
+        GitError::Invalid { why: "" },
+      )?
+      // Few enough for files of their own, and not.
+      for few in [1000, 0] {
+        with let other = fixture::empty(hash).await? {
+          let path = other.path + "/.git/objects/pack/tmp_pack_1"
+          let store = store::open(other.path + "/.git/objects", hash).await?
+          // Without what it's based on, it can't be made.
+          file::write_bytes(path, rest).await?
+          assert(take_in(store, path, none_shallow, few).await is Result::Err)
+          file::write_bytes(path, first).await?
+          release(take_in(store, path, none_shallow, few).await?).await
+          file::write_bytes(path, rest).await?
+          let taken = take_in(store, path, none_shallow, few).await?
+          release(taken).await
+          assert(taken.ids.contains(tip) && taken.missing.contains(before))
+          assert((taken.keep == "") == (few > 0))
+          other.git(["update-ref", "refs/heads/main", tip.hex()]).await?
+          assert(other.git(["fsck", "--strict", "--full", "--no-dangling"]).await? == "")
+          let count = made.git(["rev-list", "--objects", "main"]).await?
+          assert(other.git(["rev-list", "--objects", "main"]).await? == count)
+        }
+      }
+    }
+  }
+}
+
+test "nothing's missing before where a shallow history stops" {
+  with let made = fixture::history(Hash::Sha1).await? {
+    let clone = made.path + "/shallow"
+    made.git([
+      "clone",
+      "-q",
+      "--bare",
+      "--depth=1",
+      "--single-branch",
+      "file://" + made.path,
+      clone,
+    ]).await?
+    let names = file::list(clone + "/objects/pack").await?
+    let name = (for name in names where name.ends_with(".pack") { name })[0]
+    let pack = file::read_bytes("${clone}/objects/pack/${name}").await?
+    let tip = need(
+      Oid::parse(made.git(["rev-parse", "main"]).await?.trim(), Hash::Sha1),
+      GitError::Invalid { why: "" },
+    )?
+    with let other = fixture::empty(Hash::Sha1).await? {
+      let path = other.path + "/.git/objects/pack/tmp_pack_1"
+      let store = store::open(other.path + "/.git/objects", Hash::Sha1).await?
+      file::write_bytes(path, pack).await?
+      assert(take_in(store, path, [tip: true], 1000).await?.missing == [])
+      file::write_bytes(path, pack).await?
+      assert(take_in(store, path, none_shallow, 1000).await?.missing.length() == 1)
+    }
+  }
+}

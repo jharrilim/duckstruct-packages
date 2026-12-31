@@ -1,0 +1,383 @@
+// Repositories for the tests, made with git, to compare with what it does. Nothing else runs git.
+use file
+use file::{ TempFolder }
+use oid::{ Hash }
+use os
+use os::{ Output }
+use path
+
+pub struct Fixture { path: string, folder: TempFolder }
+
+// What git said when it failed.
+pub struct GitFailed { said: string }
+impl Error for GitFailed { f message(self) = "git ${self.said}" }
+
+// So that whoever runs the tests, and wherever, git does the same.
+pub let ALWAYS = [
+  "GIT_CONFIG_NOSYSTEM": "1",
+  "GIT_CONFIG_GLOBAL": "/dev/null",
+  "GIT_AUTHOR_NAME": "A Duck",
+  "GIT_AUTHOR_EMAIL": "duck@example.com",
+  "GIT_COMMITTER_NAME": "A Goose",
+  "GIT_COMMITTER_EMAIL": "goose@example.com",
+  "GIT_AUTHOR_DATE": "1700100000 +0130",
+  "GIT_COMMITTER_DATE": "1700100000 -0800",
+  "TZ": "UTC",
+  "LC_ALL": "C",
+]
+
+impl Fixture {
+  // What git prints when it's run in the repository. It's an error if it fails.
+  f git(
+    self,
+    args: [string],
+    input: bytes = b"",
+    env: Map<string, string> = [:],
+  ): Task<Result<string, GitFailed | ProcessError>> {
+    let env = for { key, value } in env |ALWAYS| |all| all.set(key, value)
+    let out = os::run("git", args, cwd=self.path, env=env, input=input).await?
+    if out.ok() {
+      out.text()
+    } else {
+      Result::Err(GitFailed { said: "${args.join(" ")}: ${out.stderr.to_text_lossy()}" })?
+    }
+  }
+
+  // Writes a file in the working tree, and commits everything in that.
+  f commit(
+    self,
+    message: string,
+    name: string,
+    content: string,
+  ): Task<Result<string, GitFailed | ProcessError | FileError>> {
+    file::write(self.path + "/" + name, content).await?
+    self.git(["add", "--all"]).await?
+    self.git(["commit", "-q", "-m", message]).await?
+    self.git(["rev-parse", "HEAD"]).await?.trim()
+  }
+
+  f close(self) = self.folder.close()
+}
+
+// One with nothing in it.
+pub f empty(hash: Hash): Task<Result<Fixture, GitFailed | ProcessError | FileError>> {
+  let folder = file::temp_folder("git-").await?
+  let made = Fixture { path: folder.path, folder }
+  made.git(["init", "-q", "-b", "main", "--object-format=${hash.name()}"]).await?
+  made
+}
+
+// What git packs for the revisions `revs`, one to a line.
+pub f packed_by(
+  from: Fixture,
+  revs: string,
+  options: [string] = [],
+): Task<Result<Output, ProcessError>> = os::run(
+  "git",
+  ["pack-objects", "--stdout", "--revs", "-q"] + options,
+  cwd=from.path,
+  env=ALWAYS,
+  input=revs.to_bytes(),
+)
+
+// Another one that's just like `made`, down to when its files were written.
+pub f copied(made: Fixture): Task<Result<Fixture, ProcessError | FileError>> {
+  let folder = file::temp_folder("git-").await?
+  os::run("cp", ["-a", made.path + "/.", folder.path]).await?
+  Fixture { path: folder.path, folder }
+}
+
+// One with some history: 24 commits on `main`, of which one merges `side`, and others on `topic`.
+// It has folders, a link, an executable, odd names and messages, and both kinds of tags.
+pub f history(hash: Hash): Task<Result<Fixture, GitFailed | ProcessError | FileError>> {
+  let made = empty(hash).await?
+  let first =
+    "reset refs/heads/main\n"
+      + commit("main", 1, 1, "First", "")
+      + inline("100644", "README", "A pond.\n")
+      + inline("100755", "bin/quack", "#!/bin/sh\necho quack\n")
+      + inline("120000", "link", "README")
+      + inline("100644", "\"caf\\303\\251\"", "odd\n")
+      + inline("100644", "\"tab\\there\"", "odder\n")
+      + inline("100644", "src/deep/er/file.txt", "deep\n")
+  let main = for i in 2..13 |first| |all|
+    all
+      + commit("main", i, i, "Change ${i}\n\nIt has a body\nof two lines.\n", "")
+      + inline("100644", "src/numbers.txt", numbers(i * 40))
+  let side =
+    commit("side", 14, 14, "On the side", "from :8\n")
+      + inline("100644", "side.txt", "side\n")
+      + commit("side", 15, 15, "On the side again", "")
+      + inline("100644", "side.txt", "side\nside\n")
+  let merged =
+    commit("main", 16, 16, "Merge side", "merge :15\n")
+      + inline("100644", "side.txt", "side\nside\n")
+  let more = for i in 17..25 |merged| |all|
+    all
+      + commit("main", i, i, "Subject ${i}\ngoes on", "")
+      + inline("100644", "src/numbers.txt", numbers(500 + i))
+  // Two at the same time, and one from before its parent.
+  let topic =
+    commit("topic/one", 25, 24, "Same time", "from :22\n")
+      + inline("100644", "topic.txt", "1\n")
+      + commit("topic/one", 26, 24, "Same time again", "")
+      + inline("100644", "topic.txt", "2\n")
+      + commit("topic/one", 27, 3, "Out of order", "")
+      + inline("100644", "topic.txt", "3\n")
+  let tags =
+    "reset refs/tags/light\nfrom :19\n\n"
+      + "tag v1.0\nfrom :23\ntagger A Duck <duck@example.com> 1700009000 +0000\n${data("Version 1\n")}"
+  made.git(
+    ["fast-import", "--quiet"],
+    input=(main + side + more + topic + tags + "done\n").to_bytes(),
+  ).await?
+  made.git(["reset", "-q", "--hard", "main"]).await?
+  made
+}
+
+// The `mark`th commit made, which others can call `:mark`.
+f commit(branch: string, mark: i32, minute: i32, message: string, more: string): string {
+  let time = 1700000000 + minute * 60
+  "commit refs/heads/${branch}\nmark :${mark}\nauthor A Duck <duck@example.com> ${time} +0130\n"
+    + "committer A Goose <goose@example.com> ${time + 5} -0800\n"
+    + data(message)
+    + more
+}
+
+f data(text: string): string = "data ${text.to_bytes().length()}\n${text}\n"
+
+f inline(mode: string, name: string, content: string): string =
+  "M ${mode} inline ${name}\n${data(content)}"
+
+f numbers(count: i32): string = (for i in 0..count { "${i} is a number\n" }).join("")
+
+// Numbers that look random, and are the same for the same `seed`.
+pub struct Dice { seed: i64 }
+
+impl Dice {
+  // One below `sides`, and the dice to throw next.
+  f throw(self, sides: i32): (i32, Dice) {
+    let next = (self.seed * 1103515245i64 + 12345i64) % 2147483648i64
+    (((next / 65536i64) % (sides as i64)) as i32, Dice { seed: next })
+  }
+}
+
+// One with `count` commits whose parents are any before them, on the branches `0`, `1` and so on: the
+// last is on the last. Several are at the same time, and some at the wrong one.
+pub f tangled(
+  count: i32,
+  seed: i32,
+  hash: Hash = Hash::Sha1,
+): Task<Result<Fixture, GitFailed | ProcessError | FileError>> {
+  let made = empty(hash).await?
+  let input = for i in 1..=count |{ text: "", dice: Dice { seed: seed as i64 } }| |s| {
+    let (kind, dice) = s.dice.throw(20)
+    let parents = if i == 1 || kind == 0 {
+      0
+    } else if kind < 12 {
+      1
+    } else if kind < 19 {
+      2
+    } else {
+      3
+    }
+    let start = "reset refs/heads/${i}\n"
+    let chosen = for n in 0..parents |{ text: "", dice }| |s| {
+      let (back, dice) = s.dice.throw(6)
+      let parent = if back + 1 < i { i - back - 1 } else { 1 }
+      { text: s.text + (if n == 0 { "from" } else { "merge" }) + " :${parent}\n", dice }
+    }
+    let (late, dice) = chosen.dice.throw(30)
+    let minute = if late == 0 { i + 25 } else if late == 1 { 0 } else { i / 3 }
+    let time = 1700000000 + minute * 60
+    let own =
+      "commit refs/heads/${i}\nmark :${i}\ncommitter A Goose <goose@example.com> ${time} +0000\n"
+    { text: s.text + start + own + data("Commit ${i}") + chosen.text + "\n", dice }
+  }
+  made.git(["fast-import", "--quiet"], input=(input.text + "done\n").to_bytes()).await?
+  made
+}
+
+// One whose working tree isn't as its index has it: files changed, gone, new, ignored, and in place of a
+// folder or the other way round.
+pub f messy(hash: Hash): Task<Result<Fixture, GitFailed | ProcessError | FileError>> {
+  let made = empty(hash).await?
+  let write = f(name: string, content: string) {
+    let path = made.path + "/" + name
+    file::make_folder(path::parent(path)).await?
+    file::write(path, content).await?
+  }
+  for name in [
+    "same",
+    "changed",
+    "gone",
+    "src/a.ds",
+    "src/b.o",
+    "src/deep/c",
+    "folder/in",
+    "file",
+    "odd \u{e9}",
+  ] {
+    write(name, "${name}\n").await?
+  }
+  for name in ["moved", "docs/moved too"] {
+    write(name, "${name}\none\ntwo\nthree\nfour\nfive\n").await?
+  }
+  write(".gitignore", "*.o\nbuild/\n/only\n!keep.o\n").await?
+  write("src/.gitignore", "deep/*\n!deep/kept\n").await?
+  file::make_link("same", made.path + "/link").await?
+  made.git(["add", "--all", "--force"]).await?
+  made.git(["commit", "-q", "-m", "First"]).await?
+
+  write("changed", "other\n").await?
+  file::remove(made.path + "/gone").await?
+  file::remove_all(made.path + "/folder").await?
+  write("folder", "a file now\n").await?
+  file::remove(made.path + "/file").await?
+  write("file/in", "a folder now\n").await?
+  file::set_mode(made.path + "/src/a.ds", "755").await?
+  for name in [
+    "new",
+    "src/new",
+    "src/new.o",
+    "src/keep.o",
+    "src/deep/no",
+    "src/deep/kept",
+    "build/x",
+    "only",
+    "src/only",
+    "all/new/x",
+    "all/new/y.o",
+    "none/x.o",
+    "*star",
+  ] {
+    write(name, "${name}\n").await?
+  }
+  file::make_folder(made.path + "/empty/too").await?
+  write("staged", "staged\n").await?
+  write("staged and changed", "staged\n").await?
+  made.git(["add", "staged", "staged and changed"]).await?
+  write("staged and changed", "changed\n").await?
+  made.git(["mv", "moved", "src/moved"]).await?
+  made.git(["mv", "docs/moved too", "again"]).await?
+  write("again", "docs/moved too\none\ntwo\n3\nfour\nfive\nsix\n").await?
+  made.git(["add", "again"]).await?
+  made
+}
+
+// One like `history`, with branches that lead elsewhere, tags of all kinds, and refs of a remote that `main` and `behind`
+// follow.
+pub f branched(hash: Hash): Task<Result<Fixture, GitFailed | ProcessError | FileError>> {
+  let made = history(hash).await?
+  let commit = f(branch: string, date: string, message: string) = made.git(
+    ["commit", "-q", "--allow-empty", "-m", message],
+    env=["GIT_COMMITTER_DATE": "${date} +0100", "GIT_AUTHOR_NAME": "Ü ${branch}"],
+  )
+  made.git(["checkout", "-q", "-b", "feat/one"]).await?
+  commit("feat/one", "1700200000", "One\n\nof more\n\nlines").await?
+  made.git(["checkout", "-q", "-b", "behind", "main"]).await?
+  commit("behind", "1700300000", "Behind").await?
+  made.git(["checkout", "-q", "main"]).await?
+  for args in [
+    ["tag", "-a", "-m", "Ten\n\n-----BEGIN PGP SIGNATURE-----\nx", "v1.10", "feat/one"],
+    ["tag", "v1.9"],
+    ["tag", "tree", "HEAD^{tree}"],
+    ["config", "remote.origin.url", "../origin"],
+    ["config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"],
+    ["config", "branch.main.remote", "origin"],
+    ["config", "branch.main.merge", "refs/heads/main"],
+    ["config", "branch.behind.remote", "."],
+    ["config", "branch.behind.merge", "refs/heads/feat/one"],
+    ["config", "branch.feat/one.remote", "origin"],
+    ["config", "branch.feat/one.merge", "refs/heads/gone"],
+    ["update-ref", "refs/remotes/origin/main", "main~1"],
+    ["update-ref", "refs/remotes/origin/dev", "feat/one"],
+    ["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"],
+  ] { made.git(args).await? }
+  made
+}
+
+// One whose branches have gone apart, all from `base`: `left` and `right` have conflicts with each other, and one renamed a
+// folder that the other added to. `right` took away a file that `main` changed. `easy` has nothing to do with any of them,
+// and `again` has a change that's in `right`, too. `cross/one` and `cross/two` have merged each other's beginnings.
+pub f parted(hash: Hash): Task<Result<Fixture, GitFailed | ProcessError | FileError>> {
+  let made = empty(hash).await?
+  let write = f(name: string, content: string) {
+    let path = made.path + "/" + name
+    file::make_folder(path::parent(path)).await?
+    file::write(path, content).await?
+  }
+  let numbers = f(changed: [i32], to: string): string = (for i in 1..=40 {
+    if changed.contains(i) { "${to} ${i}\n" } else { "${i}\n" }
+  }).join("")
+  let save = f(message: string) {
+    made.git(["add", "--all"]).await?
+    made.git(["commit", "-q", "-m", message]).await?
+  }
+  let on = f(branch: string, from: string) = made.git(["checkout", "-q", "-b", branch, from]).await?
+  for name in ["src/a", "src/b", "src/deep/c", "docs/x", "gone"] {
+    write(name, "${name}\none\ntwo\nthree\nfour\nfive\n").await?
+  }
+  write("numbers", numbers([], "")).await?
+  write("both", "one\ntwo\nthree\n").await?
+  write("data", "\0").await?
+  write("news.log", "first\n").await?
+  write(".gitattributes", "*.log merge=union\n").await?
+  save("Base").await?
+  made.git(["tag", "base"]).await?
+
+  write("numbers", numbers([10], "main")).await?
+  write("gone", "gone\none\n2\nthree\nfour\nfive\n").await?
+  save("On main").await?
+
+  on("left", "base").await?
+  made.git(["mv", "src", "lib"]).await?
+  save("Move src").await?
+  write("numbers", numbers([3], "left")).await?
+  write("news.log", "first\nleft\n").await?
+  save("Left\n\nwith a body").await?
+  write("both", "one\nzwei\nthree\n").await?
+  write("data", "left\0").await?
+  save("Left again").await?
+
+  on("right", "base").await?
+  write("numbers", numbers([30], "right")).await?
+  write("news.log", "first\nright\n").await?
+  save("Right").await?
+  write("src/new", "new\n").await?
+  write("src/b", "src/b\none\ntwo\n3\nfour\nfive\n").await?
+  write("both", "one\ndeux\nthree\n").await?
+  write("data", "right\0").await?
+  save("Right again").await?
+  made.git(["rm", "-q", "gone"]).await?
+  save("Without gone").await?
+
+  on("easy", "base").await?
+  write("easy", "easy\n").await?
+  save("Easy").await?
+  write("docs/x", "docs/x\n1\ntwo\nthree\nfour\nfive\n").await?
+  save("Easy docs").await?
+
+  on("again", "base").await?
+  write("again", "again\n").await?
+  save("Again").await?
+  write("numbers", numbers([30], "right")).await?
+  write("news.log", "first\nright\n").await?
+  save("The same as right").await?
+  write("last", "last\n").await?
+  save("Last").await?
+
+  for (name, line) in [("one", 20), ("two", 36)] {
+    on("cross/" + name, "base").await?
+    write("numbers", numbers([line], name)).await?
+    save("Cross ${name}").await?
+    made.git(["tag", name]).await?
+  }
+  made.git(["merge", "-q", "--no-edit", "one"]).await?
+  made.git(["checkout", "-q", "cross/one"]).await?
+  made.git(["merge", "-q", "--no-edit", "two"]).await?
+  write("both", "eins\ntwo\nthree\n").await?
+  save("Cross both").await?
+  made.git(["checkout", "-q", "main"]).await?
+  made
+}

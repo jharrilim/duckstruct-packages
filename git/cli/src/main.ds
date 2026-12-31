@@ -1,0 +1,210 @@
+// The program `dgit`: git's commands, over the library in the folder above.
+use args::{ Usage }
+use commands::add
+use commands::blame
+use commands::branch
+use commands::cat_file
+use commands::checkout
+use commands::cherry_pick
+use commands::clone
+use commands::commit
+use commands::commit_tree
+use commands::config
+use commands::diff
+use commands::fetch
+use commands::fsck
+use commands::gc
+use commands::hash_object
+use commands::init
+use commands::log
+use commands::ls_files
+use commands::ls_remote
+use commands::ls_tree
+use commands::merge
+use commands::merge_file
+use commands::merge_tree
+use commands::mv
+use commands::pack_refs
+use commands::prune
+use commands::prune_packed
+use commands::pull
+use commands::push
+use commands::rebase
+use commands::reflog
+use commands::remote
+use commands::repack
+use commands::reset
+use commands::restore
+use commands::rev_list
+use commands::rev_parse
+use commands::revert
+use commands::rm
+use commands::show
+use commands::show_ref
+use commands::stash
+use commands::status
+use commands::switch
+use commands::tag
+use commands::write_tree
+use editor
+use flags::{ FlagError }
+use git::error::{ GitError, io }
+use git::fs
+use os
+use os::{ Signal }
+use setup
+use setup::{ Setup }
+
+let HELP = "dgit - git, written in Duckstruct.
+
+Usage: dgit [-C <folder>] [-c <name>=<value>] [--git-dir=<folder>] [--work-tree=<folder>] <command>
+
+  init          Makes a repository
+  clone         Makes one of what another has
+  fetch         Gets what another repository has that this one doesn't
+  pull          Fetches, and has your branch go on to what it follows
+  push          Sends commits to another repository
+  ls-remote     Lists another repository's refs
+  hash-object   Gives the id a file has as an object, and can keep it
+  cat-file      Shows an object, or what it is
+  ls-tree       Lists what's in a tree
+  merge         Merges other branches into the one you're on
+  rebase        Puts your commits on top of another branch
+  cherry-pick   Does what other commits did, on top of yours
+  revert        Undoes what commits did, in new ones
+  merge-file    Merges what was changed in two files that were made from the same one
+  merge-tree    Merges two commits, and gives the tree that makes
+  add           Puts what's in the working tree in the index
+  rm            Takes files out of the index and the working tree
+  mv            Moves files
+  status        Shows what's changed, and what isn't in the repository
+  stash         Puts what's been changed aside, and brings it back later
+  commit        Makes a commit of what's in the index, or of files as they are
+  diff          Shows how files differ between commits, the index and the working tree
+  show          Shows a commit and what it changed, or a tag, tree or file
+  branch        Lists branches, makes them, renames them and takes them away
+  blame         Shows which commit last changed each line of a file
+  tag           Lists tags, makes them, and takes them away
+  switch        Goes to another branch, or a new one
+  checkout      The same, or goes to a commit, or brings back files
+  restore       Brings back files, in the working tree or the index
+  reset         Has the branch go to another commit, or takes back what's been added
+  ls-files      Lists the files in the index, or in the working tree
+  write-tree    Makes a tree of what's in the index
+  config        Shows settings, and changes them
+  commit-tree   Makes a commit of a tree
+  show-ref      Lists refs, and what they lead to
+  rev-parse     Gives the ids that revisions name, and says where things are
+  rev-list      Lists the ids of commits
+  log           Shows commits, the latest first
+  reflog        Shows what a branch, or HEAD, has been
+  fsck          Checks that every object is there, and is as it should be
+  gc            Tidies up, and takes away what's not in use
+  repack        Puts objects together in a pack
+  prune         Takes away objects that aren't in use
+  prune-packed  Takes away files of objects that are in packs, too
+  pack-refs     Puts refs together in one file
+  remote        Shows what the settings call other repositories, and changes that
+
+`dgit <command> --help` says what each takes."
+
+f run(
+  args: [string],
+  setup: Setup,
+): Task<Result<i32, GitError | FlagError | ProcessError | Usage>> {
+  let first = if args.length() == 0 { "" } else { args[0] }
+  let rest = args.slice(1)
+  let next = if rest.length() == 0 { "" } else { rest[0] }
+  match first {
+    "" | "-h" | "--help" | "help" => { print(HELP); if first == "" { 1 } else { 0 } },
+    "--version" | "version" => { print("dgit version 0.1.0"); 0 },
+    "-C" => { io(os::chdir(next))?; run(rest.slice(1), setup).await? },
+    "-c" => run(rest.slice(1), setup.with_setting(next)).await?,
+    "--git-dir" => run(rest.slice(1), Setup { ...setup, repository: next }).await?,
+    "--work-tree" => run(rest.slice(1), Setup { ...setup, work_tree: next }).await?,
+    "--no-pager" | "-P" | "--no-replace-objects" => run(rest, setup).await?,
+    "--no-optional-locks" => run(rest, Setup { ...setup, only_needed: true }).await?,
+    "add" => add::run(setup, rest).await?,
+    "init" => init::run(setup, rest).await?,
+    "clone" => clone::run(setup, rest).await?,
+    "fetch" => fetch::run(setup, rest).await?,
+    "pull" => pull::run(setup, rest).await?,
+    "push" => push::run(setup, rest).await?,
+    "ls-remote" => ls_remote::run(setup, rest).await?,
+    "checkout" => checkout::run(setup, rest).await?,
+    "switch" => switch::run(setup, rest).await?,
+    "restore" => restore::run(setup, rest).await?,
+    "reflog" => reflog::run(setup, rest).await?,
+    "remote" => remote::run(setup, rest).await?,
+    "reset" => reset::run(setup, rest).await?,
+    "commit" => commit::run(setup, rest).await?,
+    "commit-tree" => commit_tree::run(setup, rest).await?,
+    "hash-object" => hash_object::run(setup, rest).await?,
+    "cat-file" => cat_file::run(setup, rest).await?,
+    "ls-files" => ls_files::run(setup, rest).await?,
+    "ls-tree" => ls_tree::run(setup, rest).await?,
+    "branch" => branch::run(setup, rest).await?,
+    "blame" => blame::run(setup, rest).await?,
+    "tag" => tag::run(setup, rest).await?,
+    "config" => config::run(setup, rest).await?,
+    "stash" => stash::run(setup, rest).await?,
+    "status" => status::run(setup, rest).await?,
+    "rm" => rm::run(setup, rest).await?,
+    "merge" => merge::run(setup, rest).await?,
+    "cherry-pick" => cherry_pick::run(setup, rest).await?,
+    "rebase" => rebase::run(setup, rest).await?,
+    "revert" => revert::run(setup, rest).await?,
+    "merge-file" => merge_file::run(setup, rest).await?,
+    "merge-tree" => merge_tree::run(setup, rest).await?,
+    "mv" => mv::run(setup, rest).await?,
+    "show-ref" => show_ref::run(setup, rest).await?,
+    "rev-parse" => rev_parse::run(setup, rest).await?,
+    "rev-list" => rev_list::run(setup, rest).await?,
+    "log" => log::run(setup, rest).await?,
+    "diff" => diff::run(setup, rest).await?,
+    "show" => show::run(setup, rest).await?,
+    "write-tree" => write_tree::run(setup, rest).await?,
+    "fsck" => fsck::run(setup, rest).await?,
+    "gc" => gc::run(setup, rest).await?,
+    "repack" => repack::run(setup, rest).await?,
+    "prune" => prune::run(setup, rest).await?,
+    "prune-packed" => prune_packed::run(setup, rest).await?,
+    "pack-refs" => pack_refs::run(setup, rest).await?,
+    _ => if first.starts_with("--git-dir=") {
+      run(rest, Setup { ...setup, repository: first.slice(10) }).await?
+    } else if first.starts_with("--work-tree=") {
+      run(rest, Setup { ...setup, work_tree: first.slice(12) }).await?
+    } else if first.starts_with("-") {
+      Result::Err(Usage { why: "unknown option: ${first}" })?
+    } else {
+      Result::Err(Usage {
+        why: "`${first}` isn't a dgit command, or isn't one yet. See `dgit --help`.",
+      })?
+    },
+  }
+}
+
+f started(): Task<Result<i32, GitError | FlagError | ProcessError | Usage>> =
+  run(os::args(), setup::from_environment()?).await?
+
+// Told to stop, it leaves nothing locked.
+for (signal, number) in [(Signal::Hup, 1), (Signal::Int, 2), (Signal::Term, 15)] {
+  os::on_signal(signal, f(signal: Signal) {
+    if !(signal is Signal::Int && editor::is_open()) {
+      fs::let_go().await
+      os::exit(128 + number)
+    }
+  })
+}
+
+os::exit(match started().await {
+  Result::Ok(status) => status,
+  Result::Err(error) => match error {
+    FlagError::Help { text } => { print(text); 0 },
+    FlagError => { os::eprint("error: ${error.message()}"); 129 },
+    Usage => { os::eprint("error: ${error.message()}"); 129 },
+    // Whoever read what we print has had enough, as `head` does. (It's what a signal for that would give.)
+    ProcessError::Closed { program } where program == "stdout" => 141,
+    _ => { os::eprint("fatal: ${error.message()}"); 128 },
+  },
+})

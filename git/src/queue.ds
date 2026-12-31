@@ -1,0 +1,73 @@
+// Things waiting their turn: the latest first, and of two at the same time, the one that was added
+// first. Adding one or taking one away takes a few steps, however many there are.
+
+// `items` holds them so that each is before the two it's above, those at `2 * at + 1` and
+// `2 * at + 2`. Only the first `count` are waiting: the rest are left for reuse.
+pub struct Queue<T> { items: [Waiting<T>] = [], count: i32 = 0, added: i64 = 0i64 }
+
+struct Waiting<T> { time: i64, turn: i64, item: T }
+
+f before<T>(a: Waiting<T>, b: Waiting<T>): boolean =
+  a.time > b.time || a.time == b.time && a.turn < b.turn
+
+pub f with<T>(queue: Queue<T>, time: i64, item: T): Queue<T> {
+  let one = Waiting { time, turn: queue.added, item }
+  let at = queue.count
+  let items = if at < queue.items.length() {
+    queue.items.set(at, one)
+  } else {
+    queue.items.push(one)
+  }
+  Queue { items: raised(items, at, one), count: at + 1, added: queue.added + 1i64 }
+}
+
+// `queue`, which isn't empty, without its first, `queue.items[0].item`.
+pub f without_first<T>(queue: Queue<T>): Queue<T> {
+  let count = queue.count - 1
+  Queue { items: lowered(queue.items, 0, queue.items[count], count), count, added: queue.added }
+}
+
+// `items` with `one` at `at`, or above that: those it's before move down to make room.
+f raised<T>(items: [Waiting<T>], at: i32, one: Waiting<T>): [Waiting<T>] {
+  let above = (at - 1) / 2
+  if at > 0 && before(one, items[above]) {
+    raised(items.set(at, items[above]), above, one)
+  } else {
+    items.set(at, one)
+  }
+}
+
+// `items`, of which the first `count` are waiting, with `one` at `at`, or below that: those that are
+// before it move up.
+f lowered<T>(items: [Waiting<T>], at: i32, one: Waiting<T>, count: i32): [Waiting<T>] {
+  let (left, right) = (at * 2 + 1, at * 2 + 2)
+  if left >= count {
+    items.set(at, one)
+  } else {
+    let below = if right < count && before(items[right], items[left]) { right } else { left }
+    if before(items[below], one) {
+      lowered(items.set(at, items[below]), below, one, count)
+    } else {
+      items.set(at, one)
+    }
+  }
+}
+
+test "gives the latest first, and of the same time the first" {
+  let none: Queue<string> = Queue {}
+  let times = [
+    (5i64, "a"),
+    (9i64, "b"),
+    (5i64, "c"),
+    (1i64, "d"),
+    (9i64, "e"),
+    (5i64, "f"),
+    (7i64, "g"),
+  ]
+  let queue = for (time, name) in times |none| |queue| with(queue, time, name)
+  let taken = while s.queue.count > 0 |{ queue, order: "" }| |s| {
+    order: s.order + s.queue.items[0].item,
+    queue: without_first(s.queue),
+  }
+  assert(taken.order == "begacfd")
+}

@@ -1,0 +1,67 @@
+use flags::{ FlagError, Flags }
+use git::date
+use git::error::{ GitError }
+use git::gc
+use git::gc::{ News, Order }
+use git::repack
+use os
+use root::src::args::{ Usage }
+use root::src::setup::{ Setup }
+use root::src::tidying
+
+let USUAL = "2.weeks.ago"
+
+pub f flags(): Flags = Flags::new(
+  "dgit gc",
+  "Tidies up: puts refs and objects together, and takes away what's not in use.",
+)
+  .switch("quiet", "q", "Don't say what it does")
+  .optional("prune", "", "", USUAL, "Take away what's not in use and older than this")
+  .switch("no-prune", "", "Leave all that's not in use")
+  .switch("cruft", "", "Put what's not in use in a pack of its own until then (this is usual)")
+  .switch("no-cruft", "", "Put it in files of its own")
+  .switch("aggressive", "", "Look for better deltas, which takes much longer")
+  .switch("auto", "", "Only if there's much to do")
+  .switch("force", "", "Even if it's said to be running already")
+  .switch("keep-largest-pack", "", "Leave the largest pack as it is")
+
+pub f run(
+  setup: Setup,
+  args: [string],
+): Task<Result<i32, GitError | FlagError | ProcessError | Usage>> {
+  let given = flags().parse(args)?
+  if given.rest().length() > 0 { Result::Err(Usage { why: "it takes no names" })? }
+  let repo = setup.open().await?
+  let now = date::now()
+  let text = match (given.get("prune"), repo.config.get("gc.pruneexpire")) {
+    ("", Option::Some(said)) => said,
+    ("", Option::None) => USUAL,
+    (said, _) => said,
+  }
+  let before = match date::expiry(text, now) {
+    Result::Ok(time) => time,
+    Result::Err(_) =>
+      Result::Err(GitError::Invalid { why: "failed to parse prune expiry value ${text}" })?,
+  }
+  let quiet = given.on("quiet")
+  let hear = tidying::heard(quiet)
+  let order = Order {
+    auto: given.on("auto"),
+    thorough: given.on("aggressive"),
+    before: if given.on("no-prune") { Option::None } else { Option::Some(before) },
+    together: !given.on("no-cruft")
+      && (given.on("cruft") || repo.config.is_on("gc.cruftpacks", true)),
+    keeps_largest: if given.on("keep-largest-pack") { Option::Some(true) } else { Option::None },
+    forced: given.on("force"),
+  }
+  gc::run(repo, order, now, f(news: News) = match news {
+    News::Starting => if !quiet {
+      os::eprint("Auto packing the repository for optimum performance.")
+      os::eprint("See \"git help gc\" for manual housekeeping.")
+    },
+    News::Counted(count) => hear(repack::News::Counted(count)),
+    News::Written { count, of } => hear(repack::News::Written { count, of }),
+    News::StillMany => os::eprint("warning: There are too many unreachable loose objects; run 'git prune' to remove them."),
+  }).await?
+  0
+}

@@ -1,0 +1,386 @@
+// Merging two texts that were made from the same one: what was changed on one side only is taken, and what was changed
+// on both, in the same place, is a conflict. Those are left in the text for someone to choose from, between markers.
+use root::src::config::{ Config }
+use root::src::diff::lines
+use root::src::diff::lines::{ Change, Spaces }
+use root::src::error::{ GitError }
+
+// What a conflict is shown with: both sides, or also what they were made from. `Zealous` leaves out what's the same on
+// both at the start and the end, and `Merge` in the middle, too.
+pub enum Style { Merge, Base, Zealous }
+
+// What to take instead of leaving a conflict.
+pub enum Favor { None, Ours, Theirs, Both }
+
+pub struct Names { ours: bytes, base: bytes, theirs: bytes }
+
+pub struct Look {
+  style: Style = Style::Merge,
+  favor: Favor = Favor::None,
+  marker: i32 = 7, // how long the markers are
+  names: Names = Names { ours: b"", base: b"", theirs: b"" }, // what they say
+  lines: lines::Look = lines::Look { by_indent: false },
+  joins_empty: boolean = false, // whether conflicts with only punctuation between them are one
+}
+
+// What the setting `merge.conflictStyle` says.
+pub f style_of(config: Config): Result<Style, GitError> = match config.get("merge.conflictstyle") {
+  Option::Some(name) => style_named(name)?,
+  Option::None => Style::Merge,
+}
+
+pub f style_named(name: string): Result<Style, GitError> = match name {
+  "merge" => Style::Merge,
+  "diff3" => Style::Base,
+  "zdiff3" => Style::Zealous,
+  _ => Result::Err(GitError::Invalid { why: "unknown conflict style '${name}'" })?,
+}
+
+// Whether git would take it for something other than text.
+pub f is_binary(data: bytes): boolean = data.slice(0, 8000).contains(b"\0")
+
+pub struct Merged {
+  text: bytes,
+  conflicts: i32, // how many it has
+}
+
+// Some lines of the text that both were made from, and what they are on either side.
+struct Part {
+  base: i32,
+  base_count: i32,
+  ours: i32,
+  our_count: i32,
+  theirs: i32,
+  their_count: i32,
+  takes: Takes,
+}
+
+// What's to be there: what we have, what they have, or it's a conflict. `Same` is for what's the same on both sides.
+enum Takes { Ours, Theirs, Both, Same, Neither }
+
+pub f merge(base: bytes, ours: bytes, theirs: bytes, look: Look = Look {}): Merged {
+  let sides = Sides {
+    base: lines::split(base),
+    ours: lines::split(ours),
+    theirs: lines::split(theirs),
+  }
+  let own = lines::changes(sides.base, sides.ours, look.lines)
+  let other = lines::changes(sides.base, sides.theirs, look.lines)
+  if own.length() == 0 {
+    Merged { text: theirs, conflicts: 0 }
+  } else if other.length() == 0 {
+    Merged { text: ours, conflicts: 0 }
+  } else {
+    let parts = parts_of(sides, own, other, look)
+    let parts = match look.style {
+      Style::Merge =>
+        joined(sides, (for part in parts { split(sides, part, look) }).flatten(), look),
+      Style::Base => parts,
+      Style::Zealous => for part in parts { trimmed(sides, part, look) },
+    }
+    written(sides, parts, look)
+  }
+}
+
+struct Sides { base: [bytes], ours: [bytes], theirs: [bytes] }
+
+// The changes of both sides, with those that touch in one part.
+f parts_of(sides: Sides, own: [Change], other: [Change], look: Look): [Part] {
+  let none: [Part] = []
+  // How many lines more than the base each side has had so far.
+  (while s.i < own.length() || s.j < other.length() |{
+    i: 0i32,
+    j: 0i32,
+    our_more: 0i32,
+    their_more: 0i32,
+    all: none,
+  }| |s| {
+    let first_own = s.j >= other.length() || s.i < own.length() && own[s.i].old <= other[s.j].old
+    let start = if first_own { own[s.i].old } else { other[s.j].old }
+    // It goes on for as long as a change on one side begins no later than where the ones before it end.
+    let end_of = f(change: Change): i32 = change.old + change.gone
+    let further = f(end: i32, change: Change): i32 = if end_of(change) > end {
+      end_of(change)
+    } else {
+      end
+    }
+    let reach = while t.goes_on |{ i: s.i, j: s.j, end: start, goes_on: true }| |t| {
+      let has_own = t.i < own.length() && own[t.i].old <= t.end && (t.i == s.i || t.j > s.j)
+      let has_other = t.j < other.length() && other[t.j].old <= t.end && (t.j == s.j || t.i > s.i)
+      if has_own {
+        { ...t, i: t.i + 1, end: further(t.end, own[t.i]) }
+      } else if has_other {
+        { ...t, j: t.j + 1, end: further(t.end, other[t.j]) }
+      } else {
+        { ...t, goes_on: false }
+      }
+    }
+    let more = f(changes: [Change], from: i32, to: i32): i32 = for i in from..to |0i32| |sum|
+      sum + changes[i].added - changes[i].gone
+    let our_more = more(own, s.i, reach.i)
+    let their_more = more(other, s.j, reach.j)
+    let count = reach.end - start
+    let part = Part {
+      base: start,
+      base_count: count,
+      ours: start + s.our_more,
+      our_count: count + our_more,
+      theirs: start + s.their_more,
+      their_count: count + their_more,
+      takes: if reach.j == s.j {
+        Takes::Ours
+      } else if reach.i == s.i {
+        Takes::Theirs
+      } else {
+        Takes::Neither
+      },
+    }
+    let is_same =
+      part.takes == Takes::Neither
+        && reach.i == s.i + 1
+        && reach.j == s.j + 1
+        && own[s.i].old == other[s.j].old
+        && own[s.i].gone == other[s.j].gone
+        && is_alike(sides, part, look)
+    {
+      i: reach.i,
+      j: reach.j,
+      our_more: s.our_more + our_more,
+      their_more: s.their_more + their_more,
+      all: if is_same { s.all } else { s.all.push(part) },
+    }
+  }).all
+}
+
+f is_alike(sides: Sides, part: Part, look: Look): boolean =
+  part.our_count == part.their_count
+    && (0..part.our_count).all(f(i) = is_line(sides, part.ours + i, part.theirs + i, look))
+
+// Whether the line `i` of ours is the line `j` of theirs.
+f is_line(sides: Sides, i: i32, j: i32, look: Look): boolean {
+  let (one, other) = (sides.ours[i], sides.theirs[j])
+  one == other
+    || !(look.lines.spaces is Spaces::Kept)
+      && lines::key_of(one, look.lines.spaces) == lines::key_of(other, look.lines.spaces)
+}
+
+// A conflict in parts, with only what's not the same on both sides in them.
+f split(sides: Sides, part: Part, look: Look): [Part] = if part.takes != Takes::Neither
+  || part.our_count == 0
+  || part.their_count == 0 {
+  [part]
+} else {
+  let ours = sides.ours.slice(part.ours, part.ours + part.our_count)
+  let theirs = sides.theirs.slice(part.theirs, part.theirs + part.their_count)
+  let changes = lines::changes(ours, theirs, look.lines)
+  if changes.length() == 0 {
+    [Part { ...part, takes: Takes::Same }]
+  } else {
+    // (There's no telling which lines of the base each is about, so all have the whole of it.)
+    for change in changes {
+      Part {
+        ...part,
+        ours: part.ours + change.old,
+        our_count: change.gone,
+        theirs: part.theirs + change.new,
+        their_count: change.added,
+      }
+    }
+  }
+}
+
+// The same with what's between two conflicts in one with them, if that's no more than 3 lines.
+f joined(sides: Sides, parts: [Part], look: Look): [Part] {
+  let none: [Part] = []
+  for part in parts |none| |all| {
+    let last = all.length() - 1
+    if last < 0 || all[last].takes != Takes::Neither || part.takes != Takes::Neither {
+      all.push(part)
+    } else {
+      let before = all[last]
+      let end = before.ours + before.our_count
+      let is_far =
+        part.ours - end > 3
+          && (!look.joins_empty || sides.ours.slice(end, part.ours).any(has_words))
+      if is_far {
+        all.push(part)
+      } else {
+        all.set(last, Part {
+          ...before,
+          our_count: part.ours + part.our_count - before.ours,
+          their_count: part.theirs + part.their_count - before.theirs,
+        })
+      }
+    }
+  }
+}
+
+f has_words(line: bytes): boolean = (0..line.length()).any(f(i) {
+  let byte = line[i]
+  byte >= 48u8 && byte <= 57u8 || byte >= 65u8 && byte <= 90u8 || byte >= 97u8 && byte <= 122u8
+})
+
+// A conflict without the lines that are the same on both sides at the start and the end.
+f trimmed(sides: Sides, part: Part, look: Look): Part = if part.takes != Takes::Neither {
+  part
+} else {
+  let least = if part.our_count < part.their_count { part.our_count } else { part.their_count }
+  let start = while i < least && is_line(sides, part.ours + i, part.theirs + i, look) |0i32| |i|
+    i + 1
+  let (our_end, their_end) = (part.ours + part.our_count, part.theirs + part.their_count)
+  let end = while i < least - start
+    && is_line(sides, our_end - 1 - i, their_end - 1 - i, look) |0i32| |i| i + 1
+  Part {
+    ...part,
+    ours: part.ours + start,
+    our_count: part.our_count - start - end,
+    theirs: part.theirs + start,
+    their_count: part.their_count - start - end,
+  }
+}
+
+f written(sides: Sides, parts: [Part], look: Look): Merged {
+  let start = { at: 0i32, out: [b""], conflicts: 0i32 }
+  let done = for part in parts where part.takes != Takes::Same |start| |s| {
+    let takes = if part.takes != Takes::Neither {
+      part.takes
+    } else {
+      match look.favor {
+        Favor::None => Takes::Neither,
+        Favor::Ours => Takes::Ours,
+        Favor::Theirs => Takes::Theirs,
+        Favor::Both => Takes::Both,
+      }
+    }
+    let before = s.out + sides.ours.slice(s.at, part.ours)
+    let ours = sides.ours.slice(part.ours, part.ours + part.our_count)
+    let theirs = sides.theirs.slice(part.theirs, part.theirs + part.their_count)
+    let end = line_end(sides, part)
+    let out = match takes {
+      Takes::Ours => before + ours,
+      Takes::Theirs => before + theirs,
+      Takes::Both => before + ended(ours, end) + theirs,
+      _ => before + conflict(sides, part, ours, theirs, end, look),
+    }
+    {
+      at: part.ours + part.our_count,
+      out,
+      conflicts: if takes == Takes::Neither { s.conflicts + 1 } else { s.conflicts },
+    }
+  }
+  Merged {
+    text: for line in done.out + sides.ours.slice(done.at) |b""| |all| all + line,
+    conflicts: done.conflicts,
+  }
+}
+
+f conflict(
+  sides: Sides,
+  part: Part,
+  ours: [bytes],
+  theirs: [bytes],
+  end: bytes,
+  look: Look,
+): [bytes] {
+  let marker = f(sign: string, name: bytes): bytes =
+    sign.repeat(look.marker).to_bytes() + (if name.length() == 0 { b"" } else { b" " + name }) + end
+  let base = if look.style is Style::Merge {
+    [b""]
+  } else {
+    let lines = sides.base.slice(part.base, part.base + part.base_count)
+    [marker("|", look.names.base)] + ended(lines, end)
+  }
+  [marker("<", look.names.ours)]
+    + ended(ours, end)
+    + base
+    + [marker("=", b"")]
+    + ended(theirs, end)
+    + [marker(">", look.names.theirs)]
+}
+
+// `lines` with an end for the last one, if it has none.
+f ended(lines: [bytes], end: bytes): [bytes] {
+  let last = lines.length() - 1
+  if last < 0 || lines[last].ends_with(b"\n") { lines } else { lines.set(last, lines[last] + end) }
+}
+
+// How the lines around a conflict end: `\r\n` if what both were made from begins with one that does, unless either side
+// says otherwise.
+f line_end(sides: Sides, part: Part): bytes {
+  let near = f(line: i32): i32 = if line > 0 { line - 1 } else { 0 }
+  let is_crlf =
+    has_return(sides.ours, near(part.ours)) != 0
+      && has_return(sides.theirs, near(part.theirs)) != 0
+      && has_return(sides.base, 0) == 1
+  if is_crlf { b"\r\n" } else { b"\n" }
+}
+
+// Whether the line `i` ends in `\r\n`: 1 if so, 0 if not, and -1 if there's no telling, as it's the only one and has
+// no end. If it's the last one and has none, the one before counts.
+f has_return(lines: [bytes], i: i32): i32 {
+  let i = if i == lines.length() - 1 && i > 0 && !lines[i].ends_with(b"\n") { i - 1 } else { i }
+  if i >= lines.length() || !lines[i].ends_with(b"\n") { -1 }
+  else if lines[i].ends_with(b"\r\n") { 1 }
+  else { 0 }
+}
+
+use file
+use root::src::fixture
+use root::src::fixture::{ Dice }
+use root::src::oid::{ Hash }
+use os
+use os::{ Exit }
+
+// Some lines of a few kinds, and the same with some of them changed.
+f thrown(dice: Dice): (string, Dice) {
+  let (count, dice) = dice.throw(14)
+  let made = for _ in 0..count |{ text: "", dice }| |s| {
+    let (line, dice) = s.dice.throw(9)
+    let text = if line == 0 { "\n" } else if line == 1 { "}\n" } else { "line ${line}\n" }
+    { text: s.text + text, dice }
+  }
+  let (is_open, dice) = made.dice.throw(6)
+  (if is_open == 0 { made.text + "end" } else { made.text }, dice)
+}
+
+f altered(text: string, dice: Dice): (string, Dice) {
+  let done = for own in lines::split(text.to_bytes()) |{ text: "", dice }| |s| {
+    let line = own.to_text_lossy()
+    let (what, dice) = s.dice.throw(8)
+    let line = match what { 0 => "", 1 => "new\n", 2 => line + "more\n", _ => line }
+    { text: s.text + line, dice }
+  }
+  (done.text, done.dice)
+}
+
+test "merges texts as git does" {
+  with let made = fixture::empty(Hash::Sha1).await? {
+    let ways = [
+      ([], Look { ...Look {}, joins_empty: true }),
+      (["--diff3"], Look { ...Look {}, joins_empty: true, style: Style::Base }),
+      (["--zdiff3"], Look { ...Look {}, joins_empty: true, style: Style::Zealous }),
+      (["--ours"], Look { ...Look {}, joins_empty: true, favor: Favor::Ours }),
+      (["--theirs"], Look { ...Look {}, joins_empty: true, favor: Favor::Theirs }),
+      (["--union"], Look { ...Look {}, joins_empty: true, favor: Favor::Both }),
+      (["--marker-size=3"], Look { ...Look {}, joins_empty: true, marker: 3 }),
+    ]
+    let names = Names { ours: b"ours", base: b"base", theirs: b"theirs" }
+    for round in 0..60 |Dice { seed: 7i64 }| |dice| {
+      let (base, dice) = thrown(dice)
+      let (ours, dice) = altered(base, dice)
+      let (theirs, dice) = altered(base, dice)
+      for (name, text) in [("ours", ours), ("base", base), ("theirs", theirs)] {
+        file::write("${made.path}/${name}", text).await?
+      }
+      for (flags, look) in ways {
+        let own =
+          merge(base.to_bytes(), ours.to_bytes(), theirs.to_bytes(), Look { ...look, names })
+        let args = ["merge-file", "-p"] + flags + ["ours", "base", "theirs"]
+        let git = os::run("git", args, cwd=made.path, env=fixture::ALWAYS).await?
+        let conflicts = match git.exit { Exit::Code { code } => code as i32, _ => 0 }
+        assert(own.text == git.stdout && own.conflicts == conflicts, "${round} ${flags.join(" ")}")
+      }
+      dice
+    }
+  }
+}

@@ -1,0 +1,213 @@
+// The messages of commits and tags, from what someone wrote to what's kept.
+use oid::{ Oid }
+use text
+
+// What's done to a message.
+pub enum Cleanup {
+  Verbatim, // nothing
+  Whitespace, // no spaces at the ends of lines, nor more than one empty line at once, nor any around it
+  Strip, // and no comments
+  Scissors, // like `Whitespace`, but without all that's after the line `CUT`
+}
+
+// The line that everything after isn't of the message, after the comment character and a space.
+let CUT = "------------------------ >8 ------------------------"
+
+// The end of the message, with that line and what it means.
+pub f cut(comment: string): string = "${comment} ${CUT}\n${comment} Do not modify or remove the line above.\n${comment} Everything below it will be ignored.\n"
+
+// `message` with `how` done to it. A line that starts with `comment` is one. With `is_cut`, what's after the line `CUT`
+// goes, whatever `how` is.
+pub f cleaned(message: bytes, how: Cleanup, comment: string = "#", is_cut: boolean = false): bytes {
+  let own = if is_cut || how is Cleanup::Scissors {
+    message.slice(0, end_of(message, comment))
+  } else {
+    message
+  }
+  match how {
+    Cleanup::Verbatim => own,
+    Cleanup::Strip => tidy(own, comment.to_bytes()),
+    _ => tidy(own, b""),
+  }
+}
+
+// Where the line `CUT` is, or the end.
+f end_of(message: bytes, comment: string): i32 {
+  let line = "${comment} ${CUT}\n".to_bytes()
+  let at = message.index_of(b"\n" + line)
+  if message.starts_with(line) { 0 } else if at < 0 { message.length() } else { at + 1 }
+}
+
+f tidy(message: bytes, comment: bytes): bytes {
+  let start = { out: b"", gap: false }
+  (for line in text::lines(message) |start| |s| {
+    if comment.length() > 0 && line.starts_with(comment) {
+      s
+    } else {
+      let end = while i > 0 && text::is_space(line[i - 1]) |line.length()| |i| i - 1
+      if end == 0 {
+        { ...s, gap: true }
+      } else {
+        let gap = if s.gap && s.out.length() > 0 { b"\n" } else { b"" }
+        { out: s.out + gap + line.slice(0, end) + b"\n", gap: false }
+      }
+    }
+  }).out
+}
+
+let SIGNED = b"Signed-off-by: "
+
+// Whether nothing was written, or only who signed it. `without` is what was there to begin with.
+pub f is_empty(message: bytes, without: bytes = b""): boolean {
+  let own = if message.starts_with(without) { message.slice(without.length()) } else { message }
+  text::lines(own).all(f(line) = line.starts_with(SIGNED) || text::trimmed(line).length() == 0)
+}
+
+// `message`, signed by `who`, a name and an email. It goes with the lines like it that the message ends with, if there are
+// any, unless it's the last of those already. Comments stay at the end.
+pub f signed(message: bytes, who: bytes, comment: string = "#"): bytes {
+  let end = start_of_comments(message, comment)
+  let (own, rest) = (message.slice(0, end), message.slice(end))
+  let own = if rest.length() == 0 && own.length() > 0 && !own.ends_with(b"\n") {
+    own + b"\n"
+  } else {
+    own
+  }
+  let line = SIGNED + who + b"\n"
+  let trailers = trailers(own, comment)
+  if own == line || trailers.length() > 0 && trailers[trailers.length() - 1] == line {
+    own + rest
+  } else {
+    let gap =
+      if trailers.length() > 0 { b"" }
+      else if own.length() == 0 { b"\n\n" }
+      else if own.length() == 1 || own[own.length() - 2] != text::NEWLINE { b"\n" }
+      else { b"" }
+    own + gap + line + rest
+  }
+}
+
+// `message`, with a line that says it's from the commit `id`, which goes with those as well.
+pub f with_origin(message: bytes, id: Oid): bytes {
+  let own = if message.length() == 0 || message.ends_with(b"\n") {
+    message
+  } else {
+    message + b"\n"
+  }
+  let gap = if trailers(own, "#").length() > 0 { b"" } else { b"\n" }
+  own + gap + "(cherry picked from commit ${id})\n".to_bytes()
+}
+
+// Where the comments that a message ends with start, with the empty lines among them.
+f start_of_comments(message: bytes, comment: string): i32 {
+  let end = end_of(message, comment)
+  let mark = comment.to_bytes()
+  let start = { at: 0i32, from: -1i32, clashes: false }
+  let found = while s.at < end |start| |s| {
+    let next = text::line_end(message, s.at) + 1
+    let line = message.slice(s.at, next)
+    let from = if s.from < 0 { s.at } else { s.from }
+    if line.starts_with(mark) || line.starts_with(b"\n") { { ...s, at: next, from } }
+    else if line == b"Conflicts:\n" { { at: next, from, clashes: true } }
+    else if s.clashes && line.starts_with(b"\t") { { ...s, at: next } }
+    else { { at: next, from: -1, clashes: false } }
+  }
+  if found.from < 0 { end } else { found.from }
+}
+
+let MADE = [SIGNED, b"(cherry picked from commit "]
+
+// The lines at the end like `Signed-off-by: A Duck <duck@example.com>`, if the last paragraph is of those: all of it, or a
+// quarter if some are git's own. The first paragraph never is.
+f trailers(message: bytes, comment: string): [bytes] {
+  let nothing: [bytes] = []
+  let mark = comment.to_bytes()
+  let lines = for line in text::lines(message) { line + b"\n" }
+  let is_blank = f(line: bytes) = text::trimmed(line).length() == 0
+  let title = while i < lines.length()
+    && (lines[i].starts_with(mark) || !is_blank(lines[i])) |0i32| |i| i + 1
+  let end = while i > title && is_blank(lines[i - 1]) |lines.length()| |i| i - 1
+  let start = while i > title && !is_blank(lines[i - 1]) |end| |i| i - 1
+  if start >= end || start <= title && title < lines.length() && !is_blank(lines[title]) {
+    nothing
+  } else {
+    let sums = { own: false, some: 0i32, others: 0i32, more: 0i32 }
+    // (From the last up, as a line that starts with a space goes on from the one before.)
+    let counted = for line in lines.slice(start, end).reverse() |sums| |s| {
+      if line.starts_with(mark) {
+        { ...s, others: s.others + s.more, more: 0 }
+      } else if MADE.any(f(one) = line.starts_with(one)) {
+        { ...s, own: true, some: s.some + 1, more: 0 }
+      } else if text::is_space(line[0]) {
+        { ...s, more: s.more + 1 }
+      } else if is_trailer(line) {
+        { ...s, some: s.some + 1, more: 0 }
+      } else {
+        { ...s, others: s.others + 1 + s.more, more: 0 }
+      }
+    }
+    let others = counted.others + counted.more
+    if counted.own && counted.some * 3 >= others || counted.some > 0 && others == 0 {
+      for line in lines.slice(start, end) |nothing| |all| if text::is_space(line[0])
+        && all.length() > 0 {
+        all.update(all.length() - 1, f(before) = before + line)
+      } else {
+        all.push(line)
+      }
+    } else {
+      nothing
+    }
+  }
+}
+
+// Whether it's a word, or several with a `-` between, with a `:` after it.
+f is_trailer(line: bytes): boolean {
+  let colon = text::find(line, 58u8, 0)
+  let name = text::trimmed(line.slice(0, if colon < 0 { 0 } else { colon }))
+  name.length() > 0 && name
+    .to_array()
+    .all(
+      f(byte) =
+        text::is_digit(byte)
+          || byte >= 65u8 && byte <= 90u8
+          || byte >= 97u8 && byte <= 122u8
+          || byte == 45u8,
+    )
+}
+
+test "keeps only what was meant" {
+  let message = b"\n\n Feed  \n\n\n# a comment\nthem\t\n\n"
+  assert(cleaned(message, Cleanup::Verbatim) == message)
+  assert(cleaned(message, Cleanup::Whitespace) == b" Feed\n\n# a comment\nthem\n")
+  assert(cleaned(message, Cleanup::Strip) == b" Feed\n\nthem\n")
+  assert(cleaned(message, Cleanup::Strip, comment=";") == b" Feed\n\n# a comment\nthem\n")
+  let with_diff = b"Feed\n" + cut("#").to_bytes() + b"diff --git\n"
+  assert(cleaned(with_diff, Cleanup::Scissors) == b"Feed\n")
+  assert(cleaned(with_diff, Cleanup::Strip, is_cut=true) == b"Feed\n")
+  assert(cleaned(cut("#").to_bytes(), Cleanup::Scissors) == b"")
+  assert(
+    is_empty(b"\nSigned-off-by: A <a@b>\n")
+      && !is_empty(b"\nx")
+      && is_empty(b"a\n", without=b"a\n"),
+  )
+}
+
+test "signs a message once" {
+  let who = b"A Duck <duck@example.com>"
+  let line = b"Signed-off-by: A Duck <duck@example.com>\n"
+  let other = b"Signed-off-by: B <b@c>\n"
+  for (message, wanted) in [
+    (b"Feed", b"Feed\n\n" + line),
+    (b"Feed\n\nthem\n", b"Feed\n\nthem\n\n" + line),
+    (b"Feed\n\n" + line, b"Feed\n\n" + line),
+    (b"Feed\n\n" + line + other, b"Feed\n\n" + line + other + line),
+    (b"Feed: them\n", b"Feed: them\n\n" + line),
+    (b"Feed\n\nSee-also: x\n y\n", b"Feed\n\nSee-also: x\n y\n" + line),
+    (b"Feed\n\nSee: x\nand y\n", b"Feed\n\nSee: x\nand y\n\n" + line),
+    (b"Feed\n\n# Conflicts:\n#\ta\n", b"Feed\n\n" + line + b"\n# Conflicts:\n#\ta\n"),
+    (b"", b"\n\n" + line),
+  ] {
+    let ours = signed(message, who)
+    assert(ours == wanted, ours.to_text_lossy())
+  }
+}

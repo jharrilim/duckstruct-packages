@@ -1,0 +1,762 @@
+use flags::{ FlagError, Flags, Parsed }
+use git::config
+use git::config::{ Config, Setting }
+use git::config::edit
+use git::config::edit::{ Change, Outcome }
+use git::date
+use git::error::{ GitError, io, io_if_there }
+use git::format
+use git::object::{ Kind }
+use git::oid::{ Oid }
+use git::person
+use git::remote::address
+use git::repository::{ Repo }
+use git::revision
+use git::text
+use file
+use os
+use regex::{ Regex }
+use root::src::args::{ Usage }
+use root::src::editor
+use root::src::out
+use root::src::out::{ Out }
+use root::src::setup::{ Setup }
+use thread::{ shared }
+use url
+
+pub f flags(): Flags = Flags::new("dgit config", "Shows settings, and changes them.")
+  .switch("global", "", "Yours, for all repositories")
+  .switch("system", "", "The machine's, for everyone")
+  .switch("local", "", "This repository's. It's the one that's changed if nothing else is said")
+  .switch("worktree", "", "This working tree's")
+  .option(
+    "file",
+    "f",
+    "",
+    "The file to use instead. `-` is what's sent to it, which can't be changed",
+  )
+  .option("blob", "", "", "A file that's in the repository, such as `HEAD:.gitmodules`")
+  .switch("get", "", "The value of <name>: the last, if there are several")
+  .switch("get-all", "", "All values of <name>")
+  .switch("get-regexp", "", "All settings whose names match <name>")
+  .switch("get-urlmatch", "", "The value of <name> that fits an address best")
+  .switch("replace-all", "", "Put <value> in place of all there are")
+  .switch("add", "", "One more value, besides those there are")
+  .switch("unset", "", "Take out <name>")
+  .switch("unset-all", "", "Take out all values of <name>")
+  .switch("rename-section", "", "Give a section another name")
+  .switch("remove-section", "", "Take out a section")
+  .switch("list", "l", "All settings")
+  .switch("edit", "e", "Open the file in your editor")
+  .switch("get-color", "", "What to print for the colour <name>, or for another if it isn't set")
+  .switch(
+    "get-colorbool",
+    "",
+    "Whether to use colours: `false` in place of <value> if it's not for a terminal",
+  )
+  .option(
+    "type",
+    "t",
+    "",
+    "What it has to be: bool, int, bool-or-int, bool-or-str, path, expiry-date or color",
+  )
+  .switch("bool", "", "The same as --type=bool")
+  .switch("int", "", "The same as --type=int")
+  .switch("bool-or-int", "", "The same as --type=bool-or-int")
+  .switch("bool-or-str", "", "The same as --type=bool-or-str")
+  .switch("path", "", "The same as --type=path")
+  .switch("expiry-date", "", "The same as --type=expiry-date")
+  .switch("fixed-value", "", "The pattern for values is the whole value")
+  .switch("null", "z", "End values with a NUL, not a line's end")
+  .switch("name-only", "", "Only names")
+  .switch("includes", "", "Use the files that a file includes, too")
+  .switch("no-includes", "", "Don't")
+  .switch("show-origin", "", "Say which file it's in")
+  .switch("show-scope", "", "Say whose it is")
+  .many("default", "", "What to give if there's none")
+  .positional("name", "A name, such as `user.name` or `branch.main.remote`")
+  .positional("value", "What to set it to, or a pattern that values have to match")
+
+let WITH_VALUES = ["-f", "--file", "--blob", "-t", "--type", "--default"]
+
+let ACTIONS = [
+  "get",
+  "get-all",
+  "get-regexp",
+  "get-urlmatch",
+  "replace-all",
+  "add",
+  "unset",
+  "unset-all",
+  "rename-section",
+  "remove-section",
+  "list",
+  "edit",
+  "get-color",
+  "get-colorbool",
+]
+
+let TYPES = ["bool", "int", "bool-or-int", "bool-or-str", "path", "expiry-date"]
+
+// Where the settings are: `file` is "" if it's all of them that count.
+struct Place { file: string, scope: string, repo: Option<Repo> }
+
+struct Show { type: string, zero: boolean, names: boolean, origin: boolean, scope: boolean }
+
+// Which values count: all of them if there's no pattern.
+struct Filter { pattern: Option<Regex>, text: Option<string>, others: boolean }
+
+impl Filter {
+  f fits(self, value: string): boolean = match (self.pattern, self.text) {
+    (Option::Some(pattern), _) => pattern.is_match(value) != self.others,
+    (_, Option::Some(text)) => value == text,
+    _ => true,
+  }
+}
+
+pub f run(
+  setup: Setup,
+  args: [string],
+): Task<Result<i32, GitError | FlagError | ProcessError | Usage>> {
+  let (status, out) = done(setup, args).await?
+  out.flush()?
+  status
+}
+
+pub f done(
+  setup: Setup,
+  args: [string],
+  out: Out = out::NOTHING,
+): Task<Result<(i32, Out), GitError | FlagError | ProcessError | Usage>> {
+  // (What's after the first that's no flag is never one: `config alias.st --short`.)
+  let stop = while at < args.length() && args[at].starts_with("-") && args[at] != "--" |0i32| |at|
+    if WITH_VALUES.contains(args[at]) { at + 2 } else { at + 1 }
+  let stop = if stop > args.length() { args.length() } else { stop }
+  let given = flags().parse(args.slice(0, stop))?
+  let rest = args.slice(if stop < args.length() && args[stop] == "--" { stop + 1 } else { stop })
+  let said = for name in ACTIONS where given.on(name) { name }
+  let types = for name in TYPES where given.on(name) { name }
+  let types = if given.get("type") == "" { types } else { types.push(given.get("type")) }
+  let count = rest.length()
+  if said.length() > 1 { wrong("only one action at a time")? }
+  if types.distinct().length() > 1 { wrong("only one type at a time")? }
+  let action = if said.length() == 1 {
+    said[0]
+  } else if count == 1 {
+    "get"
+  } else if count == 2 {
+    "set"
+  } else if count == 3 {
+    "set-matching"
+  } else {
+    wrong("say what to do, or the name of a setting")?
+  }
+  let type = if types.length() > 0 { types[0] } else { "" }
+  if type != "" && type != "color" && !TYPES.contains(type) {
+    bad("unrecognized --type argument, ${type}")?
+  }
+  let show = Show {
+    type,
+    zero: given.on("null"),
+    names: given.on("name-only"),
+    origin: given.on("show-origin"),
+    scope: given.on("show-scope"),
+  }
+  check(action, given, show, count)?
+  let place = place_of(setup, given).await?
+  let name = if count > 0 { rest[0] } else { "" }
+  let second = if count > 1 { rest[1] } else { "" }
+  let third = if count > 2 { rest[2] } else { "" }
+  let needs_name =
+    !["list", "edit", "get-regexp", "get-urlmatch"].contains(action)
+      && !action.starts_with("get-color")
+      && !action.ends_with("section")
+  let bad_name = if needs_name { is_wrong(name) } else { "" }
+  match action {
+    _ where bad_name != "" => {
+      os::eprint("error: " + bad_name)
+      (1, out)
+    },
+    "list" => {
+      let all = settings(setup, place, given).await?
+      let out = for one in all |out| |out| {
+        let value = if show.names {
+          ""
+        } else {
+          let gap = if show.zero { "\n" } else { "=" }
+          match one.value { Option::Some(value) => gap + value, Option::None => "" }
+        }
+        put(out, place, one, one.name + value, show)?
+      }
+      (0, out)
+    },
+    "edit" => (edited(setup, place).await?, out),
+    "get" | "get-all" => {
+      let wanted = filter(second, count > 1, given)?
+      let all = for one in settings(setup, place, given).await? where one.name
+        == config::canonical(name)
+        && wanted.fits(text_of(one)) { one }
+      let shown = for one in all { (one, typed(one, type)?) }
+      let all = if all.length() == 0 && given.all("default").length() > 0 {
+        let all = given.all("default")
+        let value = all[all.length() - 1]
+        let one = Setting { name, value: Option::Some(value) }
+        let text = match typed(one, type) {
+          Result::Ok(text) => text,
+          Result::Err(error) => {
+            if ["color", "expiry-date"].contains(type) {
+              os::eprint("error: " + error.message())
+              bad("failed to format default config value: ${value}")?
+            }
+            Result::Err(error)?
+          },
+        }
+        [(one, text)]
+      } else if action == "get" {
+        shown.slice(if all.length() > 0 { all.length() - 1 } else { 0 })
+      } else {
+        shown
+      }
+      let out = for (one, text) in all |out| |out| put(out, place, one, text, show)?
+      (if all.length() > 0 { 0 } else { 1 }, out)
+    },
+    "get-regexp" => {
+      let names = compiled(
+        for (i, part) in name.split(".").enumerate() |""| |all|
+          all + (if i > 0 { "." } else { "" }) + (if i == 0 || i == name.split(".").length() - 1 {
+            part.to_lowercase()
+          } else {
+            part
+          }),
+      )?
+      let wanted = filter(second, count > 1, given)?
+      let all = for one in settings(setup, place, given).await? where names.is_match(one.name)
+        && wanted.fits(text_of(one)) { one }
+      let out = for one in all |out| |out| {
+        let gap = if show.zero { "\n" } else { " " }
+        let value = if show.names || one.value is Option::None && type == "" {
+          ""
+        } else {
+          gap + typed(one, type)?
+        }
+        put(out, place, one, one.name + value, show)?
+      }
+      (if all.length() > 0 { 0 } else { 1 }, out)
+    },
+    "get-urlmatch" => by_address(setup, place, given, show, (name, second), out).await?,
+    "get-color" => {
+      let all = for one in settings(setup, place, given).await? where one.name == name {
+        typed(one, "color")?
+      }
+      let code = match all.last() {
+        Option::Some(code) => code,
+        Option::None => match format::code_of(second) {
+          Result::Ok(code) => code,
+          Result::Err(_) => {
+            os::eprint("error: invalid color value: ${second}")
+            bad("unable to parse default color value")?
+          },
+        },
+      }
+      (0, out.put(code.to_bytes())?)
+    },
+    "get-colorbool" => {
+      let all = settings(setup, place, given).await?
+      let of = f(name: string) = match (for one in all where one.name == name { one }).last() {
+        Option::Some(one) => text_of(one).to_lowercase(),
+        Option::None => "",
+      }
+      let said = [of(name), of("color.ui"), "auto"].find(f(one) = one != "")
+      let is_tty = if count > 1 { config::is_true(second) } else { os::stdout().is_tty() }
+      let said = match said { Option::Some(said) => said, Option::None => "" }
+      let is_on = out::has_colors(said, is_tty=is_tty)
+      if count > 1 {
+        (0, out.line("${is_on}")?)
+      } else {
+        (if is_on { 0 } else { 1 }, out)
+      }
+    },
+    _ => {
+      let path = to_change(place)?
+      let status = match action {
+        "rename-section" | "remove-section" => {
+          let to = if action == "rename-section" { Option::Some(second) } else { Option::None }
+          if action == "rename-section" && !is_section(second) {
+            os::eprint("error: invalid section name: ${second}")
+            0
+          } else {
+            let done =
+              edit::in_file(path, f(data: bytes) = Result::Ok(edit::renamed(data, name, to))).await?
+            if !done { bad("no such section: ${name}")? }
+            0
+          }
+        },
+        _ => {
+          let value = match action {
+            "unset" | "unset-all" => "",
+            _ => normal(name, second, type)?,
+          }
+          let wanted = match action {
+            "unset" | "unset-all" => filter(second, count > 1, given)?,
+            _ => filter(third, count > 2, given)?,
+          }
+          let change = match action {
+            "add" => Change::Add(value),
+            "replace-all" => Change::SetAll(value),
+            "unset" => Change::Unset,
+            "unset-all" => Change::UnsetAll,
+            _ => Change::Set(value),
+          }
+          change_in(path, name, change, wanted, action).await?
+        },
+      }
+      (status, out)
+    },
+  }
+}
+
+f wrong<T>(why: string): Result<T, Usage> = Result::Err(Usage { why })
+
+f bad<T>(why: string): Result<T, GitError> = Result::Err(GitError::Invalid { why })
+
+// How many there may be of what isn't a flag, and which flags go with what.
+f check(action: string, given: Parsed, show: Show, count: i32): Result<boolean, Usage> {
+  let (least, most) = match action {
+    "list" | "edit" => (0, 0),
+    "get" | "get-all" | "get-regexp" | "unset" | "unset-all" | "get-color" | "get-colorbool" => (
+      1,
+      2,
+    ),
+    "get-urlmatch" | "rename-section" | "add" | "set" => (2, 2),
+    "replace-all" => (2, 3),
+    "set-matching" => (3, 3),
+    _ => (1, 1),
+  }
+  if count < least || count > most {
+    let these = if least == most { "${least}" } else { "from ${least} to ${most}" }
+    wrong("wrong number of arguments, should be ${these}")?
+  }
+  if show.type != "" && ["get-color", "get-colorbool"].contains(action) {
+    wrong("--get-color and variable type are incoherent")?
+  }
+  if show.names && !["list", "get-regexp"].contains(action) {
+    wrong("--name-only is only applicable to --list or --get-regexp")?
+  }
+  if show.origin && !["get", "get-all", "get-regexp", "list"].contains(action) {
+    wrong("--show-origin is only applicable to --get, --get-all, --get-regexp, and --list")?
+  }
+  if given.all("default").length() > 0 && action != "get" {
+    wrong("--default is only applicable to --get")?
+  }
+  if given.on("fixed-value") {
+    let has_pattern = match action {
+      "get" | "get-all" | "get-regexp" | "unset" | "unset-all" => count == 2,
+      "set-matching" | "replace-all" => count == 3,
+      _ => false,
+    }
+    if !has_pattern { wrong("--fixed-value only applies with 'value-pattern'")? }
+  }
+  true
+}
+
+f place_of(setup: Setup, given: Parsed): Task<Result<Place, GitError | Usage>> {
+  let (path, blob) = (given.get("file"), given.get("blob"))
+  let own = for one in ["global", "system", "local", "worktree"] where given.on(one) { one }
+  let count = own.length() + (if path == "" { 0 } else { 1 }) + (if blob == "" { 0 } else { 1 })
+  if count > 1 { wrong("only one config file at a time")? }
+  let repo = setup.open_if_any().await?
+  let whose = if own.length() > 0 { own[0] } else { "" }
+  if repo is Option::None && ["local", "worktree"].contains(whose) {
+    bad("--${whose} can only be used inside a git repository")?
+  }
+  let folder = match repo { Option::Some(repo) => repo.folder, Option::None => "" }
+  let is_split = match repo {
+    Option::Some(repo) => repo.config.is_on("extensions.worktreeconfig", false),
+    Option::None => false,
+  }
+  let file = match whose {
+    "global" => {
+      let all = config::own()
+      let last = all[all.length() - 1]
+      if all.length() > 1 && !file::exists(last).await && file::exists(all[0]).await {
+        all[0]
+      } else {
+        last
+      }
+    },
+    "system" => match config::of_machine().first() {
+      Option::Some(path) => path,
+      Option::None => match os::env("GIT_CONFIG_SYSTEM") {
+        Option::Some(path) => path,
+        Option::None => "/etc/gitconfig",
+      },
+    },
+    "local" => folder + "/config",
+    "worktree" => folder + (if is_split { "/config.worktree" } else { "/config" }),
+    _ => if path != "" { path } else if blob != "" { "\0" + blob } else { "" },
+  }
+  let scope = if whose == "worktree" && !is_split {
+    "local"
+  } else if whose == "" {
+    if file == "" { "local" } else { "command" }
+  } else {
+    whose
+  }
+  Place { file, scope, repo }
+}
+
+// The settings that are asked for.
+f settings(
+  setup: Setup,
+  place: Place,
+  given: Parsed,
+): Task<Result<[Setting], GitError | ProcessError>> {
+  let { file, scope, repo } = place
+  if file == "" {
+    match repo {
+      Option::Some(repo) => repo.config.all,
+      Option::None => setup.config().await?.all,
+    }
+  } else {
+    let data = if file == "-" {
+      os::stdin().read_to_end().await?
+    } else if file.starts_with("\0") {
+      let name = file.slice(1)
+      match repo {
+        Option::Some(repo) => {
+          let id = match revision::find(repo, name).await? {
+            Option::Some(id) => id,
+            Option::None => bad("unable to resolve config blob '${name}'")?,
+          }
+          let object = repo.store.read(id).await?
+          if !(object.kind is Kind::Blob) {
+            bad("reference '${name}' does not point to a blob")?
+          }
+          object.data
+        },
+        Option::None => Result::Err(GitError::NoRepository { path: "." })?,
+      }
+    } else {
+      match io_if_there(file::read_bytes(file).await)? {
+        Option::Some(data) => data,
+        Option::None => if given.on("list") {
+          bad("unable to read config file '${file}': No such file or directory")?
+        } else {
+          b""
+        },
+      }
+    }
+    if given.on("includes") && file != "-" && !file.starts_with("\0") {
+      config::in_file(file, scope=scope).await?.all
+    } else {
+      config::in_data(data, if file.starts_with("\0") { file.slice(1) } else { file }, scope)?.all
+    }
+  }
+}
+
+f text_of(one: Setting): string =
+  match one.value { Option::Some(value) => value, Option::None => "" }
+
+// Those that `text` says, if there is one. With a `!` before a pattern, it's those that don't match.
+f filter(text: string, is_given: boolean, given: Parsed): Result<Filter, GitError> = if !is_given {
+  Filter { pattern: Option::None, text: Option::None, others: false }
+} else if given.on("fixed-value") {
+  Filter { pattern: Option::None, text: Option::Some(text), others: false }
+} else {
+  let others = text.starts_with("!")
+  let pattern = compiled(if others { text.slice(1) } else { text })?
+  Filter { pattern: Option::Some(pattern), text: Option::None, others }
+}
+
+f compiled(text: string): Result<Regex, GitError> = match Regex::compile(text) {
+  Result::Ok(regex) => regex,
+  Result::Err(_) => bad("invalid pattern: ${text}")?,
+}
+
+// The file that `one` is in, as git names it: from the top of the working tree.
+f origin(place: Place, one: Setting): string = if place.file == "-" {
+  "standard input:"
+} else if place.file.starts_with("\0") {
+  "blob:" + one.file
+} else if one.file == "" {
+  "command line:"
+} else {
+  match place.repo {
+    Option::Some(repo) => {
+      let top = match repo.work_tree {
+        Option::Some(top) => top,
+        Option::None => repo.folder,
+      }
+      if one.scope == "local" && one.file.starts_with(top + "/") {
+        "file:" + one.file.slice(top.length() + 1)
+      } else if place.scope == "command" && !one.file.starts_with("/") {
+        "file:" + repo.prefix + one.file
+      } else {
+        "file:" + one.file
+      }
+    },
+    Option::None => "file:" + one.file,
+  }
+}
+
+f put(out: Out, place: Place, one: Setting, text: string, show: Show): Result<Out, ProcessError> {
+  let gap = if show.zero { "\0" } else { "\t" }
+  let scope = if show.scope { one.scope + gap } else { "" }
+  let from = if show.origin { origin(place, one) + gap } else { "" }
+  let end = if show.zero { "\0" } else { "\n" }
+  out.put((scope + from + text + end).to_bytes())?
+}
+
+f number(given: string): Result<i64, string> = match config::number_in(given) {
+  Option::Some(number) => Result::Ok(number),
+  Option::None => Result::Err("invalid unit"),
+}
+
+// `true` and `false`, or `None` if it's neither.
+f truth(text: string): Option<boolean> = match text.to_lowercase() {
+  "true" | "yes" | "on" => Option::Some(true),
+  "false" | "no" | "off" | "" => Option::Some(false),
+  _ => match number(text) {
+    Result::Ok(number) => Option::Some(number != 0i64),
+    Result::Err(_) => Option::None,
+  },
+}
+
+// Git says where such a value is, not that it's this one that's wrong.
+f misread(one: Setting, why: string): Result<string, GitError> = if one.file == "" {
+  bad(why)?
+} else {
+  os::eprint("error: ${why}")
+  bad("bad config line ${one.line} in file ${one.file}")?
+}
+
+// `one`, as a value of the type `type` is shown.
+f typed(one: Setting, type: string): Result<string, GitError> {
+  let text = text_of(one)
+  let here = match one.file {
+    "" => "",
+    _ => " in file ${one.file}",
+  }
+  let as_number = f(): Result<string, GitError> = match number(text) {
+    Result::Ok(number) => "${number}",
+    Result::Err(why) => bad("bad numeric config value '${text}' for '${one.name}'${here}: ${why}")?,
+  }
+  let is_on = if one.value is Option::None { Option::Some(true) } else { truth(text) }
+  match type {
+    "bool" => match is_on {
+      Option::Some(is_on) => "${is_on}",
+      Option::None => bad("bad boolean config value '${text}' for '${one.name}'")?,
+    },
+    "int" => as_number()?,
+    "bool-or-int" => match is_on {
+      Option::Some(is_on) => if number(text) is Result::Ok { as_number()? } else { "${is_on}" },
+      Option::None => as_number()?,
+    },
+    "bool-or-str" => match is_on {
+      Option::Some(is_on) => "${is_on}",
+      Option::None => text,
+    },
+    "path" => if text.starts_with("~/") {
+      match os::home() { Option::Some(home) => home + text.slice(1), Option::None => text }
+    } else {
+      text
+    },
+    "expiry-date" => match date::parse(text, date::now()) {
+      Result::Ok(time) => "${time}",
+      Result::Err(_) => misread(one, "'${text}' for '${one.name}' is not a valid timestamp")?,
+    },
+    "color" => match format::code_of(text) {
+      Result::Ok(code) => code,
+      Result::Err(_) => misread(one, "invalid color value: ${text}")?,
+    },
+    _ => text,
+  }
+}
+
+// `value` as it's written, which has to be of the type `type`.
+f normal(name: string, value: string, type: string): Result<string, GitError> = match type {
+  "" | "path" | "expiry-date" => value,
+  "color" => match format::code_of(value) {
+    Result::Ok(_) => value,
+    Result::Err(_) => {
+      os::eprint("error: invalid color value: ${value}")
+      bad("cannot parse color '${value}'")?
+    },
+  },
+  _ => typed(Setting { name, value: Option::Some(value) }, type)?,
+}
+
+f is_section(name: string): boolean {
+  let section = name.split(".")[0]
+  section != "" && section.chars().all(f(c) = is_letter(c) || c == "-" || c >= "0" && c <= "9")
+}
+
+f is_letter(char: string): boolean = char >= "a" && char <= "z" || char >= "A" && char <= "Z"
+
+// Why `name` can't be a setting's, if it can't.
+f is_wrong(name: string): string {
+  let dot = name.last_index_of(".")
+  let key = name.slice(dot + 1)
+  if dot <= 0 {
+    "key does not contain a section: ${name}"
+  } else if key == "" {
+    "key does not contain variable name: ${name}"
+  } else if name.contains("\n") {
+    "invalid key (newline): ${name}"
+  } else if !is_section(name) || !is_letter(key.slice(0, 1)) || !is_section(key) {
+    "invalid key: ${name}"
+  } else {
+    ""
+  }
+}
+
+f to_change(place: Place): Result<string, GitError> = if place.file == "-" {
+  bad("writing to stdin is not supported")?
+} else if place.file.starts_with("\0") {
+  bad("writing config blobs is not supported")?
+} else if place.file != "" {
+  place.file
+} else {
+  match place.repo {
+    Option::Some(repo) => repo.folder + "/config",
+    Option::None => bad("not in a git directory")?,
+  }
+}
+
+f change_in(
+  path: string,
+  name: string,
+  change: Change,
+  wanted: Filter,
+  action: string,
+): Task<Result<i32, GitError>> {
+  let several = shared(false)
+  let done = edit::in_file(
+    path,
+    f(data: bytes) = match edit::changed(
+      data,
+      path,
+      name,
+      change,
+      matches=f(value) = wanted.fits(value),
+    )? {
+      Outcome::Done { data } => Option::Some(data),
+      Outcome::Several => {
+        several.set(true)
+        Option::None
+      },
+      Outcome::None => Option::None,
+    },
+  ).await?
+  if several.get() { os::eprint("warning: ${config::canonical(name)} has multiple values") }
+  if several.get() && !action.starts_with("unset") {
+    os::eprint("error: cannot overwrite multiple values with a single value
+       Use a regexp, --add or --replace-all to change ${name}.")
+  }
+  if done { 0 } else { 5 }
+}
+
+f edited(setup: Setup, place: Place): Task<Result<i32, GitError | ProcessError>> {
+  let path = to_change(place)?
+  let config = match place.repo {
+    Option::Some(repo) => repo.config,
+    Option::None => setup.config().await?,
+  }
+  if place.scope == "global" && !file::exists(path).await {
+    let of = f(name: string) =
+      match config.get(name) { Option::Some(value) => value, Option::None => "" }
+    let first = "# This is Git's per-user configuration file.
+[user]
+# Please adapt and uncomment the following lines:
+#	name = ${of("user.name")}
+#	email = ${of("user.email")}
+"
+    io(file::write(path, first).await)?
+  }
+  let _ = editor::edit(config, path, setup.env()?).await?
+  0
+}
+
+f by_address(
+  setup: Setup,
+  place: Place,
+  given: Parsed,
+  show: Show,
+  asked: (string, string),
+  out: Out,
+): Task<Result<(i32, Out), GitError | ProcessError>> {
+  let (name, address) = asked
+  let to = match url::parse(address) {
+    Result::Ok(url) => url,
+    Result::Err(error) => bad("invalid URL ${address}")?,
+  }
+  let all = Config { all: settings(setup, place, given).await? }
+  let dot = name.index_of(".")
+  let section = (if dot < 0 { name } else { name.slice(0, dot) }).to_lowercase()
+  let keys = if dot < 0 {
+    (for one in all.section(section) { one.name.slice(one.name.last_index_of(".") + 1) })
+      .distinct()
+      .sort()
+  } else {
+    [name.slice(dot + 1).to_lowercase()]
+  }
+  let found = for key in keys |{ out, any: false }| |s|
+    match address::setting(all, section, to, key) {
+      Option::Some(value) => {
+        let one = Setting { name: "${section}.${key}", value: Option::Some(value) }
+        let gap = if show.zero { "\n" } else { " " }
+        let text = (if dot < 0 { one.name + gap } else { "" }) + typed(one, show.type)?
+        { out: s.out.put((text + (if show.zero { "\0" } else { "\n" })).to_bytes())?, any: true }
+      },
+      Option::None => s,
+    }
+  (if found.any { 0 } else { 1 }, found.out)
+}
+
+use git::fixture
+use git::fixture::{ Fixture }
+use git::oid::{ Hash }
+use root::src::compared::{ setup_for, tried }
+
+test "shows and changes settings as git does" {
+  with let ours = fixture::empty(Hash::Sha1).await? {
+    with let theirs = fixture::empty(Hash::Sha1).await? {
+      let setup = setup_for(ours)
+      for args in [
+        ["a.b", "1"],
+        ["--add", "a.b", "2k"],
+        ["a.b", "3"],
+        ["a.b", "--unset", "1"],
+        ["--type=bool", "a.C.d", "YES"],
+        ["--get-all", "a.b"],
+        ["--type=int", "--get-all", "a.b", "k$"],
+        ["--get-regexp", "-z", "^a", "!k"],
+        ["--show-origin", "--show-scope", "a.C.d"],
+        ["--default=7", "a.none"],
+        ["a.none"],
+        ["a.no_name", "1"],
+        ["--unset", "a.b"],
+        ["--fixed-value", "--unset", "a.b", "--uns"],
+        ["--rename-section", "a", "new.Name"],
+        ["--unset-all", "new.name.b"],
+        ["--unset-all", "new.Name.b"],
+        ["--type=color", "color.diff.meta", "bold red"],
+        ["--get-color", "color.diff.meta"],
+        ["--get-colorbool", "color.diff", "true"],
+        ["http.https://example.com.proxy", "x"],
+        ["--get-urlmatch", "http.proxy", "https://example.com/ducks"],
+        ["--local", "--list"],
+        ["--local", "--list", "--name-only"],
+        ["--remove-section", "nothing"],
+      ] {
+        let own = match done(setup, args, out=out::KEPT).await {
+          Result::Ok((0, out)) => (true, out.held.to_text_lossy()),
+          _ => (false, ""),
+        }
+        assert(own == tried(theirs, [], ["config"] + args).await, args.join(" "))
+        let file = f(made: Fixture) = file::read(made.path + "/.git/config").await?
+        assert(file(ours).await? == file(theirs).await?, args.join(" "))
+      }
+    }
+  }
+}

@@ -1,0 +1,220 @@
+// A repository somewhere else, and how to ask it for things.
+use root::src::config::{ Config }
+use root::src::error::{ GitError }
+use root::src::oid::{ Hash, Oid }
+use root::src::remote::address
+use root::src::remote::address::{ Way }
+use root::src::remote::advert
+use root::src::remote::advert::{ Listing }
+use root::src::remote::http
+use root::src::remote::http::{ Site }
+use root::src::remote::pkt
+use root::src::remote::pkt::{ Answer }
+use root::src::remote::ssh
+use root::src::remote::ssh::{ Line }
+
+pub struct Link {
+  address: string, // as it's shown
+  hash: Hash,
+  // What the server can do, such as `fetch=shallow`.
+  abilities: [string],
+  // Its refs, if it says them all at first, as it does before version 2 of git's protocol. There's more it may have
+  // besides, and `shallow` is where its history stops.
+  listing: Option<Listing>,
+  more: [Oid],
+  shallow: [Oid],
+  over: Over,
+}
+
+enum Over { Http(Site), Ssh(Line) }
+
+// The repository at `address`. `remote` is what it's called in the settings, or "". `service` is what it's asked for, and
+// `program` what does that there, if that isn't what it's called. `ask` is for when the server wants a name and a
+// password: see `credential.ds`.
+pub f open(
+  config: Config,
+  remote: string,
+  address: string,
+  ask: f(string, boolean): Task<Option<string>>,
+  service: string = advert::UPLOAD,
+  program: string = "",
+): Task<Result<Link, GitError>> {
+  let is_push = service == advert::RECEIVE
+  // (Where to push to has been settled by now: see `push::addresses`.)
+  let whole = if is_push { address } else { address::rewritten(config, address) }
+  let (first, over) = match address::way_to(whole)? {
+    Way::Http => {
+      let (site, first) = http::open(config, remote, whole, service, ask).await?
+      (first, Over::Http(site))
+    },
+    Way::Ssh => {
+      let own = match config.get("remote.${remote}.${if is_push { "receivepack" } else { "uploadpack" }}") {
+        Option::Some(own) => own,
+        Option::None => service,
+      }
+      let version = if is_push { "" } else { "version=2" }
+      let (line, first) =
+        ssh::open(config, whole, if program == "" { own } else { program }, version).await?
+      (first, Over::Ssh(line))
+    },
+  }
+  let read = advert::read(first).await
+  first.close()
+  match read {
+    Result::Ok(read) => Link {
+      address: first.url,
+      hash: read.hash,
+      abilities: read.abilities,
+      listing: read.listing,
+      more: read.more,
+      shallow: read.shallow,
+      over,
+    },
+    Result::Err(error) => {
+      match over { Over::Ssh(line) => line.close(), Over::Http(_) => false }
+      Result::Err(error)?
+    },
+  }
+}
+
+impl Link {
+  // The value of what the server can do called `name`, if it can: "" if there's no more to say.
+  f ability(self, name: string): Option<string> = advert::value_of(self.abilities, name)
+
+  f can(self, name: string): boolean = self.ability(name) is Option::Some
+
+  // Whether the server remembers what it was told before. Over HTTP, each request has to have it all.
+  f remembers(self): boolean = self.over is Over::Ssh
+
+  // Sends a request, and gives the answer once it starts. It has to be closed.
+  f ask(self, request: bytes): Task<Result<Answer, GitError>> = match self.over {
+    Over::Http(site) => site.ask(request).await?,
+    Over::Ssh(line) => line.ask(request).await?,
+  }
+
+  // The same, for a request that `write` gives a piece at a time to what it's given. (It can be asked to twice.)
+  f send(
+    self,
+    write: f(f(bytes): Task<Result<boolean, GitError>>): Task<Result<boolean, GitError>>,
+  ): Task<Result<Answer, GitError>> = match self.over {
+    Over::Http(site) => site.send(write).await?,
+    Over::Ssh(line) => line.send(write).await?,
+  }
+
+  // When there's nothing more to ask.
+  f end(self): Task<boolean> = match self.over {
+    Over::Http(_) => false,
+    Over::Ssh(line) => {
+      // (Before version 2, a server that was asked for nothing is told so. After, it goes on until it is.)
+      let _ = line.ask(pkt::FLUSH).await
+      line.end().await
+    },
+  }
+
+  f close(self): boolean = match self.over {
+    Over::Http(_) => false,
+    Over::Ssh(line) => line.close(),
+  }
+}
+use file
+use root::src::fixture
+use root::src::remote::credential::{ nobody }
+use root::src::remote::served
+use root::src::remote::served::{ Manner }
+
+use base64
+use root::src::remote::pkt::{ Packet }
+
+let PLAIN = Config { all: [] }
+
+test "finds out what a server can do" {
+  for hash in [Hash::Sha1, Hash::Sha256] {
+    with let made = fixture::empty(hash).await? {
+      with let server = served::serve(made.path, Manner {}).await? {
+        for path in ["/.git", "/.git/", "/moved/.git"] {
+          let link = open(PLAIN, "", server.address + path, nobody).await?
+          assert(link.hash == hash && link.ability("fetch") is Option::Some)
+          assert(link.ability("ls-refs") is Option::Some && link.ability("quack") == Option::None)
+          assert(link.address == server.address + path)
+          let request =
+            pkt::line("command=ls-refs") + pkt::line("object-format=${hash.name()}") + pkt::FLUSH
+          with let answer = link.ask(request).await? {
+            assert(answer.next().await?.0 == Packet::Flush)
+          }
+        }
+      }
+    }
+  }
+}
+
+test "says why it can't" {
+  with let made = fixture::empty(Hash::Sha1).await? {
+    with let server = served::serve(made.path, Manner {}).await? {
+      let why = f(config: Config, path: string): Task<string> =
+        match open(config, "", server.address + path, nobody).await {
+          Result::Ok(_) => "",
+          Result::Err(error) => error.message().replace(server.address, "<>"),
+        }
+      assert(why(PLAIN, "/none").await == "the repository '<>/none' isn't there")
+      assert(why(PLAIN, "/page/a").await.contains("isn't a git repository"))
+      assert(
+        why(PLAIN, "/teapot/a").await
+          == "unable to access '<>/teapot/a': the server answered 418, \"I'm a teapot\"",
+      )
+      let strict = PLAIN.set("http.followRedirects", Option::Some("false"))
+      assert(why(strict, "/moved/.git").await.contains("it redirects to /.git/info/refs"))
+      assert(
+        why(
+          PLAIN.set("http.extraHeader", Option::Some("quack")),
+          "/.git",
+        ).await.contains("isn't a header"),
+      )
+      let never = PLAIN.set("protocol.allow", Option::Some("never"))
+      assert(why(never, "/.git").await == "transport 'http' not allowed")
+      let own = never.set("protocol.http.allow", Option::Some("always"))
+      assert(why(own, "/.git").await == "")
+      let away = PLAIN.set("http.proxy", Option::Some("127.0.0.1:1"))
+      assert(why(away, "/.git").await.contains("127.0.0.1:1"))
+    }
+  }
+}
+
+test "gives a name and a password only when they're asked for" {
+  with let made = fixture::empty(Hash::Sha1).await? {
+    with let server = served::serve(made.path, Manner { login: "dot:quack" }).await? {
+      let address = server.address + "/.git"
+      let told = made.path + "/told"
+      let helper = f(password: string) = PLAIN.set(
+        "credential.helper",
+        Option::Some("!f() { cat >/dev/null; echo \"$1\" >>${told}; echo username=dot; echo password=${password}; }; f"),
+      )
+      let link = open(helper("quack"), "", address, nobody).await?
+      assert(file::read(told).await? == "get\nstore\n")
+      with let answer = link.ask(pkt::line("command=ls-refs") + pkt::FLUSH).await? {
+        assert(answer.next().await?.0 == Packet::Flush)
+      }
+      file::write(told, "").await?
+      assert(
+        open(helper("moo"), "", address, nobody).await
+          == Result::Err(GitError::Denied { url: address, what: "Authentication failed", why: "" }),
+      )
+      assert(file::read(told).await? == "get\nerase\n")
+
+      let inside = address.replace("//", "//dot:quack@")
+      let link = open(PLAIN, "", inside, nobody).await?
+      assert(link.address == address)
+      match open(PLAIN, "", inside.replace("quack", "moo"), nobody).await {
+        Result::Err(error) => assert(!error.message().contains("moo")),
+        Result::Ok(_) => assert(false),
+      }
+      for request in server.seen.get() { assert(!request.target.contains("dot")) }
+      assert(server.seen.get()[0].header("authorization") == Option::None)
+
+      let header = PLAIN.set(
+        "http.${server.address}.extraHeader",
+        Option::Some("Authorization: Basic ${base64::encode(b"dot:quack")}"),
+      )
+      assert(open(header, "", address, nobody).await is Result::Ok)
+    }
+  }
+}

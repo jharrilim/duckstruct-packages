@@ -1,0 +1,340 @@
+// What's checked out, a branch or a commit alone, and going from one to another.
+use error::{ GitError, io, io_if_there, need }
+use file
+use fs
+use fs::{ Lock }
+use history
+use history::{ Choice, History }
+use object::{ Kind }
+use oid::{ Oid }
+use os
+use object::{ Person }
+use person
+use person::{ Role }
+use refs
+use refs::{ Note, Target }
+use repository::{ Repo }
+use revision
+use text
+use walk
+use walk::{ Point, Route, Source, Step }
+
+let BRANCHES = "refs/heads/"
+
+// What HEAD is on. `branch` is its whole name, `refs/heads/main`, or "" if it's on none. There's no commit yet
+// on a new one.
+pub struct Head { branch: string, commit: Option<Oid> }
+
+// What HEAD can go to. `name` is as it's shown: `main`, `HEAD~2`.
+pub struct Spot { name: string, branch: string, commit: Oid }
+
+pub f find(repo: Repo): Task<Result<Head, GitError>> {
+  let branch = match repo.refs.read("HEAD").await? {
+    Option::Some(Target::Name(name)) => name,
+    _ => "",
+  }
+  let commit = match repo.refs.resolve("HEAD").await? {
+    Option::Some(found) => revision::peel(repo.store, found.id, Option::Some(Kind::Commit)).await?,
+    Option::None => Option::None,
+  }
+  Head { branch, commit }
+}
+
+// The same for one that may be a tree alone, which has files that can be taken from it.
+pub struct Place { name: string, branch: string, commit: Option<Oid>, tree: Oid }
+
+// Where `text` would have us go, if it's anything.
+pub f spot(repo: Repo, text: string): Task<Result<Option<Spot>, GitError>> =
+  match place(repo, text).await? {
+    Option::Some({ name, branch, commit }) => match commit {
+      Option::Some(commit) => Option::Some(Spot { name, branch, commit }),
+      Option::None => Result::Err(GitError::Invalid {
+        why: "Cannot switch branch to a non-commit '${name}'",
+      })?,
+    },
+    Option::None => Option::None,
+  }
+
+// The place that `text` names, if it's one. It's a branch if there's one of that name, even if there's a tag, too. `-` is
+// what we were on last, and `a...b` where the two parted.
+pub f place(repo: Repo, text: string): Task<Result<Option<Place>, GitError>> {
+  let text = if text == "-" { "@{-1}" } else { text }
+  let name = if text.starts_with("@{-") && text.ends_with("}") {
+    match revision::prior(repo, text).await? { Option::Some(name) => name, Option::None => text }
+  } else {
+    text
+  }
+  let branch = BRANCHES + name
+  let own = if refs::is_valid(branch) { repo.refs.resolve(branch).await? } else { Option::None }
+  let id = match own {
+    Option::Some(found) => Option::Some(found.id),
+    Option::None => revision::find_start(repo, name).await?,
+  }
+  match id {
+    Option::None => Option::None,
+    Option::Some(id) => {
+      let commit = revision::peel(repo.store, id, Option::Some(Kind::Commit)).await?
+      match revision::peel(repo.store, id, Option::Some(Kind::Tree)).await? {
+        Option::Some(tree) => {
+          let branch = if own is Option::Some { branch } else { "" }
+          Option::Some(Place { name, branch, commit, tree })
+        },
+        Option::None => Result::Err(GitError::Invalid { why: "reference is not a tree: ${name}" })?,
+      }
+    },
+  }
+}
+
+// Has HEAD on the branch `name`, which has no commit yet. If it has, `why` is for the log.
+pub f begin(repo: Repo, name: string, why: string = ""): Task<Result<boolean, GitError>> =
+  match repo.refs.resolve(name).await? {
+    Option::Some(found) => {
+      let note = Note {
+        by: person::find(repo.config, Role::Committer, strict=false)?,
+        why,
+        begins: refs::is_logged(repo.config, "HEAD"),
+      }
+      repo.refs.set("HEAD", Target::Name(name), found.id, note).await?
+    },
+    Option::None => fs::locked(
+      repo.folder + "/HEAD",
+      f(lock: Lock) = lock.replace("ref: ${name}\n".to_bytes()).await?,
+    ).await?,
+  }
+
+// What the log of HEAD is to say of it.
+pub f note(repo: Repo, from: Head, to: Spot): Result<Note, GitError> {
+  let old = if from.branch != "" {
+    from.branch.strip_prefix(BRANCHES)
+  } else {
+    match from.commit { Option::Some(id) => Option::Some(id.hex()), Option::None => Option::None }
+  }
+  let old = match old { Option::Some(name) => name, Option::None => "(invalid)" }
+  Note {
+    by: person::find(repo.config, Role::Committer, strict=false)?,
+    why: match os::env("GIT_REFLOG_ACTION") {
+      Option::Some(why) => why,
+      Option::None => "checkout: moving from ${old} to ${to.name}",
+    },
+    begins: refs::is_logged(repo.config, "HEAD"),
+  }
+}
+
+// Has HEAD on `to`, or on its commit alone with `alone`.
+pub f move(
+  repo: Repo,
+  to: Spot,
+  note: Note,
+  alone: boolean = false,
+): Task<Result<boolean, GitError>> {
+  let target =
+    if to.branch == "" || alone { Target::Id(to.commit) } else { Target::Name(to.branch) }
+  repo.refs.set("HEAD", target, to.commit, note).await?
+}
+
+// Has the branch that HEAD is on, or HEAD alone if it's on none, go to `to`. `why` is for its log. It's an error if it
+// isn't where `from` says any more.
+// (`by` is who did it, and when, if that's not now.)
+pub f advance(
+  repo: Repo,
+  from: Head,
+  to: Oid,
+  why: string,
+  by: Option<Person> = Option::None,
+): Task<Result<boolean, GitError>> {
+  let name = if from.branch == "" { "HEAD" } else { from.branch }
+  let note = Note {
+    by: match by {
+      Option::Some(by) => by,
+      Option::None => person::find(repo.config, Role::Committer, strict=false)?,
+    },
+    why,
+    begins: refs::is_logged(repo.config, name),
+  }
+  if from.branch == "" {
+    repo.refs.set("HEAD", Target::Id(to), to, note).await?
+  } else {
+    repo.refs.update(from.branch, from.commit, to, note).await?
+  }
+}
+
+// What the next commit is to end, if something is under way: a merge has more parents, and a pick is of another commit.
+pub enum Under { Nothing, Merge, Pick }
+
+pub f under(repo: Repo): Task<Under> = if file::exists(repo.folder + "/MERGE_HEAD").await {
+  Under::Merge
+} else if file::exists(repo.folder + "/CHERRY_PICK_HEAD").await {
+  Under::Pick
+} else {
+  Under::Nothing
+}
+
+// The commits being merged, as their ids are written: one may be a tag's.
+pub f merged(repo: Repo): Task<Result<[Oid], GitError>> =
+  match io_if_there(file::read_bytes(repo.folder + "/MERGE_HEAD").await)? {
+    Option::Some(data) => for line in text::lines(data) where line.length() > 0 {
+      need(Oid::read(text::trimmed(line), repo.hash), GitError::Damaged {
+        what: "MERGE_HEAD",
+        why: "a line has no id",
+      })?
+    },
+    Option::None => [],
+  }
+
+// Those of `ids` that no other one leads to.
+pub f best(repo: Repo, ids: [Oid]): Task<Result<[Oid], GitError>> {
+  let ids = ids.distinct()
+  let source = revision::source_of(repo)
+  for id in ids where !led_to(source, id, ids).await? { id }
+}
+
+f led_to(
+  source: Source,
+  id: Oid,
+  by: [Oid],
+): Task<Result<boolean, GitError>> = for other in by |false| |found|
+  found || other != id && walk::is_ancestor(source, id, other).await?
+
+// Where `HEAD` was put when it stopped being on a branch, and whether it's still there.
+pub struct Was { name: string, still: boolean }
+
+pub f was_at(repo: Repo, id: Oid): Task<Result<Was, GitError>> {
+  let moves = for one in repo.refs.log("HEAD").await? where one.why.starts_with(b"checkout: moving from ") {
+    one
+  }
+  if moves.length() == 0 {
+    Was { name: "", still: false }
+  } else {
+    let why = moves[0].why.to_text_lossy()
+    let to = why.slice(why.last_index_of(" to ") + 4)
+    let name = match revision::find_ref(repo, to).await? {
+      Option::Some(found) => {
+        let is_it =
+          found.id == moves[0].to
+            || revision::peel(repo.store, found.id, Option::Some(Kind::Commit)).await?
+              == Option::Some(moves[0].to)
+        if !is_it || found.name == "HEAD" {
+          ""
+        } else {
+          // (Git leaves branches as they are.)
+          match found.name.strip_prefix("refs/tags/") {
+            Option::Some(name) => name,
+            Option::None => match found.name.strip_prefix("refs/remotes/") {
+              Option::Some(name) => name,
+              Option::None => found.name,
+            },
+          }
+        }
+      },
+      Option::None => "",
+    }
+    Was {
+      name: if name == "" { repo.short(moves[0].to).await? } else { name },
+      still: id == moves[0].to,
+    }
+  }
+}
+
+// The working tree, other than ours, that has `branch` checked out. Two shouldn't have the same one.
+pub f elsewhere(repo: Repo, branch: string): Task<Result<Option<string>, GitError>> {
+  let folder = repo.folder + "/worktrees"
+  let names = match io_if_there(file::list(folder).await)? {
+    Option::Some(names) => names,
+    Option::None => [],
+  }
+  let none: Option<string> = Option::None
+  for name in names |none| |found| {
+    let whole = f(file: string): Task<Result<string, GitError>> =
+      match io_if_there(file::read_bytes("${folder}/${name}/${file}").await)? {
+        Option::Some(data) => text::trimmed(data).to_text_lossy(),
+        Option::None => "",
+      }
+    if found is Option::Some || whole("HEAD").await? != "ref: ${branch}" {
+      found
+    } else {
+      let place = whole("gitdir").await?
+      Option::Some(if place.ends_with("/.git") {
+        place.slice(0, place.length() - 5)
+      } else {
+        place
+      })
+    }
+  }
+}
+
+// The commits that only `old` led to, if HEAD goes from there to `new`: no ref leads to them. They'd be gone
+// some day.
+pub f left_behind(repo: Repo, old: Oid, new: Option<Oid>): Task<Result<[Step], GitError>> {
+  let others = for one in repo.refs.list().await?.refs where repo.store.has(one.id).await? {
+    match revision::peel(repo.store, one.id, Option::Some(Kind::Commit)).await? {
+      Option::Some(id) => [Point { id, wanted: false }],
+      Option::None => [Point { id: old, wanted: true }],
+    }
+  }
+  let next = match new {
+    Option::Some(id) => [Point { id, wanted: false }],
+    Option::None => [Point { id: old, wanted: true }],
+  }
+  let points = [Point { id: old, wanted: true }] + next + others.flatten()
+  let begun = walk::start(revision::source_of(repo), Route { points }).await?
+  history::all(History { walk: begun, choice: Choice {} }).await?
+}
+
+let MERGE = ["MERGE_HEAD", "MERGE_RR", "MERGE_MSG", "MERGE_MODE", "AUTO_MERGE", "SQUASH_MSG"]
+
+// The changes that a merge put aside before it began, to bring back after it, as a commit.
+pub f put_aside(repo: Repo): Task<Result<Option<Oid>, GitError>> =
+  match io_if_there(file::read_bytes(repo.folder + "/MERGE_AUTOSTASH").await)? {
+    Option::Some(data) => Oid::read(text::trimmed(data), repo.hash),
+    Option::None => Option::None,
+  }
+
+// Has `refs/stash` be the commit `id`, after what it was. `words` is for its log.
+pub f set_aside(repo: Repo, id: Oid, words: string): Task<Result<boolean, GitError>> {
+  let now = match repo.refs.resolve("refs/stash").await? {
+    Option::Some(found) => Option::Some(found.id),
+    Option::None => Option::None,
+  }
+  if now == Option::Some(id) {
+    true
+  } else {
+    let note = Note {
+      by: person::find(repo.config, Role::Committer, strict=false)?,
+      why: words,
+      begins: true,
+    }
+    repo.refs.set("refs/stash", Target::Id(id), id, note).await?
+  }
+}
+
+// Puts an end to a merge, a cherry-pick or a revert that was under way, and gives what else there was to it:
+// `cherry picking`, `revert`, or `autostash` for changes that the merge put aside. Those are in the stash then.
+pub f end(repo: Repo): Task<Result<[string], GitError>> {
+  let path = f(name: string) = repo.folder + "/" + name
+  let ended = for (name, what) in [
+    ("CHERRY_PICK_HEAD", "cherry picking"),
+    ("REVERT_HEAD", "revert"),
+  ] where file::exists(path(name)).await { io(file::remove(path(name)).await)?; what }
+  // (They have logs, too, if everything has.)
+  for name in ["CHERRY_PICK_HEAD", "REVERT_HEAD"] {
+    io_if_there(file::remove(path("logs/" + name)).await)?
+  }
+  if ended.length() > 0 {
+    // (There may be more commits to do after that one.)
+    match io_if_there(file::read_bytes(path("sequencer/todo")).await)? {
+      Option::Some(todo) => if text::lines(todo).length() < 2 {
+        io(file::remove_all(path("sequencer")).await)?
+      },
+      Option::None => false,
+    }
+  }
+  for name in MERGE { io_if_there(file::remove(path(name)).await)? }
+  match put_aside(repo).await? {
+    Option::Some(id) => {
+      set_aside(repo, id, "autostash").await?
+      io(file::remove(path("MERGE_AUTOSTASH")).await)?
+      ended.push("autostash")
+    },
+    Option::None => ended,
+  }
+}

@@ -1,0 +1,205 @@
+// What can be wrong inside an object that can still be read, how bad each of those is, and what the settings `fsck.*` say
+// about that.
+use file
+use root::src::config::{ Config }
+use root::src::error::{ GitError, io }
+use root::src::oid::{ Hash, Oid }
+use root::src::text
+
+pub enum Level { Nothing, Warning, Error }
+
+// A rule that an object breaks, by the name that git has for it, and how.
+pub struct Broken { rule: string, why: string }
+
+// These are always errors, whatever the settings say. All that aren't in any of the lists are errors, too.
+let FATAL = ["nulInHeader", "unterminatedHeader"]
+
+// These are errors only for `--strict`,
+let DOUBTFUL = [
+  "emptyName",
+  "fullPathname",
+  "hasDot",
+  "hasDotdot",
+  "hasDotgit",
+  "largePathname",
+  "nulInCommit",
+  "nullSha1",
+  "zeroPaddedFilemode",
+]
+
+// and these not even then.
+let ODD = [
+  "badFilemode",
+  "badTagName",
+  "gitattributesSymlink",
+  "gitignoreSymlink",
+  "gitmodulesParse",
+  "mailmapSymlink",
+  "missingTaggerEntry",
+]
+
+let IGNORED = ["extraHeaderEntry"]
+
+let SERIOUS = [
+  "badDate",
+  "badDateOverflow",
+  "badEmail",
+  "badName",
+  "badObjectSha1",
+  "badParentSha1",
+  "badTimezone",
+  "badTree",
+  "badTreeSha1",
+  "badType",
+  "duplicateEntries",
+  "gitattributesBlob",
+  "gitattributesLarge",
+  "gitattributesLineLength",
+  "gitattributesMissing",
+  "gitmodulesBlob",
+  "gitmodulesLarge",
+  "gitmodulesMissing",
+  "gitmodulesName",
+  "gitmodulesPath",
+  "gitmodulesSymlink",
+  "gitmodulesUpdate",
+  "gitmodulesUrl",
+  "missingAuthor",
+  "missingCommitter",
+  "missingEmail",
+  "missingNameBeforeEmail",
+  "missingObject",
+  "missingSpaceBeforeDate",
+  "missingSpaceBeforeEmail",
+  "missingTag",
+  "missingTagEntry",
+  "missingTree",
+  "missingType",
+  "missingTypeEntry",
+  "multipleAuthors",
+  "treeNotSorted",
+  "unknownType",
+  "zeroPaddedDate",
+]
+
+pub struct Rules {
+  is_strict: boolean,
+  levels: Map<string, Level>, // those that aren't as usual
+  skipped: Map<Oid, boolean>, // objects whose insides may be wrong
+}
+
+// The rules as the settings have them. Their names there can be in any case.
+pub f of(config: Config, is_strict: boolean, hash: Hash): Task<Result<Rules, GitError>> {
+  let none: Map<string, string> = [:]
+  let known = for name in FATAL + DOUBTFUL + ODD + IGNORED + SERIOUS |none| |all|
+    all.set(name.to_lowercase(), name)
+  let usual: Map<string, Level> = [:]
+  let nobody: Map<Oid, boolean> = [:]
+  let start = Rules { is_strict, levels: usual, skipped: nobody }
+  for { name, value } in config.section("fsck") |start| |rules| {
+    let text = match value { Option::Some(text) => text, Option::None => "" }
+    if name == "skiplist" {
+      Rules { ...rules, skipped: listed(rules.skipped, text, hash).await? }
+    } else {
+      let level = match text.to_lowercase() {
+        "error" => Level::Error,
+        "warn" => Level::Warning,
+        "ignore" => Level::Nothing,
+        _ => invalid("Unknown fsck message type: '${text}'")?,
+      }
+      match known.get(name.to_lowercase()) {
+        Option::None => invalid("Unhandled message id: ${name}")?,
+        Option::Some(own) => {
+          if FATAL.contains(own) && level != Level::Error {
+            invalid("Cannot demote ${name} to ${text}")?
+          }
+          Rules { ...rules, levels: rules.levels.set(own, level) }
+        },
+      }
+    }
+  }
+}
+
+f invalid<T>(why: string): Result<T, GitError> = Result::Err(GitError::Invalid { why })
+
+// `all` with the objects that the file `path` lists, one to a line.
+f listed(
+  all: Map<Oid, boolean>,
+  path: string,
+  hash: Hash,
+): Task<Result<Map<Oid, boolean>, GitError>> {
+  let data = match file::read_bytes(path).await {
+    Result::Ok(data) => data,
+    Result::Err(_) => invalid("could not open object name list: ${path}")?,
+  }
+  for line in text::lines(data) |all| |all| {
+    let end = text::find(line, 35u8, 0)
+    let digits = text::trimmed(if end < 0 { line } else { line.slice(0, end) })
+    if digits.length() == 0 {
+      all
+    } else {
+      match Oid::read(digits, hash) {
+        Option::Some(id) => all.set(id, true),
+        Option::None => invalid("invalid object name: ${digits.to_text_lossy()}")?,
+      }
+    }
+  }
+}
+
+impl Rules {
+  f level(self, rule: string): Level = match self.levels.get(rule) {
+    Option::Some(level) => level,
+    Option::None => if IGNORED.contains(rule) {
+      Level::Nothing
+    } else if ODD.contains(rule) || DOUBTFUL.contains(rule) && !self.is_strict {
+      Level::Warning
+    } else {
+      Level::Error
+    },
+  }
+
+  // Which of `broken` to say something about for the object `id`. If it `stops`, nothing after an error counts, as the
+  // rest may only seem wrong because of that.
+  f kept(self, id: Oid, broken: [Broken], stops: boolean): [(Broken, Level)] = if broken.length()
+    == 0
+    || self.skipped.has(id) {
+    []
+  } else {
+    let none: [(Broken, Level)] = []
+    let read = for one in broken |{ all: none, done: false }| |s| {
+      let level = self.level(one.rule)
+      if s.done || level == Level::Nothing {
+        s
+      } else {
+        { all: s.all.push((one, level)), done: stops && level == Level::Error }
+      }
+    }
+    read.all
+  }
+}
+
+use root::src::config
+
+test "settings change how bad something is" {
+  let id = Hash::Sha1.zero()
+  let of = f(text: string, strict: boolean): Task<Result<Rules, GitError>> =
+    of(config::in_data(text.to_bytes(), "x", "local")?, strict, Hash::Sha1).await?
+  let usual = of("", false).await?
+  assert(usual.level("hasDot") == Level::Warning && usual.level("badDate") == Level::Error)
+  assert(usual.level("extraHeaderEntry") == Level::Nothing)
+  let strict = of("[fsck]\n\tHASdotGIT = warn\n\tbadDate = ignore\n", true).await?
+  assert(strict.level("hasDot") == Level::Error && strict.level("hasDotgit") == Level::Warning)
+  assert(strict.level("badDate") == Level::Nothing && strict.level("badFilemode") == Level::Warning)
+  let broken = for rule in ["badDate", "badFilemode", "badEmail", "badName"] {
+    Broken { rule, why: "" }
+  }
+  let kept = f(rules: Rules, stops: boolean): [string] =
+    for (one, _) in rules.kept(id, broken, stops) { one.rule }
+  assert(kept(strict, true) == ["badFilemode", "badEmail"])
+  assert(kept(strict, false) == ["badFilemode", "badEmail", "badName"])
+  assert(kept(usual, true) == ["badDate"])
+  assert(kept(Rules { ...usual, skipped: [id: true] }, false) == [])
+  for bad in ["what = warn", "badDate = what", "badDate", "nulInHeader = warn", "skipList = none"] {
+    assert(of("[fsck]\n\t${bad}\n", false).await is Result::Err, bad)
+  }
+}

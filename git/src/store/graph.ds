@@ -1,0 +1,448 @@
+// Commit graphs: files that say of many commits at once what each leads to, so that nobody has to read all of
+// those to go through history.
+//
+// `info/commit-graph` starts with "CGPH", and a table of where its parts are. The parts are how many ids start with each
+// byte or a lower one, the ids in order, and for each of them its tree, its parents and its time. A parent is written as
+// its place among all the ids.
+//
+// Or `info/commit-graphs/commit-graph-chain` has the names of several, each with the commits that are new next to those
+// before it. Their places go on from there.
+use file
+use root::src::error::{ GitError, damaged, io_if_there }
+use root::src::object::{ Links }
+use root::src::oid::{ Hash, Oid }
+use root::src::text
+
+pub struct Graph { hash: Hash, layers: [Layer] }
+
+// One file. `first` is how many commits are in those before it, and the others are where its parts start. `more` is where
+// the parents are of those that have more than two: it's 0 if there are none.
+struct Layer {
+  path: string,
+  data: bytes,
+  first: i32,
+  count: i32,
+  counts: i32,
+  ids: i32,
+  links: i32,
+  more: i32,
+  most: i32, // how many parents there are in `more`
+}
+
+// The graph in the first of the `objects` folders that has one. One that's damaged is as if it weren't there: it's only
+// there to be quick. With `keeps`, only what's looked at of it is read: see `Kept`.
+pub f open(
+  folders: [string],
+  hash: Hash,
+  keeps: boolean = false,
+): Task<Result<Option<Graph>, GitError>> {
+  let none: Option<Graph> = Option::None
+  for folder in folders |none| |found| if found is Option::Some {
+    found
+  } else {
+    match in_folder(folder, hash, keeps=keeps).await {
+      Result::Ok(found) => found,
+      Result::Err(GitError::Damaged) => none,
+      Result::Err(error) => Result::Err(error)?,
+    }
+  }
+}
+
+pub f in_folder(
+  objects: string,
+  hash: Hash,
+  keeps: boolean = false,
+): Task<Result<Option<Graph>, GitError>> {
+  let start = Graph { hash, layers: [] }
+  match with_layer(start, objects + "/info/commit-graph", keeps).await? {
+    Option::Some(graph) => Option::Some(graph),
+    Option::None => {
+      let folder = objects + "/info/commit-graphs"
+      match io_if_there(file::read_bytes(folder + "/commit-graph-chain").await)? {
+        Option::Some(names) => Option::Some(for name in text::lines(names) |start| |graph| {
+          let id = match Oid::read(text::trimmed(name), hash) {
+            Option::Some(id) => id,
+            Option::None => Result::Err(GitError::Damaged {
+              what: folder + "/commit-graph-chain",
+              why: "a line isn't an id",
+            })?,
+          }
+          match with_layer(graph, "${folder}/graph-${id}.graph", keeps).await? {
+            Option::Some(graph) => graph,
+            Option::None => Result::Err(GitError::Damaged {
+              what: folder + "/commit-graph-chain",
+              why: "graph-${id}.graph isn't there",
+            })?,
+          }
+        }),
+        Option::None => Option::None,
+      }
+    },
+  }
+}
+
+// `graph` with the file `path` after those it has, if there's such a file.
+f with_layer(graph: Graph, path: string, keeps: boolean): Task<Result<Option<Graph>, GitError>> =
+  match io_if_there((if keeps { file::map(path) } else { file::read_bytes(path) }).await)? {
+    Option::Some(data) => {
+      let first = match graph.layers.last() {
+        Option::Some(layer) => layer.first + layer.count,
+        Option::None => 0,
+      }
+      let layer = read(data, path, graph.hash, first, graph.layers.length())?
+      Option::Some(Graph { ...graph, layers: graph.layers.push(layer) })
+    },
+    Option::None => Option::None,
+  }
+
+f read(data: bytes, path: string, hash: Hash, first: i32, before: i32): Result<Layer, GitError> {
+  let width = hash.width()
+  let length = data.length()
+  if length < 8 + 12 + width || data.slice(0, 4) != b"CGPH" {
+    damaged(path, "it isn't a commit graph")?
+  }
+  let version = if hash == Hash::Sha1 { 1u8 } else { 2u8 }
+  if data[4] != 1u8 || data[5] != version { damaged(path, "it's of a version we don't know")? }
+  if (data[7] as i32) != before { damaged(path, "it goes with others than those before it")? }
+  let parts = data[6] as i32
+  let end = length - width
+  if 8 + 12 * (parts + 1) > end { damaged(path, "it ends too early")? }
+  // Where the part `name` starts and ends: nowhere, if there's none.
+  let part = f(name: bytes): Result<(i32, i32), GitError> {
+    let at = while at < parts && data.slice(8 + 12 * at, 12 + 12 * at) != name |0i32| |at| at + 1
+    if at == parts {
+      (0i32, 0i32)
+    } else {
+      let (from, to) = (data.read_u64_be(12 + 12 * at), data.read_u64_be(24 + 12 * at))
+      if from > to || to > (end as u64) { damaged(path, "a part of it is past its end")? }
+      (from as i32, to as i32)
+    }
+  }
+  let (counts, counts_end) = part(b"OIDF")?
+  if counts == 0 || counts_end - counts != 1024 {
+    damaged(path, "it doesn't say how many ids it has")?
+  }
+  let upto = data.read_u32s_be(counts, 256)
+  let is_in_order = for n in upto |{ ok: true, last: 0u32 }| |s| {
+    ok: s.ok && n >= s.last,
+    last: n,
+  }
+  let count = upto[255] as i64
+  let (ids, ids_end) = part(b"OIDL")?
+  let (links, links_end) = part(b"CDAT")?
+  let (more, more_end) = part(b"EDGE")?
+  let fits = f(from: i32, to: i32, each: i32): boolean =
+    ((to - from) as i64) == count * (each as i64) && (from > 0 || count == 0i64)
+  if !is_in_order.ok || !fits(ids, ids_end, width) || !fits(links, links_end, width + 16) {
+    damaged(path, "its parts don't fit together")?
+  }
+  Layer {
+    path,
+    data,
+    first,
+    count: count as i32,
+    counts,
+    ids,
+    links,
+    more,
+    most: (more_end - more) / 4,
+  }
+}
+
+// What stands for no parent, and what says that there's more than one other.
+let NOBODY = 0x70000000u32
+let MANY = 0x80000000u32
+
+impl Graph {
+  // Its files that don't end in the hash of what's before that.
+  f unsummed(self): [string] = for { path, data } in self.layers where self.hash.of(
+    data.slice(0, data.length() - self.hash.width()),
+  )
+    != data.slice(data.length() - self.hash.width()) { path }
+
+  // How many commits it has.
+  f length(self): i32 = match self.layers.last() {
+    Option::Some(layer) => layer.first + layer.count,
+    Option::None => 0,
+  }
+
+  // Where the commit `id` is in it, if it is.
+  f find(self, id: Oid): Option<i32> {
+    let none: Option<i32> = Option::None
+    for layer in self.layers |none| |found| if found is Option::Some {
+      found
+    } else {
+      let at = rank(layer, id, self.hash.width())
+      if at < 0 { none } else { Option::Some(layer.first + at) }
+    }
+  }
+
+  // The commit at `at`.
+  f id(self, at: i32): Result<Oid, GitError> {
+    let layer = layer_of(self, at)?
+    let width = self.hash.width()
+    let start = layer.ids + (at - layer.first) * width
+    Oid { raw: layer.data.slice(start, start + width) }
+  }
+
+  // What the commit at `at` leads to.
+  f links(self, at: i32): Result<Links, GitError> {
+    let layer = layer_of(self, at)?
+    let width = self.hash.width()
+    let start = layer.links + (at - layer.first) * (width + 16)
+    let { data } = layer
+    let (one, other) = (data.read_u32_be(start + width), data.read_u32_be(start + width + 4))
+    let first: [Oid] = if one == NOBODY { [] } else { [self.id(place_in(one)?)?] }
+    let parents =
+      if other == NOBODY { first }
+      else if other < MANY { first.push(self.id(place_in(other)?)?) }
+      else {
+        (while !s.is_done |{ at: (other - MANY) as i32, all: first, is_done: false }| |s| {
+          if s.at >= layer.most { damaged(layer.path, "a commit's parents are past its end")? }
+          let next = data.read_u32_be(layer.more + s.at * 4)
+          let is_last = next >= MANY
+          let place = place_in(if is_last { next - MANY } else { next })?
+          { at: s.at + 1, all: s.all.push(self.id(place)?), is_done: is_last }
+        }).all
+      }
+    // (The time has 34 bits. The rest is how far the commit is from the first ones.)
+    let time = data.read_u64_be(start + width + 8) & 0x3ffffffffu64
+    Links { tree: Oid { raw: data.slice(start, start + width) }, parents, time: time as i64 }
+  }
+}
+
+// The most that there's room for.
+let HIGHEST = 0x3fffffff
+
+impl Graph {
+  // How far the commit at `at` is from the first one, which is at 1. It's 0 if that isn't known: old versions of git left
+  // it out.
+  f distance(self, at: i32): Result<i64, GitError> {
+    let layer = layer_of(self, at)?
+    let width = self.hash.width()
+    let start = layer.links + (at - layer.first) * (width + 16)
+    let distance = (layer.data.read_u32_be(start + width + 8) >> 2) as i64
+    if distance == (HIGHEST as i64) { 0i64 } else { distance }
+  }
+}
+
+f place_in(number: u32): Result<i32, GitError> {
+  if number >= NOBODY { damaged("a commit graph", "a parent is past its end")? }
+  number as i32
+}
+
+f layer_of(graph: Graph, at: i32): Result<Layer, GitError> =
+  match graph.layers.find(f(layer) = at >= layer.first && at - layer.first < layer.count) {
+    Option::Some(layer) => layer,
+    Option::None => Result::Err(GitError::Damaged {
+      what: "a commit graph",
+      why: "a parent is past its end",
+    })?,
+  }
+
+// Where `id` is in the layer: -1 if it isn't.
+f rank(layer: Layer, id: Oid, width: i32): i32 {
+  let { data, counts, ids } = layer
+  let byte = id.raw[0] as i32
+  let upto = f(byte: i32): i32 = data.read_u32_be(counts + byte * 4) as i32
+  let of = f(at: i32): bytes = data.slice(ids + at * width, ids + (at + 1) * width)
+  let end = upto(byte)
+  let (low, _) = while low < high |(if byte == 0 { 0 } else { upto(byte - 1) }, end)| |(
+    low,
+    high,
+  )| {
+    let middle = low + (high - low) / 2
+    if of(middle) < id.raw { (middle + 1, high) } else { (low, middle) }
+  }
+  if low < end && of(low) == id.raw { low } else { -1 }
+}
+
+// A commit graph of `all`, which has to have every commit that these lead to.
+//
+// For each commit it has two numbers more than are read here, for git: how many commits there are on the longest way to
+// one without parents, and a time that's later than that of any commit it leads to.
+pub f of(all: [Commit], hash: Hash): Result<bytes, GitError> {
+  let sorted = all.sort_by(f(one) = one.id.raw)
+  let nowhere: Map<Oid, i32> = [:]
+  let places = for (at, one) in sorted.enumerate() |nowhere| |places| places.set(one.id, at)
+  let parents = for one in sorted {
+    for id in one.links.parents {
+      match places.get(id) {
+        Option::Some(at) => at,
+        Option::None =>
+          Result::Err(GitError::NotFound { what: "the commit ${id}, a parent of ${one.id}" })?,
+      }
+    }
+  }
+  let ranks = ranked(sorted, parents)
+  let none: [u32] = []
+  let upto = for one in sorted |for _ in 0..256 { 0u32 }| |counts| {
+    let first = one.id.raw[0] as i32
+    counts.set(first, counts[first] + 1u32)
+  }
+  let upto = for count in upto |{ all: none, sum: 0u32 }| |s| {
+    all: s.all.push(s.sum + count),
+    sum: s.sum + count,
+  }
+  let ids = for one in sorted |b""| |out| out + one.id.raw
+  let start = { links: b"", more: none }
+  let linked = for (at, one) in sorted.enumerate() |start| |s| {
+    let its = parents[at]
+    let first = if its.length() == 0 { NOBODY } else { its[0] as u32 }
+    let other = if its.length() < 2 {
+      NOBODY
+    } else if its.length() == 2 {
+      its[1] as u32
+    } else {
+      MANY | (s.more.length() as u32)
+    }
+    let more = if its.length() < 3 {
+      s.more
+    } else {
+      for i in 1..its.length() |s.more| |more|
+        more.push(if i == its.length() - 1 { MANY | (its[i] as u32) } else { its[i] as u32 })
+    }
+    let time = if one.links.time < 0i64 { 0u64 } else { (one.links.time as u64) & 0x3ffffffffu64 }
+    let rank = ((ranks.ranks[at] as u64) << 34) | time
+    let ends = [first, other].to_be_bytes() + rank.to_be_bytes()
+    { links: s.links + one.links.tree.raw + ends, more }
+  }
+  let far: [u64] = []
+  let after = for (at, one) in sorted.enumerate() |{ near: none, far }| |s| {
+    let ahead = ranks.times[at] - one.links.time
+    if ahead <= 0x7fffffffi64 {
+      { ...s, near: s.near.push(ahead as u32) }
+    } else {
+      { near: s.near.push(MANY | (s.far.length() as u32)), far: s.far.push(ahead as u64) }
+    }
+  }
+  let parts = [
+    (b"OIDF", upto.all.to_be_bytes()),
+    (b"OIDL", ids),
+    (b"CDAT", linked.links),
+    (b"GDA2", after.near.to_be_bytes()),
+    (b"GDO2", after.far.to_be_bytes()),
+    (b"EDGE", linked.more.to_be_bytes()),
+  ]
+  let used = for (name, data) in parts where data.length() > 0
+    || name == b"OIDL"
+    || name == b"CDAT"
+    || name == b"GDA2" { (name, data) }
+  let first = (8 + 12 * (used.length() + 1)) as u64
+  let table = for (name, data) in used |{ out: b"", at: first }| |s| {
+    out: s.out + name + s.at.to_be_bytes(),
+    at: s.at + (data.length() as u64),
+  }
+  let version = if hash == Hash::Sha1 { 1u8 } else { 2u8 }
+  let head = b"CGPH" + [1u8, version, used.length() as u8, 0u8].to_bytes()
+  let start = head + table.out + b"\0\0\0\0" + table.at.to_be_bytes()
+  let whole = for (_, data) in used |start| |out| out + data
+  whole + hash.of(whole)
+}
+
+pub struct Commit { id: Oid, links: Links }
+
+struct Ranks { ranks: [i32], times: [i64] }
+
+f ranked(all: [Commit], parents: [[i32]]): Ranks {
+  let start = Ranks { ranks: for _ in all { 0 }, times: for _ in all { 0i64 } }
+  // (Those that come last are mostly before the others.)
+  for at in (0..all.length()).reverse() |start| |done| {
+    // Down to those whose parents are all done, and back up.
+    let walked = while s.due.length() > 0 |{
+      due: if done.ranks[at] == 0 { [at] } else { [] },
+      done,
+    }| |s| {
+      let one = s.due[s.due.length() - 1]
+      let its = parents[one]
+      let missing = for i in its where s.done.ranks[i] == 0 { i }
+      if s.done.ranks[one] != 0 {
+        { ...s, due: s.due.slice(0, s.due.length() - 1) }
+      } else if missing.length() > 0 {
+        { ...s, due: s.due + missing }
+      } else {
+        let rank = for i in its |0| |most| if s.done.ranks[i] > most {
+          s.done.ranks[i]
+        } else {
+          most
+        }
+        let time = for i in its |all[one].links.time| |last|
+          if s.done.times[i] >= last { s.done.times[i] + 1i64 } else { last }
+        {
+          due: s.due.slice(0, s.due.length() - 1),
+          done: Ranks {
+            ranks: s.done.ranks.set(one, if rank >= HIGHEST { HIGHEST } else { rank + 1 }),
+            times: s.done.times.set(one, time),
+          },
+        }
+      }
+    }
+    walked.done
+  }
+}
+
+use root::src::fixture
+use root::src::object
+
+test "says what commits lead to, as they do themselves" {
+  for hash in [Hash::Sha1, Hash::Sha256] {
+    with let made = fixture::tangled(60, 5, hash=hash).await? {
+      let objects = made.path + "/.git/objects"
+      assert(open([objects], hash).await? is Option::None)
+      let listed = made.git(["rev-list", "--all"]).await?.lines()
+      let ids = for line in listed {
+        match Oid::parse(line, hash) { Option::Some(id) => id, Option::None => hash.zero() }
+      }
+      let check = f(ids: [Oid]) {
+        let graph = match open([objects], hash).await? {
+          Option::Some(graph) => graph,
+          Option::None => Graph { hash, layers: [] },
+        }
+        assert(graph.length() == ids.length())
+        for id in ids {
+          let links =
+            object::read_links(made.git(["cat-file", "commit", id.hex()]).await?.to_bytes(), hash)?
+          match graph.find(id) {
+            Option::Some(at) => assert(graph.links(at)? == links && graph.id(at)? == id),
+            Option::None => assert(false, id.hex()),
+          }
+        }
+        assert(graph.find(hash.zero()) is Option::None)
+        graph
+      }
+      made.git(["commit-graph", "write", "--reachable"]).await?
+      let whole = check(ids).await?
+      let commits = for id in ids {
+        match whole.find(id) {
+          Option::Some(at) => Commit { id, links: whole.links(at)? },
+          Option::None => Commit { id, links: Links { tree: id, parents: [], time: 0i64 } },
+        }
+      }
+      assert(whole.layers.length() == 1)
+      let path = objects + "/info/commit-graph"
+      let data = file::read_bytes(path).await?
+      assert(of(commits, hash)? == data)
+      // A damaged one is an error, or what's in it is, or it says something else, but never stops the program.
+      for at in 0..data.length() where at < 1200 || at % 7 == 0 {
+        let bad = data.slice(0, at) + [data[at] ^ 129u8].to_bytes() + data.slice(at + 1)
+        match read(bad, path, hash, 0, 0) {
+          Result::Ok(layer) => {
+            let graph = Graph { hash, layers: [layer] }
+            for i in 0..graph.length() where i % 5 == at % 5 && i < 100 { let _ = graph.links(i) }
+          },
+          Result::Err(_) => {},
+        }
+        assert(read(data.slice(0, at), path, hash, 0, 0) is Result::Err)
+      }
+      // The same in several files.
+      file::remove(path).await?
+      let half = for id in ids.slice(30) |""| |all| all + "${id}\n"
+      made.git(
+        ["commit-graph", "write", "--split", "--stdin-commits"],
+        input=half.to_bytes(),
+      ).await?
+      made.git(["commit-graph", "write", "--split=no-merge", "--reachable"]).await?
+      assert(check(ids).await?.layers.length() == 2)
+    }
+  }
+}

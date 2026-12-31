@@ -1,0 +1,302 @@
+// Doing one commit once more, or undoing it, and committing that: what `cherry-pick` and `revert` do with each.
+use file
+use git::checkout
+use git::commit
+use git::commit::{ New }
+use git::error::{ GitError, io, io_if_there }
+use git::forward
+use git::head
+use git::hooks
+use git::index
+use git::index::{ Index }
+use git::merge
+use git::merge::landing
+use git::merge::trees::{ Merged }
+use git::message
+use git::message::{ Cleanup }
+use git::oid::{ Oid }
+use git::person
+use git::object::{ Person }
+use git::person::{ Role }
+use git::pick
+use git::pick::{ Action, Picked, Words }
+use git::repository::{ Repo }
+use git::sequence
+use git::sequence::{ Order }
+use git::text
+use git::tree
+use flags::{ FlagError }
+use os
+use root::src::args::{ Usage }
+use root::src::commands::commit::{ near, run as make, summary }
+use root::src::going
+use root::src::merged
+use root::src::out
+use root::src::setup::{ Setup }
+
+pub struct Made {
+  tree: Oid,
+  parents: [Oid],
+  author: Person,
+  committer: Person,
+  text: bytes, // the message, before
+  how: Cleanup, // this is done to it
+}
+
+pub struct Job { setup: Setup, repo: Repo, top: string, order: Order }
+
+f say(line: string) { os::eprint(line) }
+
+// It can't be done at all, for the reason `why`.
+pub f failed<T>(action: Action, why: string = ""): Result<T, GitError> {
+  if why != "" { say(why) }
+  Result::Err(GitError::Invalid { why: "${action.command()} failed" })
+}
+
+// Does it with the commit `id`, and gives the status to end with, which is 0 if we can go on to the next one.
+pub f one(job: Job, id: Oid): Task<Result<i32, GitError | FlagError | ProcessError | Usage>> {
+  let { repo, top, order } = job
+  let action = order.action
+  let head = head::find(repo).await?
+  let index = index::open(repo.index, repo.hash).await?
+  let old: Option<Oid> = match head.commit {
+    Option::Some(id) => Option::Some(checkout::tree_of(repo, id).await?),
+    Option::None => Option::None,
+  }
+  let now = if order.commits {
+    ready(job, old, index).await?
+    old
+  } else {
+    if index.conflicts().length() > 0 {
+      for entry in index.entries where entry.stage > 0 {
+        say("${entry.path.to_text_lossy()}: unmerged (${entry.id})")
+      }
+      failed(action, why="error: your index file is unmerged.")?
+    }
+    Option::Some(tree::write_index(repo.store, index).await?.id)
+  }
+  let one = match pick::picked(repo, id, which=order.which).await {
+    Result::Ok(one) => one,
+    Result::Err(GitError::Invalid { why }) => failed(action, why="error: ${why}")?,
+    Result::Err(error) => Result::Err(error)?,
+  }
+  // (If it stops from here on, this is where it got to.)
+  sequence::note_place(repo, head.commit).await?
+  if order.goes_on && one.from == head.commit {
+    let went = forward::files(repo, top, head.commit, id).await?
+    if went.refused != checkout::NOTHING {
+      failed(action, why=going::in_the_way(went.refused, "merge", "merge").to_text_lossy())?
+    }
+    head::advance(repo, head, id, "${reason(action)}: fast-forward").await?
+    0
+  } else {
+    let who = person::find(repo.config, Role::Committer, strict=order.signs)?
+    let words = Words {
+      is_marked: order.is_marked,
+      is_short: order.is_short,
+      signer: if order.signs {
+        Option::Some(who.name + b" <" + who.email + b">")
+      } else {
+        Option::None
+      },
+    }
+    let text = pick::words_of(repo, action, one, words).await?
+    let usual = merge::look_of(repo.config, b"HEAD", b"")?
+    let look = merged::with_options(usual, order.options)?
+    let start = match now { Option::Some(tree) => tree, Option::None => repo.hash.zero() }
+    let done = pick::merged(repo, top, action, one, start, look).await?
+    let went = landing::land(repo, top, now, done).await?
+    if went.refused != checkout::NOTHING {
+      failed(action, why=going::in_the_way(went.refused, "merge", "merge").to_text_lossy())?
+    }
+    merged::told(done, say, out::NOTHING)?.flush()?
+    going::say_left(went.left)?
+    let text = if done.is_clean {
+      text
+    } else {
+      with_clashes(text, done, cleanup_in(order.cleanup))
+    }
+    io(file::write_bytes(repo.folder + "/MERGE_MSG", text).await)?
+    // (That's what they each have in git.)
+    let waits = match action {
+      Action::Pick => order.commits,
+      Action::Revert => !order.commits || !done.is_clean,
+    }
+    if waits { pick::wait_for(repo, action, id).await? }
+    if !done.is_clean {
+      say_stopped(job, one)
+      1
+    } else if order.commits {
+      let is_new = done.tree != (match old {
+        Option::Some(old) => old,
+        Option::None => tree::write(repo.store, []).await?,
+      })
+      let is_fine =
+        is_new || order.keeps_all || order.may_be_empty && pick::is_empty(repo, one).await?
+      finish(job, one, done.tree, text, is_fine).await?
+    } else {
+      0
+    }
+  }
+}
+
+// It's an error if something is staged, or has conflicts.
+pub f ready(job: Job, tree: Option<Oid>, index: Index): Task<Result<boolean, GitError>> {
+  let { repo, order } = job
+  if index.conflicts().length() > 0 {
+    let doing = match order.action {
+      Action::Pick => "Cherry-picking",
+      Action::Revert => "Reverting",
+    }
+    merged::say_clashes(repo, doing, say)
+    failed(order.action)?
+  }
+  if landing::staged(repo, tree, index).await?.length() > 0 {
+    say("error: your local changes would be overwritten by ${order.action.command()}.")
+    if repo.config.is_on("advice.commitbeforemerge", true) {
+      say("hint: commit your changes or stash them to proceed.")
+    }
+    failed(order.action)?
+  }
+  true
+}
+
+// What the log is to say did it.
+f reason(action: Action): string = match os::env("GIT_REFLOG_ACTION") {
+  Option::Some(own) => own,
+  Option::None => action.command(),
+}
+
+f say_stopped(job: Job, one: Picked) {
+  let { repo, order } = job
+  let name = order.action.command()
+  let what = match order.action { Action::Pick => "apply", Action::Revert => "revert" }
+  say("error: could not ${what} ${one.short}... ${one.title().to_text_lossy()}")
+  if order.commits {
+    if repo.config.is_on("advice.mergeconflict", true) {
+      say("hint: After resolving the conflicts, mark them with
+hint: \"git add/rm <pathspec>\", then run
+hint: \"git ${name} --continue\".
+hint: You can instead skip this commit with \"git ${name} --skip\".
+hint: To abort and get back to the state before \"git ${name}\",
+hint: run \"git ${name} --abort\".")
+    }
+  } else {
+    say("hint: after resolving the conflicts, mark the corrected paths
+hint: with 'git add <paths>' or 'git rm <paths>'")
+  }
+}
+
+// The message `text` with the files that have conflicts below it.
+pub f with_clashes(text: bytes, done: Merged, how: Cleanup): bytes {
+  let paths = (for entry in done.conflicts { entry.path }).distinct()
+  let cut = if how is Cleanup::Scissors {
+    b"\n" + message::cut("#").to_bytes() + b"#"
+  } else {
+    b""
+  }
+  text + cut + b"\n" + landing::listed(paths, "#")
+}
+
+// What's done to the messages, as `commit.cleanup` has it. It's nothing if that isn't said.
+pub f cleanup_in(mode: string): Cleanup = match mode {
+  "whitespace" => Cleanup::Whitespace,
+  "strip" => Cleanup::Strip,
+  "scissors" => Cleanup::Scissors,
+  _ => Cleanup::Verbatim,
+}
+
+f edits(order: Order): boolean = match order.edits {
+  Option::Some(edits) => edits,
+  Option::None => order.action is Action::Revert && os::is_tty(),
+}
+
+// Commits it. If it can't be, as when there's nothing to commit, `commit` is the one to say so.
+f finish(
+  job: Job,
+  one: Picked,
+  tree: Oid,
+  text: bytes,
+  is_fine: boolean,
+): Task<Result<i32, GitError | FlagError | ProcessError | Usage>> {
+  let { setup, repo, order } = job
+  let is_plain = !order.is_told && !order.signs && !order.is_marked
+  if edits(order) || !is_fine {
+    let args = ["-n"]
+      + (if edits(order) {
+        ["-e"]
+      } else {
+        ["-F", repo.folder + "/MERGE_MSG", "--no-edit", "--allow-empty-message"]
+      })
+      + (if is_fine { ["--allow-empty"] } else { [] })
+    let args = if edits(order) || !is_plain { args } else { args.push("--cleanup=verbatim") }
+    make(Setup { ...setup, acts: reason(order.action) }, args).await?
+  } else {
+    let how = cleanup_in(order.cleanup)
+    let how = if (order.signs || order.is_marked) && !order.is_told {
+      Cleanup::Whitespace
+    } else {
+      how
+    }
+    let committer = person::find(repo.config, Role::Committer)?
+    let author = match order.action {
+      Action::Pick => one.commit.author,
+      Action::Revert => person::find(repo.config, Role::Author)?,
+    }
+    let head = head::find(repo).await?
+    let parents = match head.commit { Option::Some(id) => [id], Option::None => [] }
+    let made = Made { tree, parents, author, committer, text, how }
+    match committed(setup, repo, made, reason(order.action)).await? {
+      Option::None => failed(order.action, why="error: 'prepare-commit-msg' hook failed")?,
+      Option::Some(id) => {
+        for name in [order.action.note(), "MERGE_MSG"] {
+          io_if_there(file::remove("${repo.folder}/${name}").await)?
+        }
+        out::NOTHING.put(summary(repo, id, true, false).await?)?.flush()?
+        0
+      },
+    }
+  }
+}
+
+// Commits it, with the branch that we're on going there, or gives `None` if the hook `prepare-commit-msg` said not to. `why`
+// is for the log.
+pub f committed(
+  setup: Setup,
+  repo: Repo,
+  made: Made,
+  why: string,
+): Task<Result<Option<Oid>, GitError>> = match with_hook(setup, repo, made.text).await? {
+  Option::None => Option::None,
+  Option::Some(text) => {
+    let message = message::cleaned(text, made.how)
+    let id = commit::write(repo.store, New {
+      tree: made.tree,
+      parents: made.parents,
+      author: made.author,
+      committer: made.committer,
+      message,
+      encoding: commit::encoding_of(repo.config),
+    }).await?
+    let line = message.slice(0, text::line_end(message, 0)).to_text_lossy()
+    head::advance(repo, head::find(repo).await?, id, "${why}: ${line}").await?
+    hooks::run(repo, "post-commit", env=setup.env()?.set("GIT_EDITOR", ":")).await?
+    Option::Some(id)
+  },
+}
+
+// The message after the hook `prepare-commit-msg` had it, or `None` if that says not to commit.
+f with_hook(
+  setup: Setup,
+  repo: Repo,
+  text: bytes,
+): Task<Result<Option<bytes>, GitError>> = if hooks::is_there(repo, "prepare-commit-msg").await? {
+  let path = repo.folder + "/COMMIT_EDITMSG"
+  io(file::write_bytes(path, text).await)?
+  let env = setup.env()?.set("GIT_INDEX_FILE", repo.index).set("GIT_EDITOR", ":")
+  let args = [near(repo, path), "message"]
+  let done = hooks::run(repo, "prepare-commit-msg", args=args, env=env).await?
+  if done.failed() { Option::None } else { Option::Some(io(file::read_bytes(path).await)?) }
+} else {
+  Option::Some(text)
+}

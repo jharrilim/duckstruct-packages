@@ -1,0 +1,839 @@
+// Other repositories that this one fetches from: what the settings say of them, and fetching from one.
+use config::{ Config }
+use error::{ GitError, fail, io, io_if_there }
+use file
+use file::{ OpenMode }
+use fs
+use head
+use object::{ Kind }
+use oid::{ Hash, Oid }
+use os
+use person
+use person::{ Role }
+use random
+use refs
+use refs::{ Note, Ref, Target }
+use refspec::{ Refspec }
+use remote::address
+use remote::haves
+use remote::advert::{ Listing, Theirs }
+use remote::incoming::{ Need, News }
+use remote::link
+use remote::link::{ Link }
+use remote::protocol
+use repository
+use repository::{ Repo }
+use revision
+use store::index_pack
+use store::index_pack::{ Taken }
+use walk
+use whole
+
+pub enum Tags {
+  Follow, // those of what's fetched
+  All,
+  None,
+}
+
+// A repository to fetch from. `name` is what the settings call it, or "" if only its address was given.
+pub struct Remote {
+  name: string,
+  address: string,
+  specs: [Refspec], // what `git fetch` fetches from it
+  excluded: [Refspec], // and what it doesn't, though it's one of those
+  tags: Tags,
+  prunes: boolean,
+}
+
+impl Remote {
+  // Whether it's only `origin` for want of anything else, if it's the `usual` one.
+  f is_missing(self): boolean = self.name == "" && self.address == "origin"
+}
+
+// `name` may also be an address. The settings of a branch can have that, too.
+pub f find(config: Config, name: string): Remote {
+  let own = f(key: string) = config.get("remote.${name}.${key}")
+  let specs = config.values("remote.${name}.fetch")
+  Remote {
+    name: if own("url") is Option::Some { name } else { "" },
+    address: match config.values("remote.${name}.url").first() {
+      Option::Some(address) => address,
+      Option::None => name,
+    },
+    specs: for spec in specs where !spec.starts_with("^") { Refspec::parse(spec) },
+    excluded: for spec in specs where spec.starts_with("^") { Refspec::parse(spec.slice(1)) },
+    tags: match own("tagopt") {
+      Option::Some("--tags") => Tags::All,
+      Option::Some("--no-tags") => Tags::None,
+      _ => Tags::Follow,
+    },
+    prunes: config.is_on("remote.${name}.prune", config.is_on("fetch.prune", false)),
+  }
+}
+
+// The name of the remote to fetch from when none's given: the current branch's, or the only one there is, or `origin`.
+pub f usual(repo: Repo): Task<Result<string, GitError>> {
+  let on = head::find(repo).await?
+  let own = match on.branch.strip_prefix("refs/heads/") {
+    Option::Some(branch) => repo.config.get("branch.${branch}.remote"),
+    Option::None => Option::None,
+  }
+  match own { Option::Some(name) => name, Option::None => only(repo.config) }
+}
+
+pub f only(config: Config): string {
+  let all = names(config)
+  if all.length() == 1 { all[0] } else { "origin" }
+}
+
+// What the settings call the repositories they say something of.
+pub f names(config: Config): [string] =
+  (for { name } in config.section("remote") where name.contains(".") {
+    let parts = name.split(".")
+    parts.slice(0, parts.length() - 1).join(".")
+  }).distinct()
+
+// What to fetch, and what to do with it.
+pub struct Order {
+  remote: Remote,
+  // Those asked for. If there are none, they're the remote's own.
+  specs: [Refspec] = [],
+  excluded: [Refspec] = [], // of those asked for, those not to fetch after all
+  tags: Option<Tags> = Option::None,
+  // How much of the history, as in `deepen 1`. If there's nothing here, it's all of it.
+  depth: [string] = [],
+  forced: boolean = false, // whether a ref can go to a commit that isn't after the one it was on
+  prunes: Option<boolean> = Option::None, // whether refs go that the remote doesn't have any more
+  only_tries: boolean = false, // to say what would be done, and leave the refs as they are
+  notes: boolean = true, // whether to write FETCH_HEAD
+  adds: boolean = false, // to it, rather than starting it again
+  changes_head: boolean = false, // whether the branch that's checked out can be changed
+  program: string = "", // what sends it there, if the settings and git's own aren't to count
+  why: string = "fetch", // what the logs of the refs are to say
+}
+
+pub enum Outcome {
+  Same,
+  New,
+  Forward, // to a commit after the one it was on
+  Forced, // to another
+  Gone,
+  Noted, // only in FETCH_HEAD
+  Refused { why: string },
+}
+
+// What became of a ref: `theirs` is its name there, and `ours` the one here, or "" if there's none.
+pub struct Updated { theirs: string, ours: string, from: Oid, to: Oid, outcome: Outcome }
+
+// What came of a fetch. `repo` is the repository as it is now, as its history may stop somewhere else.
+// `dangling` are the refs, such as `refs/remotes/origin/HEAD`, that led to one that's gone.
+pub struct Fetched { address: string, refs: [Updated], dangling: [string], repo: Repo }
+
+// What a line of FETCH_HEAD is for: to be merged by `git pull`, or not. `Aside` is one that has no line, as it's only
+// updated because the settings say where it goes.
+enum Purpose { Merge, Other, Aside }
+
+struct Mapped { theirs: Theirs, ours: string, forced: boolean, purpose: Purpose }
+
+// Fetches from another repository, and has our refs lead to what it sent. `ask` is for a name and a password, if they're
+// wanted: see `credential.ds`. What's going on goes to `tell`.
+pub f fetch(
+  repo: Repo,
+  order: Order,
+  ask: f(string, boolean): Task<Option<string>>,
+  tell: Option<f(News)>,
+): Task<Result<Fetched, GitError>> {
+  // (It's emptied first, so that what was fetched before isn't taken for this, if it goes wrong.)
+  if order.notes && !order.only_tries && !order.adds { noted(repo, "", false).await? }
+  let { name, address } = order.remote
+  let open = f(): Task<Result<Link, GitError>> =
+    link::open(repo.config, name, address, ask, program=order.program).await?
+  with let link = open().await? {
+    let done = fetched(repo, order, link, open, tell).await?
+    link.end().await
+    done
+  }
+}
+
+f fetched(
+  repo: Repo,
+  order: Order,
+  link: Link,
+  again: f(): Task<Result<Link, GitError>>, // connects to it once more
+  tell: Option<f(News)>,
+): Task<Result<Fetched, GitError>> {
+  let notes = order.notes && !order.only_tries
+  if link.hash != repo.hash {
+    fail(GitError::Invalid {
+      why: "'${link.address}' uses ${link.hash.name()}, and this repository ${repo.hash.name()}",
+    })?
+  }
+  let on = head::find(repo).await?
+  let tags = match order.tags { Option::Some(tags) => tags, Option::None => order.remote.tags }
+  let merges = merged_by(repo.config, on.branch, order)
+  let has_merge = match on.branch.strip_prefix("refs/heads/") {
+    Option::Some(branch) => repo.config.get("branch.${branch}.merge") is Option::Some,
+    Option::None => false,
+  }
+  let listing = listed(repo, link, order, tags, merges).await?
+  let mapped = mapped(repo, order, listing, tags, merges, has_merge)?
+  let follows = tags == Tags::Follow && (if order.specs.length() > 0 {
+    order.specs
+  } else {
+    order.remote.specs
+  }).any(f(spec) = spec.to != "")
+  let found = if follows { tags_for(repo, listing, mapped).await? } else { [] }
+  let all = distinct(mapped + found)?
+  if !order.changes_head { check_not_out(repo, on.branch, for one in all { one.ours }).await? }
+
+  let prunes = match order.prunes {
+    Option::Some(prunes) => prunes,
+    Option::None => order.remote.prunes,
+  }
+  let nothing: [Updated] = []
+  let gone = if prunes {
+    pruned(repo, order, listing).await?
+  } else {
+    Pruned { gone: nothing, dangling: [] }
+  }
+  // As in git, how much history to have counts for the refs that have changed, or for all of them if none has.
+  let changed = for one in all where !is_there(repo, one).await? { one.theirs.id }
+  let ids = if changed.length() > 0 { changed } else { for one in all { one.theirs.id } }
+  let first = if ids.length() > 0
+    && (order.depth.length() > 0 || !whole::is_whole(repo, ids).await?) {
+    get(repo, link, listing, ids, order.depth, follows, tell).await?
+  } else {
+    Sent { repo, taken: Option::None }
+  }
+  // A server sends the tags of what it sends, but not of what was here already.
+  let placed = (for one in all { one.ours }).to_set()
+  let late = if follows {
+    for one in tags_for(first.repo, listing, all).await? where !placed.has(one.ours) { one }
+  } else {
+    []
+  }
+  let more = for one in late { one.theirs.id }
+  let second = if more.length() > 0 && !whole::is_whole(first.repo, more).await? {
+    // (Before version 2, a server ends once it's sent something.)
+    if link.listing is Option::Some && link.remembers() && first.taken is Option::Some {
+      with let link = again().await? {
+        get(first.repo, link, listing, more, [], false, tell).await?
+      }
+    } else {
+      get(first.repo, link, listing, more, [], false, tell).await?
+    }
+  } else {
+    Sent { repo: first.repo, taken: Option::None }
+  }
+
+  let shown = trimmed(link.address)
+  let ordered = (for purpose in [Purpose::Merge, Purpose::Other, Purpose::Aside] {
+    for one in all + late where one.purpose == purpose { one }
+  }).flatten()
+  if notes { noted(second.repo, lines_for(second.repo, ordered, shown).await?, true).await? }
+  let done = for one in ordered where one.ours != "" || one.purpose != Purpose::Aside {
+    updated(second.repo, order, one).await?
+  }
+  release(first).await
+  release(second).await
+  Fetched {
+    address: shown,
+    refs: gone.gone + done,
+    dangling: gone.dangling,
+    repo: second.repo,
+  }
+}
+
+// Whether our ref leads to what theirs does already.
+f is_there(repo: Repo, one: Mapped): Task<Result<boolean, GitError>> = if one.ours == "" {
+  false
+} else {
+  match repo.refs.resolve(one.ours).await? {
+    Option::Some(own) => own.id == one.theirs.id,
+    Option::None => false,
+  }
+}
+
+// It's an error if one of `refs` is a branch that's checked out, here or in another working tree: what's there would seem
+// to have been changed.
+f check_not_out(repo: Repo, on: string, refs: [string]): Task<Result<boolean, GitError>> {
+  for name in refs where name.starts_with("refs/heads/") {
+    let place = if name == on { repo.work_tree } else { head::elsewhere(repo, name).await? }
+    match place {
+      Option::Some(top) => fail(GitError::Invalid {
+        why: "refusing to fetch into branch '${name}' checked out at '${top}'",
+      })?,
+      Option::None => true,
+    }
+  }
+  true
+}
+
+// What was sent, once it's in the repository. (`repo` has where its history stops now.)
+pub struct Sent { repo: Repo, taken: Option<Taken> }
+
+pub f release(sent: Sent): Task<boolean> = match sent.taken {
+  Option::Some(taken) => index_pack::release(taken).await,
+  Option::None => false,
+}
+
+// Has the server send `ids` with all that they lead to, or as much of it as `depth` says. Nothing leads to them yet, so
+// whoever asked has to `release` them once something does.
+pub f get(
+  repo: Repo,
+  link: Link,
+  listing: Listing,
+  ids: [Oid],
+  depth: [string],
+  tags: boolean,
+  tell: Option<f(News)>,
+  few: Option<i32> = Option::None,
+): Task<Result<Sent, GitError>> {
+  let store = repo.store
+  let source = revision::source_of(repo)
+  let none: [Oid] = []
+  let tips = for one in repo.refs.list().await?.refs where store.has(one.id).await? |none| |all|
+    match revision::peel(store, one.id, Option::Some(Kind::Commit)).await? {
+      Option::Some(id) => all.push(id),
+      Option::None => all,
+    }
+  let nothing: Map<Oid, boolean> = [:]
+  let theirs = for one in listing.refs |nothing| |all| all.set(
+    match one.peeled {
+      Option::Some(id) => id,
+      Option::None => one.id,
+    },
+    true,
+  )
+  let ours = haves::start(source, tips.distinct(), theirs).await?
+  let path = "${repo.folder}/objects/pack/tmp_pack_${random::uuid()}"
+  let need = Need { ids: ids.distinct(), depth, shallow: repo.shallow, tags }
+  fs::ours(path)
+  let sent = sent_to(repo, link, need, ours, path, few, tell).await
+  // (It's gone already if all went well.)
+  let _ = file::remove(path).await
+  fs::not_ours(path)
+  sent?
+}
+
+f sent_to(
+  repo: Repo,
+  link: Link,
+  need: Need,
+  ours: haves::Haves,
+  path: string,
+  few: Option<i32>,
+  tell: Option<f(News)>,
+): Task<Result<Sent, GitError>> {
+  let got = protocol::fetch(link, need, ours, path, tell).await?
+  let limit = match few {
+    Option::Some(few) => few,
+    Option::None => match [
+      repo.config.get("fetch.unpacklimit"),
+      repo.config.get("transfer.unpacklimit"),
+    ].find(f(one) = one is Option::Some) {
+      Option::Some(Option::Some(text)) => match text.to_number() {
+        Option::Some(number) => number as i32,
+        Option::None => 100,
+      },
+      _ => 100,
+    },
+  }
+  let next = Repo { ...repo, shallow: got.shallow }
+  let taken = index_pack::take_in(repo.store, path, got.shallow, limit).await?
+  let wanted = need.ids.to_set()
+  let has_all =
+    taken.missing.length() == 0 && taken.ids.count(f(id) = wanted.has(id)) == wanted.length()
+  if !has_all && !whole::is_whole(next, need.ids).await? {
+    index_pack::release(taken).await
+    fail(GitError::Unreachable { url: link.address, why: "it didn't send all of what we need" })?
+  }
+  if got.shallow != repo.shallow { repository::stop_at(repo, got.shallow).await? }
+  Sent { repo: next, taken: Option::Some(taken) }
+}
+
+// Which of the server's refs `git pull` would merge into the branch we're on.
+f merged_by(config: Config, on: string, order: Order): [string] {
+  let { name, address } = order.remote
+  let own = if name == "" { address } else { name }
+  match on.strip_prefix("refs/heads/") {
+    Option::Some(branch) => if order.specs.length() == 0
+      && config.get("branch.${branch}.remote") == Option::Some(own) {
+      config.values("branch.${branch}.merge")
+    } else {
+      []
+    },
+    Option::None => [],
+  }
+}
+
+// The server's refs that may be wanted. (It isn't asked if we know the ids already.)
+f listed(
+  repo: Repo,
+  link: Link,
+  order: Order,
+  tags: Tags,
+  merges: [string],
+): Task<Result<Listing, GitError>> {
+  let specs = if order.specs.length() > 0 { order.specs } else { order.remote.specs }
+  let by_name = for spec in specs where Oid::parse(spec.from, repo.hash) is Option::None {
+    spec.from
+  }
+  let has_to = specs.any(f(spec) = spec.to != "")
+  let names = by_name + merges + (if specs.length() == 0 { ["HEAD"] } else { [] })
+  let own = (for name in names { prefixes_of(name) }).flatten()
+  let all = if tags == Tags::All || tags == Tags::Follow && has_to {
+    own + ["refs/tags/"]
+  } else {
+    own
+  }
+  if all.length() == 0 {
+    Listing { refs: [], unborn: "" }
+  } else {
+    listing(link, all.distinct()).await?
+  }
+}
+
+// The server's refs whose names start with one of `prefixes`.
+pub f listing(link: Link, prefixes: [string]): Task<Result<Listing, GitError>> {
+  let all = protocol::list(link, prefixes).await?
+  // (One whose name isn't as a ref's should be could have us write anywhere.)
+  Listing {
+    ...all,
+    refs: for one in all.refs where one.name == "HEAD" || refs::is_valid(one.name) { one },
+  }
+}
+
+// Where git looks for a ref when it's given part of its name.
+let PLACES = ["*", "refs/*", "refs/tags/*", "refs/heads/*", "refs/remotes/*", "refs/remotes/*/HEAD"]
+
+f prefixes_of(name: string): [string] {
+  let star = name.index_of("*")
+  if star >= 0 {
+    [name.slice(0, star)]
+  } else if name == "" {
+    ["HEAD"]
+  } else {
+    for place in PLACES { place.replace("*", name) }
+  }
+}
+
+// The server's ref that `name` is short for.
+pub f named(listing: Listing, name: string): Option<Theirs> {
+  let none: Option<Theirs> = Option::None
+  for place in PLACES |none| |found| {
+    let whole = place.replace("*", name)
+    match listing.refs.find(f(one) = one.name == whole) {
+      Option::Some(one) => break Option::Some(one),
+      Option::None => found,
+    }
+  }
+}
+
+f is_excluded(order: Order, name: string): boolean {
+  let all = if order.specs.length() > 0 { order.excluded } else { order.remote.excluded }
+  all.any(f(spec) = spec.map(name) is Option::Some)
+}
+
+// Which of the server's refs to fetch, and where each goes.
+f mapped(
+  repo: Repo,
+  order: Order,
+  listing: Listing,
+  tags: Tags,
+  merges: [string],
+  has_merge: boolean,
+): Result<[Mapped], GitError> {
+  let none: [Mapped] = []
+  let asked = order.specs.length() > 0
+  let specs = if asked { order.specs } else { order.remote.specs }
+  let own = for spec in specs |none| |all| {
+    let found = by_spec(repo, order, listing, spec)?
+    all + (for one in found {
+      Mapped {
+        ...one,
+        purpose: if asked || merges.any(f(name) = is_short(name, one.theirs.name)) {
+          Purpose::Merge
+        } else {
+          Purpose::Other
+        },
+      }
+    })
+  }
+  // What's fetched without being told to is merged, if it's one ref and not a pattern.
+  let own = if !asked && !has_merge && own.length() > 0 && !specs[0].from.contains("*") {
+    own.update(0, f(one) = Mapped { ...one, purpose: Purpose::Merge })
+  } else {
+    own
+  }
+  let rest = for name in merges where !own.any(
+    f(one) = is_short(name, one.theirs.name),
+  ) |none| |all| match named(listing, name) {
+    Option::Some(one) =>
+      all.push(Mapped { theirs: one, ours: "", forced: false, purpose: Purpose::Merge }),
+    Option::None => all,
+  }
+  let whole = if specs.length() == 0 && merges.length() == 0 {
+    by_spec(repo, order, listing, Refspec { force: false, from: "HEAD", to: "" })?
+  } else {
+    own + rest
+  }
+  let all_tags = if tags == Tags::All {
+    for one in listing.refs where one.name.starts_with("refs/tags/") {
+      Mapped { theirs: one, ours: one.name, forced: order.forced, purpose: Purpose::Other }
+    }
+  } else {
+    []
+  }
+  // Those asked for may have a place in the settings too.
+  let aside = if asked {
+    (for spec in order.remote.specs {
+      (for one in whole {
+        match spec.map(one.theirs.name) {
+          Option::Some(ours) => if ours == "" || is_excluded(order, one.theirs.name) {
+            []
+          } else {
+            [
+              Mapped {
+                theirs: one.theirs,
+                ours,
+                forced: spec.force || order.forced,
+                purpose: Purpose::Aside,
+              },
+            ]
+          },
+          Option::None => [],
+        }
+      }).flatten()
+    }).flatten()
+  } else {
+    []
+  }
+  whole + all_tags + aside
+}
+
+// Whether `name` is short for the ref `whole`.
+pub f is_short(name: string, whole: string): boolean =
+  PLACES.any(f(place) = place.replace("*", name) == whole)
+
+f by_spec(repo: Repo, order: Order, listing: Listing, spec: Refspec): Result<[Mapped], GitError> {
+  let forced = spec.force || order.forced
+  let to = f(theirs: Theirs, ours: string) = Mapped {
+    theirs,
+    ours,
+    forced,
+    purpose: Purpose::Merge,
+  }
+  if spec.from.contains("*") {
+    (for one in listing.refs where !is_excluded(order, one.name) {
+      match spec.map(one.name) { Option::Some(ours) => [to(one, ours)], Option::None => [] }
+    }).flatten()
+  } else {
+    let from = if spec.from == "" { "HEAD" } else { spec.from }
+    let theirs = match Oid::parse(from, repo.hash) {
+      Option::Some(id) => Option::Some(Theirs { name: from, id }),
+      Option::None => named(listing, from),
+    }
+    match theirs {
+      Option::Some(one) => if is_excluded(order, one.name) {
+        []
+      } else {
+        [to(one, whole_name(spec.to))]
+      },
+      Option::None => Result::Err(GitError::Invalid { why: "couldn't find remote ref ${from}" })?,
+    }
+  }
+}
+
+// What a ref of ours is called in full, when it's written in a refspec.
+f whole_name(name: string): string = if name == "" || name.starts_with("refs/") {
+  name
+} else if ["heads/", "tags/", "remotes/"].any(f(start) = name.starts_with(start)) {
+  "refs/" + name
+} else {
+  "refs/heads/" + name
+}
+
+// The server's tags that we don't have, of what's being fetched or is here already.
+f tags_for(repo: Repo, listing: Listing, all: [Mapped]): Task<Result<[Mapped], GitError>> {
+  let ids = (for one in all { one.theirs.id }).to_set()
+  let own = (for one in repo.refs.list("refs/tags/").await?.refs { one.name }).to_set()
+  let none: [Mapped] = []
+  for one in listing.refs where one.name.starts_with("refs/tags/")
+    && !own.has(one.name) |none| |found| {
+    let of = match one.peeled { Option::Some(id) => id, Option::None => one.id }
+    let is_wanted = ids.has(of) || ids.has(one.id) || repo.store.has(of).await?
+    if is_wanted {
+      found.push(Mapped { theirs: one, ours: one.name, forced: false, purpose: Purpose::Other })
+    } else {
+      found
+    }
+  }
+}
+
+// `all`, with each of our refs once. Two of theirs can't go to one of ours.
+f distinct(all: [Mapped]): Result<[Mapped], GitError> {
+  let none: Map<string, string> = [:]
+  let start: [Mapped] = []
+  let done = for one in all |{ all: start, places: none }| |s| {
+    let before = if one.ours == "" { Option::None } else { s.places.get(one.ours) }
+    match before {
+      Option::Some(name) => {
+        if name != one.theirs.name && one.purpose != Purpose::Aside {
+          fail(GitError::Invalid {
+            why: "Cannot fetch both ${name} and ${one.theirs.name} to ${one.ours}",
+          })?
+        }
+        s
+      },
+      Option::None => { all: s.all.push(one), places: s.places.set(one.ours, one.theirs.name) },
+    }
+  }
+  done.all
+}
+
+// The refs that went, or would go, and those that lead to one of them.
+pub struct Pruned { gone: [Updated], dangling: [string] }
+
+// Asks what the server has, and takes away our refs for what it doesn't have any more.
+pub f prune(
+  repo: Repo,
+  remote: Remote,
+  only_tries: boolean,
+  ask: f(string, boolean): Task<Option<string>>,
+): Task<Result<Pruned, GitError>> {
+  pruned(repo, Order { remote, only_tries }, all_of(repo, remote, ask).await?).await?
+}
+
+// All of its refs.
+f all_of(
+  repo: Repo,
+  remote: Remote,
+  ask: f(string, boolean): Task<Option<string>>,
+): Task<Result<Listing, GitError>> =
+  with let link = link::open(repo.config, remote.name, remote.address, ask).await? {
+    let all = listing(link, []).await?
+    link.end().await
+    all
+  }
+
+// How a branch of the server's is here: `Skipped` is one that the settings leave out.
+pub enum Standing { New, Tracked, Skipped, Gone }
+
+// What a server has. `heads` is the branch that its `HEAD` is on, or several if it may be on any of them. The branches are
+// called as they are there, but one that's gone from there has the whole name of our ref for it.
+pub struct Looked { listing: Listing, heads: [string], branches: [(string, Standing)] }
+
+pub f look(
+  repo: Repo,
+  remote: Remote,
+  ask: f(string, boolean): Task<Option<string>>,
+): Task<Result<Looked, GitError>> {
+  let listing = all_of(repo, remote, ask).await?
+  let order = Order { remote, only_tries: true }
+  let short = f(name: string) = name.replace_first("refs/heads/", "")
+  let none: [(string, Standing)] = []
+  let is_there = f(spec: Refspec) =
+    spec.from.contains("*") || named(listing, spec.from) is Option::Some
+  let own = for spec in remote.specs where is_there(spec) |none| |all| {
+    let more = for one in by_spec(repo, order, listing, spec)? where one.ours != "" {
+      let is_ours = repo.refs.read(one.ours).await? is Option::Some
+      (short(one.theirs.name), if is_ours { Standing::Tracked } else { Standing::New })
+    }
+    let left = for one in listing.refs where spec.map(one.name) is Option::Some
+      && is_excluded(order, one.name) {
+      (short(one.name), Standing::Skipped)
+    }
+    all + more + left
+  }
+  let gone = for one in pruned(repo, order, listing).await?.gone { (one.ours, Standing::Gone) }
+  let all = (own + gone).sort_by(f((name, _)) = name)
+  let is_head = f(one: Theirs) = one.name.starts_with("refs/heads/")
+  let heads = match listing.refs.find(f(one) = one.name == "HEAD") {
+    Option::Some(head) => if head.leads_to != "" {
+      [short(head.leads_to)]
+    } else {
+      for one in listing.refs where is_head(one) && one.id == head.id { short(one.name) }
+    },
+    Option::None => [],
+  }
+  Looked { listing, heads, branches: all }
+}
+
+// Takes away our refs that are for refs the server doesn't have any more.
+f pruned(repo: Repo, order: Order, listing: Listing): Task<Result<Pruned, GitError>> {
+  let asked = if order.specs.length() > 0 { order.specs } else { order.remote.specs }
+  let specs = for spec in asked where spec.to != "" { spec }
+  // The names there of what `name` is for here.
+  let sources = f(name: string): [string] = (for spec in specs {
+    match (Refspec { force: false, from: whole_name(spec.to), to: spec.from }).map(name) {
+      Option::Some(source) => [source],
+      Option::None => [],
+    }
+  }).flatten()
+  let ours = repo.refs.list().await?.refs
+  let gone = for one in ours where one.leads_to == "" {
+    let all = sources(one.name)
+    if all.length() == 0
+      || all.any(f(name) = named(listing, name) is Option::Some || is_excluded(order, name)) {
+      []
+    } else {
+      [one]
+    }
+  }
+  let gone = gone.flatten()
+  if !order.only_tries && gone.length() > 0 {
+    repo.refs.remove(for one in gone { one.name }).await?
+  }
+  let updates = for one in gone {
+    Updated {
+      theirs: "",
+      ours: one.name,
+      from: one.id,
+      to: repo.hash.zero(),
+      outcome: Outcome::Gone,
+    }
+  }
+  let dangling = for one in ours where one.leads_to != ""
+    && gone.any(f(other) = other.name == one.leads_to) {
+    one.name
+  }
+  Pruned { gone: updates, dangling }
+}
+
+// Has our ref lead to what was fetched, if it can.
+f updated(repo: Repo, order: Order, one: Mapped): Task<Result<Updated, GitError>> {
+  let (theirs, to) = (one.theirs.name, one.theirs.id)
+  let zero = repo.hash.zero()
+  if one.ours == "" {
+    Updated { theirs, ours: "", from: zero, to, outcome: Outcome::Noted }
+  } else {
+    let now = repo.refs.resolve(one.ours).await?
+    let from = match now { Option::Some(old) => Option::Some(old.id), Option::None => Option::None }
+    let change = changed(repo, one, from).await?
+    let (done, why) = match change {
+      Outcome::New => (
+        true,
+        if theirs.starts_with("refs/tags/") {
+          "storing tag"
+        } else if theirs.starts_with("refs/heads/") {
+          "storing head"
+        } else {
+          "storing ref"
+        },
+      ),
+      Outcome::Forward => (true, "fast-forward"),
+      Outcome::Forced => (
+        true,
+        if one.ours.starts_with("refs/tags/") { "updating tag" } else { "forced-update" },
+      ),
+      _ => (false, ""),
+    }
+    let own = match now {
+      Option::Some(old) => if old.leads_to == "" { one.ours } else { old.leads_to },
+      Option::None => one.ours,
+    }
+    let result = if done && !order.only_tries {
+      let action = match os::env("GIT_REFLOG_ACTION") {
+        Option::Some(why) => why,
+        Option::None => order.why,
+      }
+      let note = Note {
+        by: person::find(repo.config, Role::Committer, strict=false)?,
+        why: "${action}: ${why}",
+        begins: refs::is_logged(repo.config, own),
+      }
+      match repo.refs.update(own, from, to, note).await {
+        Result::Ok(_) => change,
+        // The others can still be updated.
+        Result::Err(error) => Outcome::Refused { why: error.message() },
+      }
+    } else {
+      change
+    }
+    Updated {
+      theirs,
+      ours: one.ours,
+      from: match from { Option::Some(id) => id, Option::None => zero },
+      to,
+      outcome: result,
+    }
+  }
+}
+
+f changed(
+  repo: Repo,
+  one: Mapped,
+  from: Option<Oid>,
+): Task<Result<Outcome, GitError>> = match from {
+  Option::None => Outcome::New,
+  Option::Some(old) => if old == one.theirs.id {
+    Outcome::Same
+  } else if one.ours.starts_with("refs/tags/") {
+    if one.forced {
+      Outcome::Forced
+    } else {
+      Outcome::Refused { why: "would clobber existing tag" }
+    }
+  } else {
+    let commits = [commit_of(repo, old).await?, commit_of(repo, one.theirs.id).await?]
+    match (commits[0], commits[1]) {
+      (Option::Some(old), Option::Some(new)) => if walk::is_ancestor(
+        revision::source_of(repo),
+        old,
+        new,
+      ).await? {
+        Outcome::Forward
+      } else if one.forced {
+        Outcome::Forced
+      } else {
+        Outcome::Refused { why: "non-fast-forward" }
+      },
+      _ => Outcome::New,
+    }
+  },
+}
+
+f commit_of(repo: Repo, id: Oid): Task<Result<Option<Oid>, GitError>> = if repo.store.has(
+  id,
+).await? {
+  revision::peel(repo.store, id, Option::Some(Kind::Commit)).await?
+} else {
+  Option::None
+}
+
+// What FETCH_HEAD says of what was fetched. It's for `git pull`, and to look at.
+f lines_for(repo: Repo, all: [Mapped], address: string): Task<Result<string, GitError>> {
+  let none: [string] = []
+  let lines = for one in all where one.purpose != Purpose::Aside |none| |lines| {
+    let name = one.theirs.name
+    let what = match (
+      name.strip_prefix("refs/heads/"),
+      name.strip_prefix("refs/tags/"),
+      name.strip_prefix("refs/remotes/"),
+    ) {
+      (Option::Some(rest), _, _) => "branch '${rest}' of ",
+      (_, Option::Some(rest), _) => "tag '${rest}' of ",
+      (_, _, Option::Some(rest)) => "remote-tracking branch '${rest}' of ",
+      _ => if name == "HEAD" { "" } else { "'${name}' of " },
+    }
+    let is_merged =
+      one.purpose == Purpose::Merge && commit_of(repo, one.theirs.id).await? is Option::Some
+    lines.push("${one.theirs.id}\t${if is_merged { "" } else { "not-for-merge" }}\t${what}${address}\n")
+  }
+  lines.join("")
+}
+
+f noted(repo: Repo, lines: string, adds: boolean): Task<Result<boolean, GitError>> {
+  let mode = if adds { OpenMode::Append } else { OpenMode::Write }
+  with let to = io(file::open(repo.folder + "/FETCH_HEAD", mode).await)? {
+    io(to.write(lines.to_bytes()).await)?
+  }
+  true
+}
+
+// An address as it's shown: without `/`, and then `.git`, at its end.
+f trimmed(address: string): string {
+  let own = while (s.ends_with("/")) |address| |s| s.slice(0, s.length() - 1)
+  if own.ends_with(".git") && own.length() > 4 { own.slice(0, own.length() - 4) } else { own }
+}

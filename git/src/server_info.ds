@@ -1,0 +1,43 @@
+// What a web server that knows nothing of git needs, so that others can fetch from it by asking for files: which refs
+// there are, in `info/refs`, and which packs, in `objects/info/packs`.
+use error::{ GitError, io, io_if_there }
+use file
+use fs
+use object::{ Kind }
+use path
+use repository::{ Repo }
+use revision
+use store::packs
+
+pub f write(repo: Repo): Task<Result<boolean, GitError>> {
+  let { store, refs } = repo
+  let lines = for one in refs.list().await?.refs {
+    let line = "${one.id}\t${one.name}\n"
+    match store.about(one.id).await? {
+      Option::Some(about) => if about.kind == Kind::Tag {
+        match revision::peel(store, one.id, Option::None).await? {
+          Option::Some(end) => line + "${end}\t${one.name}^{}\n",
+          Option::None => line,
+        }
+      } else {
+        line
+      },
+      Option::None => line,
+    }
+  }
+  let own = packs::here(store).await?.sort_by(f(one) = (-one.time, one.name))
+  let packs = for one in own { "P ${one.name}.pack\n" }
+  put(repo.folder + "/info/refs", lines.join("")).await?
+  put(store.folders[0] + "/info/packs", packs.join("") + "\n").await?
+}
+
+// (Someone may be reading it, so it's left alone if it's right.)
+f put(to: string, text: string): Task<Result<boolean, GitError>> {
+  let data = text.to_bytes()
+  if io_if_there(file::read_bytes(to).await)? == Option::Some(data) {
+    false
+  } else {
+    io(file::make_folder(path::parent(to)).await)?
+    fs::place(to, data).await?
+  }
+}

@@ -1,0 +1,114 @@
+// Merging a commit into the branch we're on, from start to end: with the files, the index and the commit that it makes. The
+// program has more to it: see cli/src/commands/merge.ds.
+use checkout
+use commit
+use commit::{ New }
+use error::{ GitError, fail, need }
+use forward
+use forward::{ Way }
+use head
+use head::{ Head, Under }
+use index
+use merge
+use merge::landing
+use merge::wording
+use merge::wording::{ Part }
+use message
+use message::{ Cleanup }
+use oid::{ Oid }
+use person
+use person::{ Role }
+use repository::{ Repo }
+use reset
+use text
+
+// Where the branch is after it, and the files that have conflicts. If there are any, there's no commit yet: it's for whoever
+// solves them.
+pub struct Joined { commit: Oid, conflicts: [bytes] }
+
+// Merges `theirs`, which `part` says what to call, and `name` is short for. With `asked` as "", the message is what git would say. `why`
+// is for the logs. If changes would be lost, it's a `GitError::WouldLose`, and nothing is done.
+pub f join(
+  repo: Repo,
+  top: string,
+  theirs: Oid,
+  part: Part,
+  name: string,
+  asked: string,
+  why: string,
+): Task<Result<Joined, GitError>> {
+  let on = head::find(repo).await?
+  if !(head::under(repo).await is Under::Nothing) {
+    fail(GitError::Invalid { why: "a merge or a cherry-pick isn't done yet" })?
+  }
+  let ours = need(on.commit, GitError::Invalid { why: "there's no commit to merge into yet" })?
+  let way = forward::way(repo, ours, theirs).await?
+  if way is Way::Same {
+    Joined { commit: ours, conflicts: [] }
+  } else if way is Way::On {
+    reset::remember(repo, on, "${why}: updating ORIG_HEAD").await?
+    let { refused } = forward::go(repo, top, on, theirs, "${why}: Fast-forward").await?
+    if refused != checkout::NOTHING { fail(GitError::WouldLose { paths: refused.paths() })? }
+    Joined { commit: theirs, conflicts: [] }
+  } else {
+    merged(repo, top, on, ours, theirs, part, name, asked, why).await?
+  }
+}
+
+f merged(
+  repo: Repo,
+  top: string,
+  on: Head,
+  ours: Oid,
+  theirs: Oid,
+  part: Part,
+  name: string,
+  asked: string,
+  why: string,
+): Task<Result<Joined, GitError>> {
+  let tree = checkout::tree_of(repo, ours).await?
+  let index = index::open(repo.index, repo.hash).await?
+  let staged = landing::staged(repo, Option::Some(tree), index).await?
+  if index.conflicts().length() > 0 {
+    fail(GitError::Invalid { why: "there are files with conflicts" })?
+  }
+  if staged.length() > 0 { fail(GitError::WouldLose { paths: staged })? }
+  let (author, committer) =
+    (person::find(repo.config, Role::Author)?, person::find(repo.config, Role::Committer)?)
+  let into = match on.branch.strip_prefix("refs/heads/") {
+    Option::Some(name) => name,
+    Option::None => "HEAD",
+  }
+  let words = message::cleaned(
+    if asked != "" {
+      asked.to_bytes()
+    } else {
+      wording::words(repo, ours, [part], wording::Look { into: into.to_bytes() }).await?
+    },
+    Cleanup::Whitespace,
+  )
+  let look = merge::look_of(repo.config, b"HEAD", name.to_bytes())?
+  let done = merge::commits(repo, top, ours, theirs, look).await?
+  let went = landing::land(repo, top, Option::Some(tree), done).await?
+  if went.refused != checkout::NOTHING {
+    fail(GitError::WouldLose { paths: went.refused.paths() })?
+  }
+  reset::remember(repo, on, "${why}: updating ORIG_HEAD").await?
+  if done.is_clean {
+    let id = commit::write(repo.store, New {
+      tree: done.tree,
+      parents: [ours, theirs],
+      author,
+      committer,
+      message: words,
+      encoding: commit::encoding_of(repo.config),
+    }).await?
+    head::advance(repo, on, id, "${why}: Merge made by the 'ort' strategy.").await?
+    landing::forget(repo).await?
+    Joined { commit: id, conflicts: [] }
+  } else {
+    let paths = (for entry in done.conflicts { entry.path }).distinct()
+    landing::note(repo, [theirs], words + b"\n" + landing::listed(paths, "#"), false).await?
+    Joined { commit: ours, conflicts: paths }
+  }
+}

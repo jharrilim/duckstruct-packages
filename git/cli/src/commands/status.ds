@@ -1,0 +1,1177 @@
+use file
+use flags::{ FlagError, Flags }
+use git::error::{ GitError, fail, io_if_there }
+use git::format
+use git::head
+use git::history
+use git::history::{ Choice, History }
+use git::object
+use git::oid::{ Oid }
+use git::pathspec
+use git::refs::{ Ref, Target }
+use git::rename
+use git::repository::{ Repo }
+use git::revision
+use git::status
+use git::status::{ Change, Look, Row, Status, Untracked, Version }
+use git::text
+use git::tree
+use git::untracked::{ Ignored }
+use git::walk
+use git::walk::{ Point, Route }
+use os
+use root::src::args::{ Usage }
+use root::src::commands::diff::{ text_of }
+use root::src::out
+use root::src::out::{ Out }
+use root::src::paths
+use root::src::setup::{ Setup }
+use root::src::tracking
+use root::src::tracking::{ Branch, Other }
+
+pub f flags(): Flags =
+  Flags::new("dgit status", "Shows what's changed, and what isn't in the repository.")
+    .switch("short", "s", "A line for each file")
+    .switch("long", "", "With words, which it does unless told otherwise")
+    .optional("porcelain", "", "", "v1", "For programs: the same in all versions, v1 or v2")
+    .switch("branch", "b", "The branch too, with --short or --porcelain")
+    .switch("show-stash", "", "How many stashes there are too")
+    .switch("zero", "z", "End each with a 0 byte, not a line's end, and don't quote names")
+    .optional(
+      "untracked-files",
+      "u",
+      "",
+      "all",
+      "Which to show: no, normal (folders as one) or all",
+    )
+    .optional(
+      "ignored",
+      "",
+      "",
+      "traditional",
+      "Those that are ignored too: traditional, no or matching",
+    )
+    .switch("renames", "", "Find files that were moved, whatever `status.renames` is")
+    .switch("no-renames", "", "Don't")
+    .optional(
+      "find-renames",
+      "M",
+      "",
+      "50",
+      "Find files that were moved, of which this much is the same",
+    )
+    .switch("ahead-behind", "", "How many commits a branch has that the other doesn't")
+    .switch("no-ahead-behind", "", "Only whether they're different")
+    .switch("verbose", "v", "The diff of what's staged too. Twice, also of the rest")
+    .positional("paths", "The files to look at")
+
+struct Colors {
+  header: string,
+  staged: string,
+  changed: string,
+  untracked: string,
+  nobranch: string,
+  clash: string,
+  local: string,
+  remote: string,
+  branch: string,
+  none: string,
+}
+
+let NO_COLORS = Colors {
+  header: "",
+  staged: "",
+  changed: "",
+  untracked: "",
+  nobranch: "",
+  clash: "",
+  local: "",
+  remote: "",
+  branch: "",
+  none: "",
+}
+
+enum Form { Long, Short, One, Two }
+
+// How `commit` has the same said.
+pub struct Telling {
+  hints: boolean = true,
+  for_commit: boolean = false,
+  before: string = "HEAD", // what the index is compared with: `HEAD^1` for a commit in place of another
+  is_first: boolean = false, // whether there's none of that
+  is_last: boolean = true, // whether to say why, if there's nothing to commit
+  colored: boolean = true,
+  out: Out = out::NOTHING, // where to put it
+}
+
+pub f run(
+  setup: Setup,
+  args: [string],
+): Task<Result<i32, GitError | FlagError | ProcessError | Usage>> {
+  shown(setup, args).await?.flush()?
+  0
+}
+
+pub f shown(
+  setup: Setup,
+  args: [string],
+  telling: Telling = Telling {},
+): Task<Result<Out, GitError | FlagError | ProcessError | Usage>> {
+  let given = flags().parse(args)?
+  let repo = setup.open().await?
+  let top = paths::top(repo)?
+  let setting = f(name: string) =
+    match repo.config.get(name) { Option::Some(value) => value.to_lowercase(), Option::None => "" }
+  for (name, off) in [
+    ("status.submodulesummary", ["", "false", "0"]),
+    ("status.displaycommentprefix", ["", "false"]),
+  ] {
+    if !off.contains(setting(name)) { fail(GitError::Unsupported { what: "`${name}`" })? }
+  }
+  let zero = given.on("zero")
+  let porcelain = given.get("porcelain")
+  // The settings are for people, so they're not gone by for programs.
+  let is_plain = porcelain == "" && !zero
+  let form = if porcelain == "v1" || porcelain == "1" {
+    Form::One
+  } else if porcelain == "v2" || porcelain == "2" {
+    Form::Two
+  } else if porcelain != "" {
+    Result::Err(GitError::Invalid { why: "unsupported porcelain version '${porcelain}'" })?
+  } else if given.on("long") {
+    if zero {
+      fail(GitError::Invalid { why: "options '--long' and '-z' cannot be used together" })?
+    }
+    Form::Long
+  } else if given.on("short") {
+    Form::Short
+  } else if zero {
+    Form::One
+  } else if repo.config.is_on("status.short", false) {
+    Form::Short
+  } else {
+    Form::Long
+  }
+  let wanted = given.get("untracked-files")
+  let mode = if wanted != "" { wanted } else { setting("status.showuntrackedfiles") }
+  let untracked = match mode {
+    "" | "normal" | "true" | "yes" | "on" | "1" => Untracked::Folders,
+    "no" | "false" | "off" | "0" => Untracked::None,
+    "all" => Untracked::Each,
+    _ => Result::Err(GitError::Invalid { why: "Invalid untracked files mode '${mode}'" })?,
+  }
+  let ignored = match given.get("ignored") {
+    "" | "no" => Ignored::Hidden,
+    "traditional" => Ignored::Shown,
+    "matching" => Ignored::Matching,
+    _ => Result::Err(GitError::Invalid { why: "Invalid ignored mode '${given.get("ignored")}'" })?,
+  }
+  if ignored is Ignored::Matching && untracked is Untracked::None {
+    fail(GitError::Invalid {
+      why: "Unsupported combination of ignored and untracked-files arguments",
+    })?
+  }
+  let head = repo.refs.resolve("HEAD").await?
+  let look = Look {
+    paths: pathspec::read(given.rest(), repo.prefix, top, whole=true)?,
+    untracked,
+    ignored,
+    moves: finds_moves(
+      repo,
+      given.on("no-renames"),
+      given.on("renames") || given.get("find-renames") != "",
+    )?,
+    move_look: rename::Look { least: least(given.get("find-renames"))?, most: most(setting)? },
+  }
+  let old = if telling.is_first {
+    Option::None
+  } else if telling.before == "HEAD" {
+    status::head_tree(repo).await?
+  } else {
+    revision::find(repo, "${telling.before}^{tree}").await?
+  }
+  let all = status::find(repo, top, old, look).await?
+  if !setup.only_needed && !telling.for_commit { status::save(repo, top, all).await }
+  for folder in all.others.closed {
+    os::eprint("warning: could not open directory '${folder.to_text_lossy()}': Permission denied")
+  }
+  let with_branch =
+    form is Form::Long
+      || given.on("branch")
+      || is_plain && repo.config.is_on("status.branch", false)
+  let counts =
+    !given.on("no-ahead-behind")
+      && (given.on("ahead-behind") || !is_plain || repo.config.is_on("status.aheadbehind", true))
+  let branch = if with_branch {
+    tracking::branch_of(repo, head, counts).await?
+  } else {
+    Branch { name: "", head, other: Option::None }
+  }
+  let stashes = if given.on("show-stash") || repo.config.is_on("status.showstash", false) {
+    repo.refs.log("refs/stash").await?.length()
+  } else {
+    0
+  }
+  // (Version 1 is the one that has whole paths wherever it's run.)
+  let is_near = !zero && !(form is Form::One) && repo.config.is_on("status.relativepaths", true)
+  let show = Show {
+    repo,
+    from: if is_near { repo.prefix } else { "" },
+    zero,
+    colors: if is_plain && telling.colored { colors(repo, setting)? } else { NO_COLORS },
+    branch,
+    with_branch,
+    stashes,
+  }
+  match form {
+    Form::Long => {
+      let hints = telling.hints && repo.config.is_on("advice.statushints", true)
+      let verbose = given.count("verbose")
+      let is_ready = all.rows.any(f(row) = row.staged is Option::Some)
+      let base = if telling.before == "HEAD" {
+        []
+      } else if telling.is_first {
+        [tree::write(repo.store, []).await?.hex()] // the first commit has nothing before it
+      } else {
+        [telling.before]
+      }
+      let differs = f(flags: [string]) = text_of(setup, flags + base).await?
+      let say = f(text: string): bytes =
+        (painted(show.colors.header, show.colors.none, text) + "\n").to_bytes()
+      let staged = if verbose == 0 {
+        b""
+      } else if verbose == 1 || !is_ready {
+        differs(["--cached"]).await?
+      } else {
+        let patch = differs(["--cached", "--src-prefix=c/", "--dst-prefix=i/"]).await?
+        say("Changes to be committed:") + patch
+      }
+      let rest = if verbose < 2 {
+        b""
+      } else {
+        text_of(setup, ["--src-prefix=i/", "--dst-prefix=w/"]).await?
+      }
+      let line = say("-".repeat(50))
+      let after = if rest.length() == 0 {
+        b""
+      } else {
+        line + say("Changes not staged for commit:") + rest
+      }
+      let told = Telling { ...telling, hints }
+      long(show, all, untracked is Untracked::None, told, staged + after).await?
+    },
+    Form::Two => two(show, all)?,
+    _ => short(show, all, form is Form::Short)?,
+  }
+}
+
+f finds_moves(repo: Repo, off: boolean, on: boolean): Result<boolean, GitError> {
+  let value = match repo.config.get("status.renames") {
+    Option::Some(value) => value,
+    Option::None => match repo.config.get("diff.renames") {
+      Option::Some(value) => value,
+      Option::None => "true",
+    },
+  }
+  if off {
+    false
+  } else if on {
+    true
+  } else if ["copies", "copy"].contains(value.to_lowercase()) {
+    Result::Err(GitError::Unsupported {
+      what: "finding copies (`status.renames` or `diff.renames`)",
+    })?
+  } else {
+    repo.config.is_on(
+      if repo.config.get("status.renames") is Option::Some {
+        "status.renames"
+      } else {
+        "diff.renames"
+      },
+      true,
+    )
+  }
+}
+
+// `50%`, `50` and `5` are all half, as digits are taken to come after a point.
+f least(text: string): Result<i32, GitError> {
+  let digits = if text.ends_with("%") { text.slice(0, text.length() - 1) } else { text }
+  if text == "" {
+    30000
+  } else {
+    let number = match digits.to_number() {
+      Option::Some(number) => number,
+      Option::None =>
+        Result::Err(GitError::Invalid { why: "invalid argument to find-renames: ${text}" })?,
+    }
+    let share = if text.ends_with("%") {
+      number / 100
+    } else if digits.contains(".") {
+      number
+    } else {
+      for _ in 0..digits.length() |number| |number| number / 10
+    }
+    if share >= 1 { rename::ALL } else { (share * rename::ALL) as i32 }
+  }
+}
+
+f most(setting: f(string): string): Result<i32, GitError> {
+  let value = if setting("status.renamelimit") != "" {
+    setting("status.renamelimit")
+  } else {
+    setting("diff.renamelimit")
+  }
+  match value.to_number() {
+    Option::Some(number) => number as i32,
+    Option::None => if value == "" {
+      1000
+    } else {
+      Result::Err(GitError::Invalid { why: "bad number for a rename limit: ${value}" })?
+    },
+  }
+}
+
+f colors(repo: Repo, setting: f(string): string): Result<Colors, GitError> {
+  let own = if setting("color.status") != "" {
+    setting("color.status")
+  } else {
+    setting("color.ui")
+  }
+  let is_on = out::has_colors(if own == "" { "auto" } else { own })
+  let of = f(name: string, usual: string): Result<string, GitError> =
+    match repo.config.get("color.status.${name}") {
+      Option::Some(color) => format::code_of(color)?,
+      Option::None => format::code_of(usual)?,
+    }
+  if is_on {
+    Colors {
+      header: of("header", "normal")?,
+      staged: of("updated", if setting("color.status.added") != "" {
+        setting("color.status.added")
+      } else {
+        "green"
+      })?,
+      changed: of("changed", "red")?,
+      untracked: of("untracked", "red")?,
+      nobranch: of("nobranch", "red")?,
+      clash: of("unmerged", "red")?,
+      local: of("localbranch", "green")?,
+      remote: of("remotebranch", "red")?,
+      branch: if of("branch", "normal")? == "" {
+        of("header", "normal")?
+      } else {
+        of("branch", "normal")?
+      },
+      none: "\x1b[m",
+    }
+  } else {
+    NO_COLORS
+  }
+}
+
+struct Show {
+  repo: Repo,
+  from: string, // the folder that paths are shown from
+  zero: boolean,
+  colors: Colors,
+  branch: Branch,
+  with_branch: boolean,
+  stashes: i32,
+}
+
+f painted(color: string, none: string, text: string): string =
+  if color == "" { text } else { color + text + none }
+
+impl Show {
+  f path(self, path: bytes): bytes =
+    if self.zero { path } else { paths::shown(self.repo, path, self.from) }
+
+  // In quotes if there's a space in it, too.
+  f spaced(self, path: bytes): bytes {
+    let shown = self.path(path)
+    if !self.zero && shown.contains(b" ") && !shown.starts_with(b"\"") {
+      b"\"" + shown + b"\""
+    } else {
+      shown
+    }
+  }
+
+  f end(self): bytes = if self.zero { b"\0" } else { b"\n" }
+}
+
+f letter(change: Option<Change>): string = match change {
+  Option::None => " ",
+  Option::Some(change) => match change {
+    Change::Added => "A",
+    Change::Deleted => "D",
+    Change::Modified => "M",
+    Change::Retyped => "T",
+    Change::Moved | Change::Copied => "R",
+    Change::Clash => "U",
+  },
+}
+
+// Which sides have what of a file with a conflict: 1 for what both started from, 2 for ours, 4 for theirs.
+f sides(row: Row): i32 = for entry in row.stages |0i32| |sides| sides | (1 << (entry.stage - 1))
+
+f clash(row: Row): string = match sides(row) {
+  1 => "DD",
+  2 => "AU",
+  3 => "UD",
+  4 => "UA",
+  5 => "DU",
+  6 => "AA",
+  _ => "UU",
+}
+
+f short(show: Show, all: Status, for_people: boolean): Result<Out, GitError | ProcessError> {
+  let (colors, none, end) = (show.colors, show.colors.none, show.end())
+  let start = if show.with_branch { short_branch(show)? } else { out::NOTHING }
+  let rows = for row in all.rows |start| |out| if row.stages.length() > 0 {
+    out.put(
+      (painted(colors.clash, none, clash(row)) + " ").to_bytes() + show.spaced(row.path) + end,
+    )?
+  } else {
+    // What's changed in a submodule has letters of its own.
+    let inside = row.inside
+    let changed = if !for_people || inside == status::NOTHING_INSIDE || inside.commit {
+      letter(row.changed)
+    } else if inside.changed {
+      "m"
+    } else {
+      "?"
+    }
+    let letters = (if row.staged is Option::None {
+      " "
+    } else {
+      painted(colors.staged, none, letter(row.staged))
+    })
+      + (if row.changed is Option::None { " " } else { painted(colors.changed, none, changed) })
+      + " "
+    let paths = if row.from.length() == 0 {
+      show.spaced(row.path)
+    } else if show.zero {
+      row.path + b"\0" + row.from
+    } else {
+      show.spaced(row.from) + b" -> " + show.spaced(row.path)
+    }
+    out.put(letters.to_bytes() + paths + end)?
+  }
+  let mark = f(text: string) = (painted(colors.untracked, none, text) + " ").to_bytes()
+  let others = for path in all.others.files |rows| |out|
+    out.put(mark("??") + show.spaced(path) + end)?
+  for path in all.others.ignored |others| |out| out.put(mark("!!") + show.spaced(path) + end)?
+}
+
+f short_branch(show: Show): Result<Out, GitError | ProcessError> {
+  let { name, head, other } = show.branch
+  let colors = show.colors
+  let paint = f(color: string, text: string) = painted(color, colors.none, text)
+  let start = paint(colors.header, "## ") + (if name != "" && head is Option::None {
+    paint(colors.header, "No commits yet on ")
+  } else {
+    ""
+  })
+  let own = if name == "" {
+    paint(colors.nobranch, "HEAD (no branch)")
+  } else {
+    paint(colors.local, name)
+  }
+  let rest = match other {
+    Option::None => "",
+    Option::Some(other) => {
+      let part = f(text: string) = paint(colors.header, text)
+      let count = f(color: string, number: i32) = paint(color, "${number}")
+      let after = if other.gone {
+        part(" [") + part("gone") + part("]")
+      } else if other.same || head is Option::None {
+        ""
+      } else if other.ahead < 0 {
+        part(" [") + part("different") + part("]")
+      } else {
+        part(" [")
+          + (if other.ahead > 0 { part("ahead ") + count(colors.local, other.ahead) } else { "" })
+          + (if other.behind > 0 {
+            part(if other.ahead > 0 { ", behind " } else { "behind " })
+              + count(colors.remote, other.behind)
+          } else {
+            ""
+          })
+          + part("]")
+      }
+      paint(colors.header, "...") + paint(colors.remote, other.name) + after
+    },
+  }
+  out::NOTHING.put((start + own + rest).to_bytes() + show.end())?
+}
+
+f two(show: Show, all: Status): Result<Out, GitError | ProcessError> {
+  let end = show.end()
+  let zeros = show.repo.hash.zero().hex()
+  let mode = f(mode: i32) = object::octal(mode).pad_start(6, "0")
+  let start = if show.with_branch { two_branch(show)? } else { out::NOTHING }
+  let start = if show.stashes > 0 {
+    start.put("# stash ${show.stashes}".to_bytes() + end)?
+  } else {
+    start
+  }
+  let rows = for row in all.rows where row.stages.length() == 0 |start| |out| {
+    let dot = f(letter: string) = if letter == " " { "." } else { letter }
+    // Where nothing was changed on the way, both sides are the same.
+    let head = if row.staged is Option::None { row.index } else { row.head }
+    let here = if row.changed is Option::None { row.index.mode } else { row.mode }
+    let modes = [head.mode, row.index.mode, here]
+    let sub = if !modes.contains(object::SUBMODULE) {
+      "N..."
+    } else {
+      "S"
+        + (if row.inside.commit { "C" } else { "." })
+        + (if row.inside.changed { "M" } else { "." })
+        + (if row.inside.untracked { "U" } else { "." })
+    }
+    let line = "${dot(letter(row.staged))}${dot(letter(row.changed))} ${sub} ${(for one in modes { mode(one) }).join(" ")} ${head.id} ${row.index.id} "
+    if row.from.length() == 0 {
+      out.put(("1 " + line).to_bytes() + show.path(row.path) + end)?
+    } else {
+      let score = "R${row.score * 100 / rename::ALL} ".to_bytes()
+      let between = if show.zero { b"\0" } else { b"\t" }
+      out.put(
+        ("2 " + line).to_bytes()
+          + score
+          + show.path(row.path)
+          + between
+          + show.path(row.from)
+          + end,
+      )?
+    }
+  }
+  let clashes = for row in all.rows where row.stages.length() > 0 |rows| |out| {
+    let sides = for stage in 1..=3 {
+      match row.stages.find(f(entry) = entry.stage == stage) {
+        Option::Some(entry) => (mode(entry.mode), entry.id.hex()),
+        Option::None => (mode(0), zeros),
+      }
+    }
+    let modes = (for (mode, _) in sides { mode }).join(" ")
+    let ids = (for (_, id) in sides { id }).join(" ")
+    let is_sub = row.mode == object::SUBMODULE
+    let line =
+      "u ${clash(row)} ${if is_sub { "S..." } else { "N..." }} ${modes} ${mode(row.mode)} ${ids} "
+    out.put(line.to_bytes() + show.path(row.path) + end)?
+  }
+  let others = for path in all.others.files |clashes| |out| out.put(b"? " + show.path(path) + end)?
+  for path in all.others.ignored |others| |out| out.put(b"! " + show.path(path) + end)?
+}
+
+f two_branch(show: Show): Result<Out, GitError | ProcessError> {
+  let { name, head, other } = show.branch
+  let line = f(out: Out, text: string) = out.put("# branch.${text}".to_bytes() + show.end())?
+  let id = match head { Option::Some(head) => head.id.hex(), Option::None => "(initial)" }
+  let own =
+    line(line(out::NOTHING, "oid ${id}")?, "head ${if name == "" { "(detached)" } else { name }}")?
+  match other {
+    Option::None => own,
+    Option::Some(other) => {
+      let named = line(own, "upstream ${other.name}")?
+      if other.gone || head is Option::None {
+        named
+      } else if other.same {
+        line(named, "ab +0 -0")?
+      } else if other.ahead < 0 {
+        line(named, "ab +? -?")?
+      } else {
+        line(named, "ab +${other.ahead} -${other.behind}")?
+      }
+    },
+  }
+}
+
+// What git is in the middle of, as the files it leaves for itself say.
+struct Doing {
+  merge: boolean,
+  pick: string,
+  revert: string,
+  bisect: string,
+  rebase: Option<Rebasing>,
+}
+
+// A rebase that's under way. `done` and `next` are its commands, if it has a list of them.
+struct Rebasing {
+  branch: string, // or "" if it isn't of a branch
+  onto: string,
+  is_listed: boolean,
+  done: [string],
+  next: [string],
+  is_missing: boolean, // whether the list of what's next isn't there
+  has_message: boolean, // whether there's one for the commit it's at, which isn't made yet
+}
+
+f rebasing(repo: Repo): Task<Result<Option<Rebasing>, GitError>> {
+  let read = f(name: string): Task<Result<Option<bytes>, GitError>> =
+    io_if_there(file::read_bytes("${repo.folder}/${name}").await)?
+  let short = f(id: string): Task<Result<string, GitError>> = match Oid::parse(id, repo.hash) {
+    Option::Some(id) => repo.short(id).await?,
+    Option::None => id,
+  }
+  if file::exists(repo.folder + "/rebase-apply").await {
+    fail(GitError::Unsupported {
+      what: "a long status during `git am`, or a rebase with `--apply` (`--short` is)",
+    })?
+  }
+  if !file::exists(repo.folder + "/rebase-merge").await {
+    Option::None
+  } else {
+    let name = f(file: string): Task<Result<string, GitError>> {
+      let text = match read("rebase-merge/" + file).await? {
+        Option::Some(data) => text::trimmed(data).to_text_lossy(),
+        Option::None => "",
+      }
+      match text.strip_prefix("refs/heads/") {
+        Option::Some(branch) => branch,
+        Option::None => if text == "detached HEAD" { "" } else { short(text).await? },
+      }
+    }
+    // (Commits are shown by short ids, whatever's to be done with them.)
+    let commands = f(data: Option<bytes>): Task<Result<[string], GitError>> {
+      let lines = match data { Option::Some(data) => text::lines(data), Option::None => [] }
+      for line in lines where text::trimmed(line).length() > 0 && !line.starts_with(b"#") {
+        let words = line.to_text_lossy().trim().split(" ")
+        if words.length() < 2 || ["exec", "x", "label", "l"].contains(words[0]) {
+          words.join(" ")
+        } else {
+          words.set(1, short(words[1]).await?).join(" ")
+        }
+      }
+    }
+    let todo = read("rebase-merge/git-rebase-todo").await?
+    Option::Some(Rebasing {
+      branch: name("head-name").await?,
+      onto: name("onto").await?,
+      is_listed: file::exists(repo.folder + "/rebase-merge/interactive").await,
+      done: commands(read("rebase-merge/done").await?).await?,
+      next: commands(todo).await?,
+      is_missing: todo is Option::None,
+      has_message: file::exists(repo.folder + "/MERGE_MSG").await,
+    })
+  }
+}
+
+f doing(repo: Repo): Task<Result<Doing, GitError>> {
+  let whole = f(name: string): Task<Result<string, GitError>> =
+    match io_if_there(file::read_bytes(repo.folder + "/" + name).await)? {
+      Option::Some(data) => text::trimmed(data).to_text_lossy(),
+      Option::None => "",
+    }
+  let merge = whole("MERGE_HEAD").await? != ""
+  let rebase = rebasing(repo).await?
+  let short = f(id: string): Task<Result<string, GitError>> = match Oid::parse(id, repo.hash) {
+    Option::Some(id) => repo.short(id).await?,
+    Option::None => "",
+  }
+  // More than one commit at a time has a list of them.
+  let todo = whole("sequencer/todo").await?
+  let pick = whole("CHERRY_PICK_HEAD").await?
+  let revert = whole("REVERT_HEAD").await?
+  let bisect = whole("BISECT_START").await?
+  Doing {
+    merge,
+    rebase,
+    pick: if pick != "" && !merge {
+      short(pick).await?
+    } else if todo.starts_with("pick ") {
+      "-"
+    } else {
+      ""
+    },
+    revert: if revert != "" {
+      short(revert).await?
+    } else if todo.starts_with("revert ") {
+      "-"
+    } else {
+      ""
+    },
+    bisect: if !file::exists(repo.folder + "/BISECT_LOG").await {
+      ""
+    } else if bisect == "" {
+      "-"
+    } else {
+      bisect
+    },
+  }
+}
+
+f long(
+  show: Show,
+  all: Status,
+  no_untracked: boolean,
+  telling: Telling,
+  patch: bytes, // to put before the last line
+): Task<Result<Out, GitError | ProcessError>> {
+  let { name, head, other } = show.branch
+  let hints = telling.hints
+  let is_first = head is Option::None || telling.is_first
+  let colors = show.colors
+  let paint = f(color: string, text: string) = painted(color, colors.none, text)
+  let say = f(out: Out, text: string) = out.put((paint(colors.header, text) + "\n").to_bytes())?
+  let hint = f(out: Out, text: string) = if hints { say(out, "  (${text})")? } else { out }
+  // (The message for a commit has these, too.)
+  let has_hints = show.repo.config.is_on("advice.statushints", true)
+  let help = f(out: Out, text: string) = if has_hints { say(out, "  (${text})")? } else { out }
+
+  let doing = doing(show.repo).await?
+  let on = match (name, head, doing.rebase) {
+    ("", Option::Some(_), Option::Some(rebase)) => {
+      let how = if rebase.is_listed { "interactive rebase" } else { "rebase" }
+      paint(colors.nobranch, "${how} in progress; onto ") + paint(colors.branch, rebase.onto)
+    },
+    ("", Option::Some(head), _) => {
+      let was = head::was_at(show.repo, head.id).await?
+      if was.name == "" {
+        paint(colors.nobranch, "Not currently on any branch.")
+      } else {
+        paint(colors.nobranch, if was.still { "HEAD detached at " } else { "HEAD detached from " })
+          + paint(colors.branch, was.name)
+      }
+    },
+    _ => paint(colors.header, "On branch ") + paint(colors.branch, name),
+  }
+  let start = telling.out.put((paint(colors.header, "") + on + "\n").to_bytes())?
+  let start = match (other, is_first) {
+    (Option::Some(other), false) =>
+      tracking::say(start, say, help, other, telling.for_commit)?.line("")?,
+    _ => start,
+  }
+
+  let clashes = for row in all.rows where row.stages.length() > 0 { row }
+  let start = in_progress(start, say, hint, doing, clashes.length() > 0)?
+  let start = if is_first {
+    let what = if telling.for_commit { "Initial commit" } else { "No commits yet" }
+    say(say(say(start, "")?, what)?, "")?
+  } else {
+    start
+  }
+
+  // (In the middle of a merge, it doesn't say how to take changes back.)
+  let is_plain = !doing.merge && (doing.pick == "" || doing.pick == "-")
+  let back = f(out: Out) = if !is_plain {
+    out
+  } else if is_first {
+    hint(out, "use \"git rm --cached <file>...\" to unstage")?
+  } else {
+    let from = if telling.before == "HEAD" { "" } else { "--source=${telling.before} " }
+    hint(out, "use \"git restore ${from}--staged <file>...\" to unstage")?
+  }
+  let staged = for row in all.rows where row.stages.length() == 0 && row.staged is Option::Some {
+    row
+  }
+  let start = if staged.length() == 0 {
+    start
+  } else {
+    let head = back(say(start, "Changes to be committed:")?)?
+    let rows = for row in staged |head| |out|
+      out.put(changed_line(show, colors.staged, row, row.staged, ""))?
+    say(rows, "")?
+  }
+
+  let start = if clashes.length() == 0 {
+    start
+  } else {
+    let head = back(say(start, "Unmerged paths:")?)?
+    let kinds = for row in clashes { clash(row) }
+    let how = if !kinds.contains("DD") {
+      if kinds.contains("UD") || kinds.contains("DU") {
+        "use \"git add/rm <file>...\" as appropriate to mark resolution"
+      } else {
+        "use \"git add <file>...\" to mark resolution"
+      }
+    } else if kinds.all(f(kind) = kind == "DD") {
+      "use \"git rm <file>...\" to mark resolution"
+    } else {
+      "use \"git add/rm <file>...\" as appropriate to mark resolution"
+    }
+    let rows = for row in clashes |hint(head, how)?| |out| {
+      let what = match clash(row) {
+        "DD" => "both deleted:",
+        "AU" => "added by us:",
+        "UD" => "deleted by them:",
+        "UA" => "added by them:",
+        "DU" => "deleted by us:",
+        "AA" => "both added:",
+        _ => "both modified:",
+      }
+      out.put(
+        line_of(colors, colors.clash, what.pad_end(17, " ").to_bytes() + show.path(row.path)),
+      )?
+    }
+    say(rows, "")?
+  }
+
+  let changed = for row in all.rows where row.stages.length() == 0 && row.changed is Option::Some {
+    row
+  }
+  let start = if changed.length() == 0 {
+    start
+  } else {
+    let is_gone = changed.any(f(row) = row.changed == Option::Some(Change::Deleted))
+    let head = say(start, "Changes not staged for commit:")?
+    let head = hint(
+      head,
+      "use \"git add${if is_gone { "/rm" } else { "" }} <file>...\" to update what will be committed",
+    )?
+    let head = hint(head, "use \"git restore <file>...\" to discard changes in working directory")?
+    let head = if changed.any(f(row) = row.inside.changed || row.inside.untracked) {
+      hint(head, "commit or discard the untracked or modified content in submodules")?
+    } else {
+      head
+    }
+    let rows = for row in changed |head| |out| {
+      let inside = [
+        if row.inside.commit { "new commits" } else { "" },
+        if row.inside.changed { "modified content" } else { "" },
+        if row.inside.untracked { "untracked content" } else { "" },
+      ]
+      let extra = (for one in inside where one != "" { one }).join(", ")
+      out.put(changed_line(show, colors.changed, row, row.changed, if extra == "" {
+        ""
+      } else {
+        " (${extra})"
+      }))?
+    }
+    say(rows, "")?
+  }
+
+  let list = f(out: Out, title: string, how: string, paths: [bytes]) = if paths.length() == 0 {
+    out
+  } else {
+    let head =
+      hint(say(out, title)?, "use \"git ${how} <file>...\" to include in what will be committed")?
+    let rows = for path in paths |head| |out|
+      out.put(line_of(colors, colors.untracked, show.path(path)))?
+    rows.line("")?
+  }
+  let is_dirty = changed.length() + clashes.length() > 0
+  let others = all.others.files.length()
+  // A merge can be committed even if nothing's different. (Before the first commit, git takes a conflict for
+  // something that can be, too.)
+  let is_ready =
+    staged.length() > 0 || doing.merge && clashes.length() == 0 || is_first && clashes.length() > 0
+  let done = if no_untracked {
+    if !is_ready {
+      start
+    } else {
+      start.line(
+        "Untracked files not listed"
+          + (if hints { " (use -u option to show untracked files)" } else { "" }),
+      )?
+    }
+  } else {
+    list(
+      list(start, "Untracked files:", "add", all.others.files)?,
+      "Ignored files:",
+      "add -f",
+      all.others.ignored,
+    )?
+  }
+  let done = done.put(patch)?
+  let end = if is_ready || !telling.is_last && telling.before == "HEAD" {
+    done
+  } else if telling.before != "HEAD" {
+    say(done, "No changes")?
+  } else if is_dirty {
+    done.line(
+      "no changes added to commit"
+        + (if hints { " (use \"git add\" and/or \"git commit -a\")" } else { "" }),
+    )?
+  } else if others > 0 {
+    done.line(
+      "nothing added to commit but untracked files present"
+        + (if hints { " (use \"git add\" to track)" } else { "" }),
+    )?
+  } else if is_first {
+    done.line(
+      "nothing to commit"
+        + (if hints { " (create/copy files and use \"git add\" to track)" } else { "" }),
+    )?
+  } else if no_untracked {
+    done.line("nothing to commit" + (if hints { " (use -u to show untracked files)" } else { "" }))?
+  } else {
+    done.line("nothing to commit, working tree clean")?
+  }
+  if show.stashes > 0 {
+    end.line("Your stash currently has ${show.stashes} ${if show.stashes == 1 { "entry" } else { "entries" }}")?
+  } else {
+    end
+  }
+}
+
+f line_of(colors: Colors, color: string, text: bytes): bytes =
+  (painted(colors.header, colors.none, "	") + color).to_bytes() + text + (if color == "" { b"
+" } else { colors.none.to_bytes() + b"
+" })
+
+f changed_line(show: Show, color: string, row: Row, change: Option<Change>, extra: string): bytes {
+  let what = match letter(change) {
+    "A" => "new file:",
+    "D" => "deleted:",
+    "R" => "renamed:",
+    "T" => "typechange:",
+    _ => "modified:",
+  }
+  let is_moved = change == Option::Some(Change::Moved)
+  let paths = (if is_moved { show.path(row.from) + b" -> " } else { b"" }) + show.path(row.path)
+  let own = line_of(show.colors, color, what.pad_end(12, " ").to_bytes() + paths)
+  own.slice(0, own.length() - 1)
+    + (if extra == "" {
+      b""
+    } else {
+      painted(show.colors.header, show.colors.none, extra).to_bytes()
+    })
+    + b"\n"
+}
+
+let SHOWN = 2i32
+
+// The last commands of a rebase that were done, and the next ones.
+f commands_of(
+  out: Out,
+  say: f(Out, string): Result<Out, ProcessError>,
+  hint: f(Out, string): Result<Out, ProcessError>,
+  rebase: Rebasing,
+): Result<Out, ProcessError> = if !rebase.is_listed {
+  out
+} else {
+  let { done, next } = rebase
+  let several = f(count: i32, one: string, more: string) = if count == 1 { one } else { more }
+  let list = f(out: Out, all: [string]) = for one in all |out| |out| say(out, "   " + one)?
+  let out = if rebase.is_missing { say(out, "git-rebase-todo is missing.")? } else { out }
+  let count = done.length()
+  let out = if count == 0 {
+    say(out, "No commands done.")?
+  } else {
+    let head = say(
+      out,
+      "Last ${several(count, "command", "commands")} done (${count} ${several(count, "command", "commands")} done):",
+    )?
+    let own = list(head, done.slice(if count > SHOWN { count - SHOWN } else { 0 }))?
+    if count > SHOWN { hint(own, "see more in file .git/rebase-merge/done")? } else { own }
+  }
+  let left = next.length()
+  if left == 0 {
+    say(out, "No commands remaining.")?
+  } else {
+    let head = say(
+      out,
+      "Next ${several(left, "command", "commands")} to do (${left} remaining ${several(left, "command", "commands")}):",
+    )?
+    hint(
+      list(head, next.slice(0, if left > SHOWN { SHOWN } else { left }))?,
+      "use \"git rebase --edit-todo\" to view and edit",
+    )?
+  }
+}
+
+f in_rebase(
+  out: Out,
+  say: f(Out, string): Result<Out, ProcessError>,
+  hint: f(Out, string): Result<Out, ProcessError>,
+  rebase: Rebasing,
+  has_clashes: boolean,
+): Result<Out, ProcessError> {
+  let out = commands_of(out, say, hint, rebase)?
+  let { branch, onto } = rebase
+  let what = if branch == "" { "." } else { " branch '${branch}' on '${onto}'." }
+  let done = if has_clashes {
+    let head = hint(
+      say(out, "You are currently rebasing${what}")?,
+      "fix conflicts and then run \"git rebase --continue\"",
+    )?
+    hint(
+      hint(head, "use \"git rebase --skip\" to skip this patch")?,
+      "use \"git rebase --abort\" to check out the original branch",
+    )?
+  } else if rebase.has_message || !rebase.is_listed {
+    hint(
+      say(out, "You are currently rebasing${what}")?,
+      "all conflicts fixed: run \"git rebase --continue\"",
+    )?
+  } else {
+    let head = say(out, if branch == "" {
+      "You are currently editing a commit during a rebase."
+    } else {
+      "You are currently editing a commit while rebasing${what}"
+    })?
+    hint(
+      hint(head, "use \"git commit --amend\" to amend the current commit")?,
+      "use \"git rebase --continue\" once you are satisfied with your changes",
+    )?
+  }
+  say(done, "")?
+}
+
+f in_progress(
+  out: Out,
+  say: f(Out, string): Result<Out, ProcessError>,
+  hint: f(Out, string): Result<Out, ProcessError>,
+  doing: Doing,
+  has_clashes: boolean,
+): Result<Out, ProcessError> {
+  let picked = f(out: Out, id: string, command: string, name: string) {
+    let head = say(out, if id == "-" {
+      "${name} currently in progress."
+    } else {
+      "You are currently ${if command == "revert" { "reverting" } else { "cherry-picking" }} commit ${id}."
+    })?
+    let next = if has_clashes {
+      "fix conflicts and run \"git ${command} --continue\""
+    } else if id == "-" {
+      "run \"git ${command} --continue\" to continue"
+    } else {
+      "all conflicts fixed: run \"git ${command} --continue\""
+    }
+    let head = hint(hint(head, next)?, "use \"git ${command} --skip\" to skip this patch")?
+    say(hint(head, "use \"git ${command} --abort\" to cancel the ${command} operation")?, "")?
+  }
+  let out = match (doing.merge, doing.rebase) {
+    (true, Option::Some(rebase)) => say(commands_of(out, say, hint, rebase)?, "")?,
+    _ => out,
+  }
+  let first = if doing.merge && has_clashes {
+    let head = hint(say(out, "You have unmerged paths.")?, "fix conflicts and run \"git commit\"")?
+    say(hint(head, "use \"git merge --abort\" to abort the merge")?, "")?
+  } else if doing.merge {
+    let head = say(out, "All conflicts fixed but you are still merging.")?
+    say(hint(head, "use \"git commit\" to conclude merge")?, "")?
+  } else {
+    match doing.rebase {
+      Option::Some(rebase) => in_rebase(out, say, hint, rebase, has_clashes)?,
+      Option::None =>
+        if doing.pick != "" { picked(out, doing.pick, "cherry-pick", "Cherry-pick")? }
+        else if doing.revert != "" { picked(out, doing.revert, "revert", "Revert")? }
+        else { out },
+    }
+  }
+  if doing.bisect == "" {
+    first
+  } else {
+    let head = say(first, if doing.bisect == "-" {
+      "You are currently bisecting."
+    } else {
+      "You are currently bisecting, started from branch '${doing.bisect}'."
+    })?
+    say(hint(head, "use \"git bisect reset\" to get back to the original branch")?, "")?
+  }
+}
+
+use git::fixture
+use git::fixture::{ Fixture }
+use git::oid::{ Hash }
+
+test "shows what git does" {
+  for hash in [Hash::Sha1, Hash::Sha256] {
+    with let made = fixture::messy(hash).await? {
+      let compare = f(made: Fixture, settings: [string], args: [string]) {
+        let start = Setup {
+          repository: made.path + "/.git",
+          work_tree: made.path,
+          only_needed: true,
+        }
+        let setup = for one in settings |start| |setup| setup.with_setting(one)
+        let flags = (for one in settings { ["-c", one] }).flatten()
+        let its = made.git(flags + ["--no-optional-locks", "status"] + args).await?
+        let ours = shown(setup, args).await?.held.to_text_lossy()
+        assert(ours == its, (settings + args).join(" "))
+      }
+      let all = [
+        [],
+        ["-s"],
+        ["-sb"],
+        ["--porcelain", "-z"],
+        ["--porcelain=v2"],
+        ["--porcelain=v2", "-b", "-z"],
+        ["-uall"],
+        ["-uno"],
+        ["--ignored"],
+        ["-s", "--ignored=matching"],
+        ["--porcelain=v2", "--no-renames"],
+        ["--porcelain=v2", "-M95%"],
+        ["-s", "src"],
+        ["-s", "--", ":!src", "*w"],
+        ["--show-stash"],
+      ]
+      for args in all { compare(made, [], args).await? }
+      for settings in [
+        ["color.status=always"],
+        ["color.status=always", "color.status.changed=bold blue", "color.status.header=yellow"],
+        ["advice.statusHints=false"],
+        ["status.short=true", "status.branch=true"],
+        ["core.quotepath=false"],
+        ["status.showUntrackedFiles=all"],
+        ["status.renames=false"],
+        ["core.fileMode=false"],
+      ] {
+        compare(made, settings, []).await?
+      }
+
+      // In the middle of a merge that has conflicts, following another branch.
+      made.git(["add", "--all"]).await?
+      made.git(["commit", "-q", "-m", "Ours"]).await?
+      made.git(["checkout", "-q", "-b", "other", "HEAD~"]).await?
+      made.commit("Theirs", "changed", "theirs\n").await?
+      made.git(["rm", "-q", "same"]).await?
+      made.git(["commit", "-q", "-m", "Theirs too"]).await?
+      made.git(["checkout", "-q", "main"]).await?
+      made.commit("Ours too", "same", "ours\n").await?
+      made.git(["branch", "-q", "--set-upstream-to=other"]).await?
+      let merge = made.git(["merge", "-q", "other"]).await
+      assert(merge is Result::Err)
+      for args in all { compare(made, [], args).await? }
+      made.git(["add", "--all"]).await?
+      compare(made, [], []).await?
+      made.git(["commit", "-q", "-m", "Merged"]).await?
+      for args in [[], ["-sb"], ["--porcelain=v2", "-b"], ["-sb", "--no-ahead-behind"]] {
+        compare(made, [], args).await?
+      }
+      made.git(["checkout", "-q", "--detach", "HEAD~"]).await?
+      for args in [[], ["-sb"], ["--porcelain=v2", "-b"]] { compare(made, [], args).await? }
+    }
+  }
+}
+
+use time
+
+test "a program that changes the index has it to itself" {
+  with let made = fixture::messy(Hash::Sha1).await? {
+    let setup = Setup { repository: made.path + "/.git", work_tree: made.path }
+    let index = made.path + "/.git/index"
+    let before = file::read_bytes(index).await?
+    file::write(index + ".lock", "").await?
+    assert(shown(setup, ["-s"]).await?.held.length() > 0)
+    assert(file::read_bytes(index).await? == before && file::exists(index + ".lock").await)
+    file::remove(index + ".lock").await?
+    // Otherwise it's written with what files are like now, unless a second is about to end: see
+    // `worktree::is_ending`. It isn't for long.
+    let is_written = for _ in 0..5 |false| |is_written| if is_written {
+      true
+    } else {
+      assert(shown(setup, ["-s"]).await?.held.length() > 0)
+      let is_other = file::read_bytes(index).await? != before
+      if !is_other { time::sleep(210).await }
+      is_other
+    }
+    assert(is_written && !file::exists(index + ".lock").await)
+    made.git(["fsck", "--strict"]).await?
+  }
+}
+
+test "the first commit is made again from nothing" {
+  with let made = fixture::empty(Hash::Sha1).await? {
+    made.commit("One", "a", "1\n").await?
+    let setup = Setup { repository: made.path + "/.git", work_tree: made.path }
+    for args in [["-v"], ["-v", "-v"]] {
+      let telling = Telling { for_commit: true, before: "HEAD^1", is_first: true, out: out::KEPT }
+      let ours = shown(setup, args, telling).await?.held.to_text_lossy()
+      let theirs = made.git(["commit", "--amend", "--dry-run"] + args).await?
+      assert(ours == theirs, "${ours}\n---\n${theirs}")
+    }
+  }
+}

@@ -1,0 +1,151 @@
+// Putting objects together in packs, and taking away what's there twice. What nothing leads to any more only goes if
+// that's asked for.
+use error::{ GitError }
+use fs
+use objects::{ Listed }
+use oid::{ Oid }
+use repository
+use repository::{ Repo }
+use server_info
+use store
+use store::{ Store }
+use store::loose
+use store::pack
+use store::pack::{ Pack }
+use store::packs
+use store::packs::{ Own }
+use store::write_pack
+use store::write_pack::{ Search }
+use uses
+
+// What happens to objects that nothing leads to, and that were in a pack that goes. Those as old as the time given, in
+// seconds, or older, go in any case.
+pub enum Lost {
+  Gone,
+  Alone(i64), // They're put in files of their own.
+  Together(i64), // They're put in a pack of their own, with those in files, which says how old each is.
+  Kept, // They're in the new pack, as if something led to them.
+}
+
+pub struct Order {
+  // Whether everything goes in one pack, and not only what's in files of its own.
+  whole: boolean,
+  // Whether the packs and files are to go that aren't needed any more.
+  removes: boolean,
+  lost: Lost = Lost::Gone,
+  // Whether to leave out what another repository has that this one borrows from.
+  local: boolean = false,
+  search: Search = write_pack::USUAL,
+  // The names of packs that stay as they are, as if they had a file `.keep`.
+  kept: [string] = [],
+  // Whether what's in packs that stay is to be in the new one, too.
+  repeats: boolean = false,
+  // Whether to tell servers that only hand out files what there is.
+  informs: boolean = true,
+}
+
+pub enum News { Counted(i32), Written { count: i32, of: i32 } }
+
+struct Elsewhere { packs: [Pack], others: [Store] }
+
+impl Elsewhere {
+  f has(self, id: Oid): Task<Result<boolean, GitError>> {
+    let is_packed = for pack in self.packs |false| |is_there|
+      is_there || pack.find(id).await? is Option::Some
+    for store in self.others |is_packed| |is_there| is_there || store.has(id).await?
+  }
+}
+
+// Gives the name of the new pack. There's none if there was nothing to put in one.
+pub f run(repo: Repo, order: Order, tell: f(News)): Task<Result<Option<string>, GitError>> {
+  let { store } = repo
+  let before = for one in packs::here(store).await? {
+    Own { ...one, stays: one.stays || order.kept.contains(one.name) }
+  }
+  let used = uses::all(repo, uses::roots(repo).await?).await?
+  tell(News::Counted(used.length()))
+  let none: Map<Oid, boolean> = [:]
+  let known = for one in used |none| |all| all.set(one.id, true)
+  // Where objects are that aren't to be in the new pack.
+  let staying = for one in before where !order.whole || one.stays && !order.repeats {
+    pack::open(one.path, repo.hash).await?
+  }
+  let elsewhere = Elsewhere {
+    packs: staying,
+    others: match store.borrowed() {
+      Option::Some(others) => if order.local { [others] } else { [] },
+      Option::None => [],
+    },
+  }
+  let lost = match order.lost {
+    Lost::Gone => [:],
+    _ => uses::ages(store, known).await?,
+  }
+  let rest = if order.lost is Lost::Kept { lost.keys() } else { [] }
+  let wanted = used + for id in rest { Listed { id, path: b"" } }
+  let listed = for one in wanted where !elsewhere.has(one.id).await? { one }
+  let made = write(store, listed, order.search, Option::None, tell).await?
+  let aside = match order.lost {
+    Lost::Together(since) => {
+      let recent = newer(lost, since)
+      // (What those lead to stays with them, however old it is.)
+      let near = uses::nearby(store, recent, known).await?
+      let ids = for { key } in near where lost.has(key) && !elsewhere.has(key).await? { key }
+      let listed = for id in ids.sort_by(f(id) = id.raw) { Listed { id, path: b"" } }
+      // (An old one that's only there for a newer one is as old as it can be without going.)
+      let ages = for id in ids |lost| |all| if all.get_or(id, 0i64) < since {
+        all.set(id, since)
+      } else {
+        all
+      }
+      write(store, listed, order.search, Option::Some(ages), tell).await?
+    },
+    _ => Option::None,
+  }
+  if order.removes {
+    match order.lost {
+      Lost::Alone(since) => {
+        let folder = store.folders[0]
+        fs::each(newer(lost, since), f(id: Oid): Task<Result<boolean, GitError>> = if loose::has(
+          folder,
+          id,
+        ).await
+          || elsewhere.has(id).await? {
+          false
+        } else {
+          let object = store.read(id).await?
+          loose::write(folder, id, object.kind, object.data).await?
+        }).await?
+      },
+      _ => {},
+    }
+    if order.whole {
+      let new = for one in [made, aside] { match one { Option::Some(name) => name, _ => "" } }
+      let gone = for one in before where !one.stays && !new.contains(one.name) { one.name }
+      packs::remove(store, gone).await?
+    }
+    packs::without_doubles(store.again(), false).await?
+    if order.whole && (order.lost is Lost::Gone) {
+      repository::trim_shallow(Repo { ...repo, store: store.again() }).await?
+    }
+  }
+  if order.informs { server_info::write(repo).await? }
+  made
+}
+
+f newer(ages: Map<Oid, i64>, since: i64): [Oid] =
+  for { key, value } in ages where value > since { key }
+
+f write(
+  store: Store,
+  objects: [Listed],
+  search: Search,
+  ages: Option<Map<Oid, i64>>,
+  tell: f(News),
+): Task<Result<Option<string>, GitError>> {
+  let of = objects.length()
+  packs::write(store, objects, search, ages, f(count: i32): boolean {
+    tell(News::Written { count, of })
+    true
+  }).await?
+}

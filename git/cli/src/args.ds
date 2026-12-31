@@ -1,0 +1,97 @@
+// Reading arguments as git does, where `flags` alone doesn't.
+use flags::{ Flags, Parsed }
+
+// What stops a command: one of these is a mistake in how it was called.
+pub struct Usage { why: string }
+impl Error for Usage { f message(self) = self.why }
+
+// `-3` is `--max-count=3`. Those that stand for revisions, such as `--all`, go among them, as it
+// matters what comes before what. (With a `\0` before, as no argument can have one.)
+pub f prepared(args: [string]): [string] {
+  let all: [string] = []
+  (for arg in args |{ all, done: false }| |s| {
+    let is_count =
+      arg.length() > 1
+        && arg.starts_with("-")
+        && arg.slice(1).chars().all(f(c) = c >= "0" && c <= "9")
+    if s.done || arg == "--" { { all: s.all.push(arg), done: true } }
+    else if is_count { { ...s, all: s.all.push("--max-count=" + arg.slice(1)) } }
+    else if stands_for_revisions(arg) { { ...s, all: s.all.push("\0" + arg) } }
+    else { { ...s, all: s.all.push(arg) } }
+  }).all
+}
+
+pub f stands_for_revisions(arg: string): boolean =
+  ["--all", "--branches", "--tags", "--remotes", "--not"].contains(arg)
+    || [
+      "--branches=",
+      "--tags=",
+      "--remotes=",
+      "--glob=",
+      "--exclude=",
+    ].any(f(start) = arg.starts_with(start))
+
+// How much to say: -1 is for `-q`, 1 for `-v` and 0 for what's usual. The last of the two counts.
+pub f loudness(given: Parsed, args: [string]): i32 {
+  let last = for arg in args.take_while(f(arg) = arg != "--") |0i32| |last| match arg {
+    "-q" | "--quiet" => -1,
+    "-v" | "--verbose" => 1,
+    _ => last,
+  }
+  if last != 0 {
+    last
+  } else if given.on("quiet") {
+    -1
+  } else if given.on("verbose") {
+    1
+  } else {
+    0
+  }
+}
+
+// Those that take what's after them: it isn't made of other flags.
+let TAKE_MORE = ["X", "s", "S", "m", "F", "C", "c", "u", "b", "B"]
+
+// Whether the flag `short` is among those of `arg`, as `-n` is in `-qn`, and not in `-Xno-renames`.
+pub f has_short(arg: string, short: string): boolean {
+  let letters =
+    arg.slice(1).split("").take_while(f(letter) = letter == short || !TAKE_MORE.contains(letter))
+  arg.starts_with("-") && !arg.starts_with("--") && letters.contains(short)
+}
+
+// Whether of two switches that say the opposite, `--<name>` comes later than `--<other>` or `-<short>`, or is the only one.
+pub f is_last(args: [string], name: string, other: string, short: string = "\0"): boolean {
+  let flags = args.take_while(f(arg) = arg != "--")
+  for arg in flags |false| |is_it| if arg == "--${name}" {
+    true
+  } else if arg == "--${other}" || arg.starts_with("--${other}=") || has_short(arg, short) {
+    false
+  } else {
+    is_it
+  }
+}
+
+test "the last of -q and -v counts" {
+  let flags = Flags::new("x", "").switch("quiet", "q", "").switch("verbose", "v", "")
+  let loudness = f(args: [string]): i32 =
+    match flags.parse(args) { Result::Ok(given) => loudness(given, args), Result::Err(_) => 9 }
+  assert(loudness([]) == 0 && loudness(["-q", "-v"]) == 1 && loudness(["-v", "--quiet"]) == -1)
+}
+
+test "the last of two opposites counts" {
+  let is_last = f(args: [string]) = is_last(args, "stat", "no-stat", short="n")
+  assert(
+    is_last(["-n", "--stat"])
+      && is_last(["--stat", "-Xno-renames"])
+      && is_last(["--stat", "--", "-n"]),
+  )
+  assert(!is_last(["--stat", "-qn"]) && !is_last(["--stat", "--no-stat"]) && !is_last([]))
+}
+
+test "takes a count, and puts what stands for revisions among them" {
+  assert(
+    prepared(["-3", "main", "--not", "--all", "-x", "--", "-4", "--all"])
+      == ["--max-count=3", "main", "\0--not", "\0--all", "-x", "--", "-4", "--all"],
+  )
+  assert(prepared(["-", "-n", "3", "--tags=v*"]) == ["-", "-n", "3", "\0--tags=v*"])
+}

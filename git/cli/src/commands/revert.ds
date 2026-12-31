@@ -1,0 +1,64 @@
+use flags::{ FlagError, Flags }
+use git::error::{ GitError }
+use git::pick::{ Action }
+use root::src::args::{ Usage }
+use root::src::commands::cherry_pick
+use root::src::setup::{ Setup }
+
+pub f flags(): Flags =
+  cherry_pick::with_flags(Flags::new("dgit revert", "Undoes what commits did, in new ones."))
+    .switch(
+      "reference",
+      "",
+      "Name the commit as others would, and leave the title for you to write",
+    )
+    .switch("no-reference", "", "Don't")
+
+pub f run(
+  setup: Setup,
+  args: [string],
+): Task<Result<i32, GitError | FlagError | ProcessError | Usage>> =
+  cherry_pick::run_as(Action::Revert, setup, flags(), args).await?
+
+use git::fixture
+use git::oid::{ Hash }
+use root::src::compared
+
+test "takes commits back as git does" {
+  for hash in [Hash::Sha1, Hash::Sha256] {
+    let steps = [
+      "!config core.editor true",
+      "revert HEAD",
+      "revert --no-edit HEAD",
+      "revert HEAD HEAD~1",
+      "revert --abort",
+      "!checkout -q right",
+      "revert HEAD~2..",
+      "revert -n right~1",
+      "!reset -q --hard",
+      "!checkout -q left",
+      "revert right~1",
+      "revert --continue",
+      "revert --skip",
+      "revert left~2 left~1",
+      "revert --quit",
+      "!reset -q --hard",
+      "!checkout -q cross/one",
+      "revert HEAD~1",
+      "revert -m 1 HEAD~1",
+      "revert -m 2 -s cross/one~1",
+      "!reset -q --hard",
+      "revert --reference --no-edit one",
+      "revert none",
+      "revert --continue",
+    ]
+    with let ours = fixture::parted(hash).await? {
+      with let theirs = fixture::parted(hash).await? {
+        let setup = compared::as_git(ours)
+        let run = f(args: [string]): Task<Result<(i32, Option<string>), Error>> =
+          (run(setup, args.slice(1)).await?, Option::None)
+        compared::played(ours, theirs, steps, run).await?
+      }
+    }
+  }
+}

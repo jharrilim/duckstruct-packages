@@ -1,0 +1,24 @@
+use flags::{ FlagError, Flags }
+use git::error::{ GitError }
+use git::gc
+use os
+use root::src::args::{ Usage }
+use root::src::setup::{ Setup }
+
+pub f flags(): Flags = Flags::new("dgit pack-refs", "Puts refs together in one file.")
+  .switch("all", "", "All of them, and not only tags")
+  .switch("prune", "", "Take away the files that they had (this is usual)")
+  .switch("no-prune", "", "Leave those as they are")
+
+pub f run(
+  setup: Setup,
+  args: [string],
+): Task<Result<i32, GitError | FlagError | ProcessError | Usage>> {
+  let given = flags().parse(args)?
+  if given.rest().length() > 0 { Result::Err(Usage { why: "it takes no names" })? }
+  let repo = setup.open().await?
+  for name in gc::pack_refs(repo, given.on("all"), given.on("no-prune")).await? {
+    os::eprint("error: ${name} does not point to a valid object!")
+  }
+  0
+}

@@ -1,0 +1,958 @@
+// Checking out: making the index and the working tree those of another commit. What's been changed since the
+// last one stays, if the two commits have the same there. If anything else would be lost, nothing is done, unless
+// that's what was asked for.
+use attributes
+use convert
+use convert::{ Change }
+use diff
+use error::{ GitError, damaged, fail, io, io_if_there }
+use file
+use file::{ FileKind, Info, OpenMode }
+use fs
+use head
+use head::{ Head, Spot }
+use index
+use index::{ Entry, Index, Known }
+use names
+use object
+use object::{ Kind }
+use oid::{ Oid }
+use pathspec
+use pathspec::{ Item, Pathspec }
+use pattern
+use repository
+use repository::{ Repo }
+use status
+use tree
+use untracked
+use untracked::{ Ignored }
+use worktree
+use worktree::{ Current }
+
+// The paths in the way of it, by why they are.
+pub struct Refused {
+  conflicts: [bytes],
+  staged: [bytes], // changed in the index, where the two commits differ
+  changed: [bytes], // the same, but in the working tree
+  folders: [bytes], // where a file has to be, but what's in them isn't in the index
+  here: [bytes], // a folder that we're in, and that has to go
+  written: [bytes], // not in the index, and would be written over
+  removed: [bytes], // not in the index, and in neither the other commit
+}
+
+pub let NOTHING = Refused {
+  conflicts: [],
+  staged: [],
+  changed: [],
+  folders: [],
+  here: [],
+  written: [],
+  removed: [],
+}
+
+// Something that's been changed, and still is: `A`, `D`, `M` or `T`.
+pub struct Local { letter: string, path: bytes }
+
+pub struct Outcome {
+  refused: Refused, // `NOTHING`, or else nothing was done
+  changes: [Local], // if that was asked for
+  left: [Left],
+}
+
+// A folder where the last commit had a submodule, or else a file, that's still there: it has something in it.
+pub struct Left { path: bytes, was_submodule: boolean }
+
+// What may be lost of what's been changed: nothing, only what's in the index, or everything.
+pub enum Loss { None, Staged, All }
+
+f distinct(paths: [bytes]): [bytes] = paths.distinct().sort()
+
+// What has to be done: `writes` are the files to be there, in place of what is, and `removals` those to go.
+pub struct Plan {
+  kept: [Entry],
+  writes: [Entry],
+  removals: [bytes],
+  staged: [bytes], // those that can't be decided on
+  gone: [bytes], // those that only the old commit has. There should be none in the working tree
+}
+
+impl Plan {
+  // The paths where something is to be written or removed.
+  f touched(self): [bytes] = (for entry in self.writes { entry.path }) + self.removals
+}
+
+// The tree to go to, next to an index: `own` is what it has that the index hasn't, and `other` the other way round.
+struct Goal { own: Index, other: Index, known: Map<bytes, Known> }
+
+impl Goal {
+  // What the tree has where the index has `entry`.
+  f get(self, entry: Entry): Option<Entry> = match self.own.get(entry.path) {
+    Option::Some(to) => Option::Some(to),
+    Option::None => if self.other.stages(entry.path).length() > 0 {
+      Option::None
+    } else {
+      Option::Some(entry)
+    },
+  }
+}
+
+// Has HEAD, the index and the working tree go from `from`, where HEAD is, to `to`, and puts an end to a merge or
+// a pick that was under way: that's in `ended`, but for a merge. With `alone`, HEAD is on the commit, even if
+// `to` is a branch. `HEAD` as the name of `to` is where we are.
+pub f go(
+  repo: Repo,
+  top: string,
+  from: Head,
+  to: Spot,
+  alone: boolean = false,
+  forced: boolean = false,
+): Task<Result<(Outcome, [string]), GitError>> {
+  let note = head::note(repo, from, to)?
+  let old = match from.commit {
+    Option::Some(id) => Option::Some(tree_of(repo, id).await?),
+    Option::None => Option::None,
+  }
+  let loses = if forced { Loss::All } else { Loss::None }
+  let done = switch(repo, top, old, tree_of(repo, to.commit).await?, loses).await?
+  if done.refused != NOTHING {
+    (done, [])
+  } else {
+    if alone || to.name != "HEAD" { head::move(repo, to, note, alone=alone).await? }
+    (done, head::end(repo).await?)
+  }
+}
+
+pub f tree_of(repo: Repo, commit: Oid): Task<Result<Oid, GitError>> =
+  repo.store.links(commit).await?.tree
+
+impl Refused {
+  // Everything that's in the way, once.
+  f paths(self): [bytes] = distinct(
+    self.conflicts
+      + self.staged
+      + self.changed
+      + self.folders
+      + self.here
+      + self.written
+      + self.removed,
+  )
+}
+
+// Goes from the tree `from`, or none, to `to`.
+pub f switch(
+  repo: Repo,
+  top: string,
+  from: Option<Oid>,
+  to: Oid,
+  loses: Loss = Loss::None,
+  tells: boolean = false,
+): Task<Result<Outcome, GitError>> = worktree::change(
+  repo,
+  top,
+  f(index: Index) = step(repo, top, index, from, to, loses, tells=tells),
+).await?
+
+// The same for `index`, and what that is to be then, for one who has it to themselves. With `Loss::Staged` or
+// `Loss::All`, it doesn't matter what `from` was. Even if everything may be lost, no repository inside is, nor the folder
+// we're in. Only with `tells` is it said what's been changed next to `to`, as every file has to be looked at for that.
+pub f step(
+  repo: Repo,
+  top: string,
+  index: Index,
+  from: Option<Oid>,
+  to: Oid,
+  loses: Loss,
+  tells: boolean = false,
+): Task<Result<(Index, Outcome), GitError>> {
+  if repo.config.is_on("core.sparsecheckout", false) {
+    fail(GitError::Unsupported { what: "checking out only some files (`core.sparseCheckout`)" })?
+  }
+  let conflicts = index.conflicts()
+  if conflicts.length() > 0 && loses is Loss::None {
+    (index, refused(Refused { ...NOTHING, conflicts }))
+  } else {
+    let whole = without_conflicts(index)
+    // (What's really there counts, even if we've been told to take it for unchanged.)
+    let current = if tells || !(loses is Loss::None) {
+      let entries = for entry in whole.entries {
+        Entry { ...entry, assumed: false, skipped: false }
+      }
+      worktree::compare(repo, top, whole, entries).await?
+    } else {
+      []
+    }
+    let is_all = current.length() == whole.entries.length()
+    let fresh = if is_all { worktree::refreshed(whole, current) } else { whole }
+    let (plan, new) = if loses is Loss::None {
+      let (old, new) = sides(repo, index, from, to).await?
+      (plan(fresh, old, new), new)
+    } else {
+      let goal = goal_for(repo, to, fresh).await?
+      (plan_anew(fresh, current, conflicts, goal, loses is Loss::All), goal.own)
+    }
+    let writes = plan.writes.sort_by(f(entry) = entry.path)
+    let plan = Plan { ...plan, writes, staged: plan.staged + clashes(plan, new)? }
+    let here = if is_all {
+      now_at(whole, current, plan.touched())
+    } else {
+      looked(repo, top, whole, plan.touched()).await?
+    }
+    let done = apply(repo, top, index, here, plan, loses is Loss::All).await?
+    if done.refused != NOTHING {
+      (index, refused(done.refused))
+    } else {
+      let entries = index::merged(plan.kept, done.written)
+      let after = Index { ...fresh, entries, resolved: b"" }
+      let goal = goal_for(repo, to, after).await?
+      let changes = if loses is Loss::None && tells {
+        locals(repo, top, whole, current, plan, after, goal).await?
+      } else {
+        []
+      }
+      (after.with_known(goal.known), Outcome { refused: NOTHING, changes, left: done.left })
+    }
+  }
+}
+
+f refused(why: Refused): Outcome = Outcome { refused: why, changes: [], left: [] }
+
+// What the trees `from` and `to` have where they aren't the same, or all they have if there's no index yet: then
+// everything is still to be written.
+f sides(
+  repo: Repo,
+  index: Index,
+  from: Option<Oid>,
+  to: Oid,
+): Task<Result<(Index, Index), GitError>> {
+  let listed = f(entries: [Entry]) = Index { ...index::EMPTY, entries }
+  if from is Option::None || is_first(index) {
+    let new = listed(tree::entries(repo.store, to).await?)
+    let old = match from {
+      Option::Some(id) => if id == to { new } else { listed(tree::entries(repo.store, id).await?) },
+      Option::None => index::EMPTY,
+    }
+    (old, new)
+  } else {
+    let pairs = diff::trees(repo.store, from, Option::Some(to)).await?
+    let of = f(files: [diff::File]) {
+      let entries = for { path, mode, id } in files where mode != 0 { Entry { path, mode, id } }
+      listed(entries.sort_by(f(entry) = entry.path))
+    }
+    (of(for pair in pairs { pair.old }), of(for pair in pairs { pair.new }))
+  }
+}
+
+// With no index at all, nothing has been taken out of it.
+f is_first(index: Index): boolean = index.entries.length() == 0 && index.written == 0i64
+
+f goal_for(repo: Repo, to: Oid, index: Index): Task<Result<Goal, GitError>> {
+  let { old, new, known } = tree::against(repo.store, Option::Some(to), index).await?
+  let listed = f(entries: [Entry]) = Index { ...index::EMPTY, entries }
+  Goal { own: listed(old), other: listed(new), known }
+}
+
+// What there is in the working tree for the entries at `paths`, by path.
+pub f looked(
+  repo: Repo,
+  top: string,
+  index: Index,
+  paths: [bytes],
+): Task<Result<Map<bytes, Current>, GitError>> {
+  let entries = (for path in distinct(paths) {
+    for entry in index.stages(path) where entry.stage == 0 {
+      Entry { ...entry, assumed: false, skipped: false }
+    }
+  }).flatten()
+  let current = worktree::compare(repo, top, index, entries).await?
+  let none: Map<bytes, Current> = [:]
+  for i in 0..entries.length() |none| |all| all.set(entries[i].path, current[i])
+}
+
+// The same, if `current` is what there is for all of the index.
+pub f now_at(index: Index, current: [Current], paths: [bytes]): Map<bytes, Current> {
+  let none: Map<bytes, Current> = [:]
+  for path in paths |none| |all| {
+    let at = index.place(path)
+    match index.entries.get(at) {
+      Option::Some(entry) => if entry.path == path { all.set(path, current[at]) } else { all },
+      Option::None => all,
+    }
+  }
+}
+
+pub f without_conflicts(index: Index): Index =
+  Index { ...index, entries: for entry in index.entries where entry.stage == 0 { entry } }
+
+// What came of doing as planned. `written` has the plan's `writes`, with what their files are like now.
+pub struct Applied { refused: Refused, written: [Entry], left: [Left] }
+
+// Does what's planned to the working tree, unless something is lost that mustn't be. `current` is what there is where the
+// plan touches something that the index has. The plan's `writes` and `kept` are to be in order.
+pub f apply(
+  repo: Repo,
+  top: string,
+  index: Index,
+  current: Map<bytes, Current>,
+  plan: Plan,
+  forced: boolean,
+): Task<Result<Applied, GitError>> {
+  let whole = without_conflicts(index)
+  checked(repo, whole, plan).await?
+  let paths = (for entry in plan.writes { entry.path }) + plan.removals + plan.gone
+  let there = There {
+    infos: by_path(paths, worktree::infos_of(top, paths).await),
+    blocks: blocks(top, paths).await,
+  }
+  let why = in_the_way(repo, top, index, current, plan, there, forced).await?
+  if why != NOTHING {
+    Applied { refused: why, written: [], left: [] }
+  } else {
+    let after = Index { ...whole, entries: index::merged(plan.kept, plan.writes) }
+    let changes = changes(repo, top, after, whole, plan).await?
+    let left = cleared(repo, top, whole, plan, there).await?
+    Applied { refused: NOTHING, written: written(repo, top, plan.writes, changes).await?, left }
+  }
+}
+
+f is_same(one: Entry, other: Entry): boolean = one.mode == other.mode && one.id == other.id
+
+// What git calls a two-way merge. A path stays as the index has it if both commits have the same there, or it's
+// as in the new one already.
+f plan(index: Index, old: Index, new: Index): Plan {
+  let start = Plan { kept: [], writes: [], removals: [], staged: [], gone: [] }
+  let paths = distinct(for entry in old.entries + new.entries { entry.path })
+  let plan = for path in paths |start| |plan| {
+    let stops = Plan { ...plan, staged: plan.staged.push(path) }
+    match (index.get(path), old.get(path), new.get(path)) {
+      (Option::Some(entry), from, Option::Some(to)) => if is_same(entry, to) {
+        plan
+      } else {
+        match from {
+          Option::Some(from) => if is_same(from, to) {
+            plan
+          } else if is_same(entry, from) {
+            Plan { ...plan, writes: plan.writes.push(to) }
+          } else {
+            stops
+          },
+          Option::None => stops,
+        }
+      },
+      (Option::Some(entry), Option::Some(from), Option::None) => if is_same(entry, from) {
+        Plan { ...plan, removals: plan.removals.push(path) }
+      } else {
+        stops
+      },
+      (Option::None, Option::Some(from), Option::Some(to)) => if is_first(index) {
+        Plan { ...plan, writes: plan.writes.push(to) }
+      } else if is_same(from, to) {
+        plan
+      } else {
+        stops
+      },
+      (Option::None, Option::None, Option::Some(to)) =>
+        Plan { ...plan, writes: plan.writes.push(to) },
+      (Option::None, Option::Some(_), Option::None) => Plan { ...plan, gone: plan.gone.push(path) },
+      _ => plan,
+    }
+  }
+  let none: Map<bytes, boolean> = [:]
+  let moved = for path in plan.touched() + plan.staged |none| |all| all.set(path, true)
+  Plan { ...plan, kept: for entry in index.entries where !moved.has(entry.path) { entry } }
+}
+
+// The same, if the index is all to be as `goal` has it. With `forced`, the files are, too. Otherwise, one that's been changed
+// next to the index stays, if that has it as `goal` does, and is in the way if not.
+f plan_anew(
+  index: Index,
+  current: [Current],
+  conflicts: [bytes],
+  goal: Goal,
+  forced: boolean,
+): Plan {
+  let removals = for path in conflicts where goal.own.get(path) is Option::None { path }
+  let start = Plan { kept: [], writes: [], removals, staged: [], gone: [] }
+  let known = for i in 0..index.entries.length() |start| |plan| {
+    let entry = index.entries[i]
+    match goal.get(entry) {
+      Option::None => Plan { ...plan, removals: plan.removals.push(entry.path) },
+      Option::Some(to) => if is_same(entry, to) && (!forced || !entry.intended && current[i].same) {
+        Plan { ...plan, kept: plan.kept.push(entry) }
+      } else {
+        Plan { ...plan, writes: plan.writes.push(to) }
+      },
+    }
+  }
+  let added = for to in goal.own.entries where index.get(to.path) is Option::None { to }
+  Plan { ...known, writes: known.writes + added }
+}
+
+// Those of the index that would be a file and a folder at once, with what's to be written. A tree that has that
+// itself is none git makes. (It could have us write through a link.)
+f clashes(plan: Plan, new: Index): Result<[bytes], GitError> {
+  let none: Map<bytes, boolean> = [:]
+  let kept = Index { ...index::EMPTY, entries: plan.kept }
+  let folders = for entry in plan.writes |none| |all| {
+    if new.has_folder(entry.path) {
+      let shown = entry.path.to_text_lossy()
+      damaged("the commit's tree", "`${shown}` is both a file and a folder")?
+    }
+    let at = new.place(entry.path)
+    if at + 1 < new.entries.length() && new.entries[at + 1].path == entry.path {
+      damaged("the commit's tree", "`${entry.path.to_text_lossy()}` is in it twice")?
+    }
+    for folder in index::folders_of(entry.path) |all| |all| all.set(folder, true)
+  }
+  let above = for folder in folders.keys() where kept.get(folder) is Option::Some { folder }
+  let inside = for entry in plan.writes where kept.has_folder(entry.path) {
+    kept.entries[kept.place(entry.path + b"/")].path
+  }
+  (above + inside).sort()
+}
+
+// It's an error if we couldn't, or shouldn't, write some of the files.
+f checked(repo: Repo, index: Index, plan: Plan): Task<Result<boolean, GitError>> {
+  for entry in plan.writes {
+    let is_link = entry.mode == object::LINK
+    if !names::is_safe(entry.path) || is_link && names::is_modules(pattern::name_of(entry.path)) {
+      fail(GitError::Invalid { why: "invalid path '${entry.path.to_text_lossy()}'" })?
+    }
+  }
+  let touched = (for entry in plan.writes { entry.path }) + plan.removals
+  for entry in index.entries where entry.skipped && touched.contains(entry.path) {
+    fail(GitError::Unsupported {
+      what: "changing `${entry.path.to_text_lossy()}`, which isn't checked out (`skip-worktree`),",
+    })?
+  }
+  let wanted = for entry in plan.writes where entry.mode != object::SUBMODULE { entry }
+  fs::each(wanted, f(entry: Entry): Task<Result<boolean, GitError>> {
+    if !repo.store.has(entry.id).await? {
+      fail(GitError::NotFound { what: "${entry.id}, which is `${entry.path.to_text_lossy()}`," })?
+    }
+    true
+  }).await?
+  true
+}
+
+// What's in the working tree where something is to be written or removed, and for each folder that can't be one,
+// what's in its place.
+struct There { infos: Map<bytes, Info>, blocks: Map<bytes, Block> }
+
+struct Block { path: bytes, is_link: boolean }
+
+f by_path(paths: [bytes], infos: [Option<Info>]): Map<bytes, Info> {
+  let none: Map<bytes, Info> = [:]
+  for i in 0..paths.length() |none| |all| match infos[i] {
+    Option::Some(info) => all.set(paths[i], info),
+    Option::None => all,
+  }
+}
+
+f blocks(top: string, paths: [bytes]): Task<Map<bytes, Block>> {
+  let none: Map<bytes, boolean> = [:]
+  let folders = (for path in paths |none| |all| if all.has(outer(path)) {
+    all
+  } else {
+    for folder in index::folders_of(path) |all| |all| all.set(folder, true)
+  }).keys().sort()
+  let infos = fs::infos(for folder in folders { worktree::place(top, folder) }).await
+  let start: Map<bytes, Block> = [:]
+  for i in 0..folders.length() |start| |all| match all.get(outer(folders[i])) {
+    Option::Some(block) => all.set(folders[i], block),
+    Option::None => match infos[i] {
+      Result::Ok(info) => if info.kind is FileKind::Folder {
+        all
+      } else {
+        all.set(folders[i], Block { path: folders[i], is_link: info.kind is FileKind::Link })
+      },
+      Result::Err(_) => all,
+    },
+  }
+}
+
+// The folder that `path` is in, as an entry would name it.
+f outer(path: bytes): bytes = untracked::without_slash(worktree::folder_of(path))
+
+// What would be lost.
+f in_the_way(
+  repo: Repo,
+  top: string,
+  index: Index,
+  current: Map<bytes, Current>,
+  plan: Plan,
+  there: There,
+  forced: boolean,
+): Task<Result<Refused, GitError>> {
+  let whole = without_conflicts(index)
+  let is_folder = f(path: bytes): boolean = match there.infos.get(path) {
+    Option::Some(info) => info.kind is FileKind::Folder,
+    Option::None => false,
+  }
+  let is_there = f(path: bytes): boolean = there.infos.has(path)
+  // Whether the file is as the index has it, or isn't there. (What's in a submodule isn't looked at: it stays.)
+  let is_as_it_was = f(path: bytes): boolean = match whole.get(path) {
+    Option::Some(entry) => if !is_there(path) {
+      match there.blocks.get(outer(path)) {
+        Option::Some(block) => block.is_link,
+        Option::None => true,
+      }
+    } else if entry.mode == object::SUBMODULE {
+      is_folder(path)
+    } else {
+      match current.get(path) { Option::Some(now) => now.same, Option::None => false }
+    },
+    Option::None => true,
+  }
+  let touched = (for entry in plan.writes { entry.path }) + plan.removals
+  let changed = for path in touched where !forced && !is_as_it_was(path) { path }
+
+  // A file can't be where there's a folder, unless nothing in that is lost.
+  let files = for entry in plan.writes where entry.mode != object::SUBMODULE { entry.path }
+  let submodules = for path in plan.removals where was_submodule(whole, path) { path }
+  let here = for path in files + submodules where is_folder(path)
+    && repo.prefix.to_bytes().starts_with(path + b"/") { path }
+  let full = for path in files where is_folder(path) {
+    { path, is_empty: !is_full(top, path, was_submodule(whole, path)).await? }
+  }
+
+  // What the index hasn't: what's where something is to be written, or in place of a folder on the way there.
+  let is_known = f(path: bytes): boolean = index.stages(path).length() > 0
+  let blocks_of = f(paths: [bytes]) {
+    let found = for path in paths where !is_known(path) || !is_there(path) {
+      match there.blocks.get(outer(path)) {
+        Option::Some(block) => if block.is_link || !is_known(path) {
+          [block.path]
+        } else {
+          [path].slice(1)
+        },
+        Option::None => if is_there(path) { [path] } else { [path].slice(1) },
+      }
+    }
+    found.flatten()
+  }
+  let is_new = f(path: bytes): boolean = !is_known(path) || forced && is_folder(path)
+  let over = distinct(
+    for path in blocks_of(
+      for entry in plan.writes where !(entry.mode == object::SUBMODULE && is_folder(entry.path)) {
+        entry.path
+      },
+    )
+      + (if forced { files } else { [] }) where is_new(path) { path },
+  )
+  let gone = distinct(for path in blocks_of(plan.gone) where is_new(path) { path })
+  let others = others(repo, top, index, over + gone, forced).await?
+  let lost = for path in over where others.has(path) { path }
+  let is_place = f(path: bytes): boolean = is_folder(path)
+  let folders = distinct(
+    (for one in full where !one.is_empty { one.path })
+      + (for path in lost where is_place(path) { path })
+      + (for path in gone where others.has(path) && is_place(path) { path }),
+  )
+  // (Once is enough for each file.)
+  let is_said = f(path: bytes): boolean =
+    index::folders_of(path).any(f(one) = folders.contains(one))
+  Refused {
+    conflicts: [],
+    staged: plan.staged.sort(),
+    changed: changed.sort(),
+    folders,
+    here,
+    written: for path in lost where !is_place(path) && !is_said(path) { path },
+    removed: for path in gone where others.has(path)
+      && !is_place(path)
+      && !is_said(path)
+      && !lost.contains(path) { path },
+  }
+}
+
+f was_submodule(index: Index, path: bytes): boolean = match index.get(path) {
+  Option::Some(entry) => entry.mode == object::SUBMODULE,
+  Option::None => false,
+}
+
+// Whether the folder is a repository, or was one's place and has something in it.
+f is_full(top: string, path: bytes, was_submodule: boolean): Task<Result<boolean, GitError>> {
+  let place = worktree::place(top, path)
+  repository::is_nested(place).await?
+    || was_submodule && io(file::list_bytes(place).await)?.length() > 0
+}
+
+let MANY = 100
+
+// Which of `paths` aren't in the index, nor ignored, or are folders with something like that in them. With
+// `repositories`, only those that are repositories, or have one in them. One that's ignored counts, too.
+f others(
+  repo: Repo,
+  top: string,
+  index: Index,
+  paths: [bytes],
+  repositories: boolean,
+): Task<Result<Map<bytes, boolean>, GitError>> {
+  let none: Map<bytes, boolean> = [:]
+  if paths.length() == 0 {
+    none
+  } else {
+    let items = for path in paths {
+      Item {
+        given: path.to_text_lossy(),
+        path,
+        plain: path.length(),
+        wild: Option::None,
+        except: false,
+        any_case: false,
+      }
+    }
+    // (It takes longer to look for each of many than to look at everything.)
+    let look = untracked::Look {
+      paths: if paths.length() > MANY { pathspec::ALL } else { Pathspec { items } },
+      folded: false,
+      ignored: Ignored::Shown,
+    }
+    let found = untracked::find(repo, top, index, look).await?
+    // (With each file listed, only a repository is as a folder.)
+    let inner = for path in found.ignored where path.ends_with(b"/") { path }
+    let files = for path in found.files where !repositories || path.ends_with(b"/") { path }
+    for path in files + inner + found.closed |none| |all| {
+      let path = untracked::without_slash(path)
+      for folder in index::folders_of(path) |all.set(path, true)| |all| all.set(folder, true)
+    }
+  }
+}
+
+// How each file is to be written. It's an error if that takes something we haven't.
+f changes(
+  repo: Repo,
+  top: string,
+  after: Index,
+  before: Index,
+  plan: Plan,
+): Task<Result<[Change], GitError>> {
+  let files = for entry in plan.writes where is_file(entry) { entry }
+  if files.length() == 0 {
+    for _ in plan.writes { convert::NONE }
+  } else {
+    let attributes = attributes::read(
+      repo,
+      top,
+      after,
+      distinct(for entry in files { worktree::folder_of(entry.path) }),
+      first_index=true,
+      gone=before,
+    ).await?
+    for entry in plan.writes {
+      let change = if is_file(entry) {
+        convert::for_path(repo.config, attributes, entry.path)
+      } else {
+        convert::NONE
+      }
+      if change.refused != "" { convert::to_file(change, entry.path, b"", repo.hash)? }
+      change
+    }
+  }
+}
+
+f is_file(entry: Entry): boolean = entry.mode != object::LINK && entry.mode != object::SUBMODULE
+
+// Takes away what has to go, and gives the folders that can't.
+f cleared(
+  repo: Repo,
+  top: string,
+  index: Index,
+  plan: Plan,
+  there: There,
+): Task<Result<[Left], GitError>> {
+  let place = f(path: bytes) = worktree::place(top, path)
+  let kind = f(path: bytes): Option<FileKind> = match there.infos.get(path) {
+    Option::Some(info) => Option::Some(info.kind),
+    Option::None => Option::None,
+  }
+  let is_folder = f(path: bytes): boolean = kind(path) == Option::Some(FileKind::Folder)
+  // Whatever keeps folders from being there.
+  let blocks = distinct(for entry in plan.writes where there.blocks.has(outer(entry.path)) {
+    match there.blocks.get(outer(entry.path)) {
+      Option::Some(block) => block.path,
+      Option::None => b"",
+    }
+  })
+  let stays = f(entry: Entry): boolean = entry.mode == object::SUBMODULE && is_folder(entry.path)
+  let over = for entry in plan.writes where there.infos.has(entry.path) && !stays(entry) {
+    entry.path
+  }
+  let away = for path in plan.removals where there.infos.has(path) { path }
+
+  let files = blocks + (for path in away + over where !is_folder(path) { path })
+  fs::each(
+    distinct(files),
+    f(path: bytes): Task<Result<Option<boolean>, GitError>> =
+      io_if_there(file::remove(place(path)).await)?,
+  ).await?
+  let folders = for path in away where is_folder(path) { path }
+  let left = for path in folders where !was_submodule(index, path)
+    || file::remove(place(path)).await is Result::Err {
+    Left { path, was_submodule: was_submodule(index, path) }
+  }
+  // The folders they were in, from the inside out, even if they were gone already. One that has something else in
+  // it can't be removed.
+  let ours = repo.prefix.to_bytes()
+  let none: Map<bytes, boolean> = [:]
+  let emptied = for path in plan.removals where (
+    !there.blocks.has(outer(path))
+  ) |none| |all| for folder in index::folders_of(path) |all| |all| all.set(folder, true)
+  for folder in emptied.keys().sort().reverse() where !ours.starts_with(folder + b"/") {
+    let _ = file::remove(place(folder)).await
+  }
+  for path in over where is_folder(path) { io_if_there(file::remove_all(place(path)).await)? }
+  left
+}
+
+// Writes the files, and gives their entries with what they're like now.
+f written(
+  repo: Repo,
+  top: string,
+  entries: [Entry],
+  changes: [Change],
+): Task<Result<[Entry], GitError>> {
+  let place = f(path: bytes) = worktree::place(top, path)
+  for folder in distinct(for entry in entries { outer(entry.path) }) where folder.length() > 0 {
+    io(file::make_folder(place(folder)).await)?
+  }
+  let (plain, executable) = (file::default_mode("666").await, file::default_mode("777").await)
+  let has_links = worktree::trust(repo).links
+  let is_link = f(entry: Entry): boolean = entry.mode == object::LINK && has_links
+  let work = for i in 0..entries.length() where !is_link(entries[i]) {
+    { entry: entries[i], change: changes[i] }
+  }
+  fs::each(work, f(one: { entry: Entry, change: Change }): Task<Result<boolean, GitError>> {
+    let { entry, change } = one
+    if entry.mode == object::SUBMODULE {
+      io(file::make_folder(place(entry.path)).await)?
+    } else {
+      let kept = repo.store.read_kind(entry.id, Kind::Blob).await?
+      let data = convert::to_file(change, entry.path, kept, repo.hash)?
+      let mode = if entry.mode == object::EXECUTABLE { executable } else { plain }
+      with let out = io(file::open(place(entry.path), OpenMode::New, permissions=mode).await)? {
+        io(out.write(data).await)?
+      }
+    }
+    true
+  }).await?
+  // (Links come last, so that nothing is written through one.)
+  for entry in entries where is_link(entry) {
+    let target = repo.store.read_kind(entry.id, Kind::Blob).await?
+    io(file::make_link(target, place(entry.path)).await)?
+  }
+  let infos = fs::infos(for entry in entries { place(entry.path) }).await
+  for i in 0..entries.length() { Entry { ...entries[i], seen: index::seen(io(infos[i])?) } }
+}
+
+// What's been changed next to the commit that's there now, in the index or in the working tree.
+f locals(
+  repo: Repo,
+  top: string,
+  before: Index,
+  current: [Current],
+  plan: Plan,
+  after: Index,
+  goal: Goal,
+): Task<Result<[Local], GitError>> {
+  let none: [Local] = []
+  let there = for entry in plan.kept |none| |all| {
+    let now = current[before.place(entry.path)]
+    let letter = match goal.get(entry) {
+      Option::None => if now.mode == 0 { "" } else { "A" },
+      Option::Some(to) => if now.mode == 0 {
+        "D"
+      } else if (if now.mode == worktree::ODD { object::FILE } else { now.mode }) >> 12
+        != to.mode >> 12 {
+        "T"
+      } else if !is_same(entry, to) || !now.same || is_dirty(repo, top, entry, now).await? {
+        "M"
+      } else {
+        ""
+      },
+    }
+    if letter == "" { all } else { all.push(Local { letter, path: entry.path }) }
+  }
+  let gone = for entry in goal.own.entries where after.get(entry.path) is Option::None {
+    Local { letter: "D", path: entry.path }
+  }
+  // A submodule's folder may have been there already, with a commit of its own.
+  let inner = for entry in plan.writes where entry.mode == object::SUBMODULE
+    && has_other(repo, top, entry).await? { Local { letter: "M", path: entry.path } }
+  (there + gone + inner).sort_by(f(one) = one.path)
+}
+
+f has_other(repo: Repo, top: string, entry: Entry): Task<Result<boolean, GitError>> =
+  match worktree::submodule_head(top, entry.path, repo.hash).await? {
+    Option::Some(id) => if id != entry.id {
+      true
+    } else {
+      let now = Current { mode: entry.mode, same: true, seen: Option::None }
+      is_dirty(repo, top, entry, now).await?
+    },
+    Option::None => false,
+  }
+
+f is_dirty(repo: Repo, top: string, entry: Entry, now: Current): Task<Result<boolean, GitError>> =
+  if entry.mode != object::SUBMODULE {
+    false
+  } else {
+    // (Files that are only new count here, unlike in `status`.)
+    let inside = status::inside(repo, top, entry, now).await?
+    inside.changed || inside.untracked
+  }
+
+use config::{ Config }
+use error::{ need }
+use fixture
+use fixture::{ Fixture }
+use oid::{ Hash }
+
+f opened(made: Fixture): Task<Result<Repo, GitError>> =
+  repository::at(made.path + "/.git", Option::Some(made.path), Config { all: [] }).await?
+
+// Goes to the commit `name` in `made`.
+f try_it(made: Fixture, name: string, forced: boolean = false): Task<Result<Refused, GitError>> {
+  let repo = opened(made).await?
+  let from = head::find(repo).await?
+  let to = need(head::spot(repo, name).await?, GitError::NotFound { what: name })?
+  (go(repo, made.path, from, to, forced=forced).await?).0.refused
+}
+
+test "has the files that git would, and nothing else" {
+  for hash in [Hash::Sha1, Hash::Sha256] {
+    with let made = fixture::history(hash).await? {
+      // One where a file was a folder, and the other way round.
+      made.git(["checkout", "-q", "-f", "main"]).await?
+      let names = made.git(["ls-files"]).await?.lines()
+      made.git(["checkout", "-q", "-b", "turned"]).await?
+      made.git(["rm", "-q", "-r", "."]).await?
+      for name in names.slice(0, 5) where !name.contains("\"") {
+        file::make_folder("${made.path}/${name}").await?
+        file::write("${made.path}/${name}/in", "in\n").await?
+      }
+      made.commit("Turned", "crlf.txt", "a\nb\n").await?
+      file::write(made.path + "/.gitattributes", "crlf.txt eol=crlf\n").await?
+      made.commit("Ends", "other", "").await?
+      let spots = [
+        "main",
+        "turned",
+        "side",
+        "main~5",
+        "turned~1",
+        "light",
+        "turned",
+        "main~20",
+        "main",
+      ]
+      for name in spots {
+        assert(try_it(made, name).await? == NOTHING, name)
+        assert(made.git(["status", "--porcelain", "--ignored"]).await? == "", name)
+        assert(made.git(["diff-index", "--cached", name]).await? == "", name)
+      }
+      made.git(["fsck", "--strict", "--no-dangling"]).await?
+    }
+  }
+}
+
+test "does nothing if anything would be lost" {
+  with let made = fixture::empty(Hash::Sha1).await? {
+    let path = f(name: string) = made.path + "/" + name
+    file::write(path(".gitignore"), "*.o\n").await?
+    file::write(path("same"), "same\n").await?
+    file::make_folder(path("in")).await?
+    file::write(path("in/gone"), "gone\n").await?
+    made.commit("One", "a", "1\n").await?
+    made.git(["branch", "one"]).await?
+    made.git(["rm", "-q", "in/gone"]).await?
+    file::write(path("new"), "new\n").await?
+    file::write(path("lib.o"), "new\n").await?
+    made.git(["add", "-f", "lib.o"]).await?
+    made.commit("Two", "a", "2\n").await?
+    assert(try_it(made, "one").await? == NOTHING)
+
+    // What stays the same can be anything, and what's ignored isn't missed.
+    file::write(path("same"), "mine\n").await?
+    file::write(path("lib.o"), "old\n").await?
+    assert(try_it(made, "main").await? == NOTHING)
+    assert(file::read(path("lib.o")).await? == "new\n" && !file::exists(path("in")).await)
+    assert(made.git(["status", "--porcelain"]).await? == " M same\n")
+    assert(try_it(made, "one").await? == NOTHING)
+
+    let is_left = f(wanted: Refused, name: string, content: string) {
+      let before =
+        made.git(["ls-files", "-s", "-t"]).await? + made.git(["rev-parse", "HEAD"]).await?
+      assert(try_it(made, "main").await? == wanted, name)
+      let after = made.git(["ls-files", "-s", "-t"]).await? + made.git(["rev-parse", "HEAD"]).await?
+      assert(before == after && file::read(path(name)).await? == content, name)
+      assert(!file::exists(path(".git/index.lock")).await)
+    }
+    file::write(path("a"), "mine\n").await?
+    is_left(Refused { ...NOTHING, changed: [b"a"] }, "a", "mine\n").await?
+    made.git(["add", "a"]).await?
+    is_left(Refused { ...NOTHING, staged: [b"a"] }, "a", "mine\n").await?
+    made.git(["checkout", "-q", "HEAD", "a"]).await?
+    file::write(path("in/gone"), "mine\n").await?
+    is_left(Refused { ...NOTHING, changed: [b"in/gone"] }, "in/gone", "mine\n").await?
+    made.git(["checkout", "-q", "HEAD", "in"]).await?
+    file::write(path("new"), "mine\n").await?
+    is_left(Refused { ...NOTHING, written: [b"new"] }, "new", "mine\n").await?
+    file::remove(path("new")).await?
+    file::make_folder(path("new/er")).await?
+    file::write(path("new/er/x"), "mine\n").await?
+    is_left(Refused { ...NOTHING, folders: [b"new"] }, "new/er/x", "mine\n").await?
+
+    // Unless that's what's wanted. A repository inside is never thrown away.
+    made.git(["init", "-q", "new/er"]).await?
+    assert(try_it(made, "main", forced=true).await? == Refused { ...NOTHING, folders: [b"new"] })
+    file::remove_all(path("new/er/.git")).await?
+    file::write(path("a"), "mine\n").await?
+    assert(try_it(made, "main", forced=true).await? == NOTHING)
+    assert(
+      made.git(["status", "--porcelain"]).await? == "" && file::read(path("a")).await? == "2\n",
+    )
+  }
+}
+
+test "writes nothing outside of where it should" {
+  with let made = fixture::empty(Hash::Sha1).await? {
+    with let outside = file::temp_folder("git-").await? {
+      made.commit("One", "a", "1\n").await?
+      let kept = f(data: string) =
+        made.git(["hash-object", "-w", "--stdin"], input=data.to_bytes()).await?.trim()
+      let tree = f(lines: [string]) = made
+        .git(["mktree"], input=(for line in lines { line + "\n" }).join("").to_bytes()).await?
+        .trim()
+      let (evil, link) = (kept("evil\n").await?, kept(outside.path).await?)
+      let inner = tree(["100644 blob ${evil}\tx"]).await?
+      let hooks = tree(["040000 tree ${inner}\thooks"]).await?
+      for lines in [
+        ["120000 blob ${link}\tout", "040000 tree ${inner}\tout"],
+        ["040000 tree ${hooks}\t.git"],
+        ["040000 tree ${hooks}\t.GIT"],
+        ["040000 tree ${hooks}\tgit~1"],
+        ["040000 tree ${inner}\t.."],
+        ["100644 blob ${evil}\t."],
+        ["120000 blob ${link}\t.gitmodules"],
+        ["100644 blob ${evil}\ttwice", "100755 blob ${evil}\ttwice"],
+      ] {
+        let id = made.git(["commit-tree", tree(lines).await?, "-m", "Evil"]).await?.trim()
+        for forced in [false, true] {
+          assert(try_it(made, id, forced=forced).await is Result::Err, lines[0])
+        }
+        assert(file::list(outside.path).await? == [])
+        assert(!file::exists(made.path + "/.git/hooks/x").await)
+        assert(made.git(["status", "--porcelain"]).await? == "")
+      }
+
+      // A link that's there already isn't gone through, either.
+      let fine =
+        made.git(["commit-tree", tree(["040000 tree ${inner}\tout"]).await?, "-m", "Fine"]).await?
+      file::make_link(outside.path, made.path + "/out").await?
+      assert(try_it(made, fine.trim()).await? == Refused { ...NOTHING, written: [b"out"] })
+      assert(try_it(made, fine.trim(), forced=true).await? == NOTHING)
+      assert(file::list(outside.path).await? == [])
+      assert(file::read(made.path + "/out/x").await? == "evil\n")
+    }
+  }
+}

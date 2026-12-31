@@ -1,0 +1,137 @@
+use flags::{ FlagError, Flags }
+use git::error::{ GitError }
+use git::object
+use git::object::{ Kind, TreeEntry }
+use git::oid::{ Oid }
+use git::pathspec
+use git::repository::{ Repo }
+use git::revision
+use git::revision::{ Want }
+use git::text
+use root::src::out
+use root::src::out::{ Out }
+use root::src::paths
+use root::src::setup::{ Setup }
+
+pub f flags(): Flags = Flags::new("dgit ls-tree", "Lists what's in a tree.")
+  .switch("folders", "d", "Only folders")
+  .switch("recursive", "r", "What's in the folders, and not them")
+  .switch("trees", "t", "The folders too, when showing what's in them")
+  .switch("long", "l", "The sizes of files too")
+  .switch("zero", "z", "End each with a 0 byte, not a line's end, and don't quote names")
+  .switch("name-only", "", "Only the names")
+  .switch("name-status", "", "The same as --name-only")
+  .switch("object-only", "", "Only the ids")
+  .switch("full-name", "", "Whole names, not from this folder")
+  .switch("full-tree", "", "The whole tree, whatever folder this is")
+  .optional("abbrev", "", "", "0", "Short ids, of at least this many digits")
+  .positional("tree", "The tree, or a commit, and then the paths to list")
+
+struct Listing {
+  repo: Repo,
+  paths: [bytes], // none for all of it
+  recursive: boolean,
+  trees: boolean,
+  only_folders: boolean,
+  write: f(Out, bytes, TreeEntry): Task<Result<Out, GitError | ProcessError>>,
+}
+
+pub f run(setup: Setup, args: [string]): Task<Result<i32, GitError | FlagError | ProcessError>> {
+  let given = flags().parse(args)?
+  let repo = setup.open().await?
+  if given.rest().length() == 0 { Result::Err(FlagError::Missing { flag: "<tree>" })? }
+  let name = given.rest()[0]
+  let id = match revision::find(repo, name, Want::Tree).await? {
+    Option::Some(id) => id,
+    Option::None => Result::Err(GitError::Invalid { why: "Not a valid object name ${name}" })?,
+  }
+  let tree = match revision::peel(repo.store, id, Option::Some(Kind::Tree)).await? {
+    Option::Some(tree) => tree,
+    Option::None => Result::Err(GitError::Invalid { why: "not a tree object" })?,
+  }
+  let top = match repo.work_tree { Option::Some(top) => top, Option::None => repo.folder }
+  let prefix = if given.on("full-tree") { "" } else { repo.prefix }
+  let named = for one in given.rest().slice(1) { pathspec::within(prefix, one, top)?.to_bytes() }
+  let from = if given.on("full-name") { "" } else { prefix }
+  let zero = given.on("zero")
+  let least = match given.get("abbrev").to_number() {
+    Option::Some(0) => repo.digits().await?,
+    Option::Some(count) => count as i32,
+    Option::None => 0,
+  }
+  let (only_names, only_ids, long) = (
+    given.on("name-only") || given.on("name-status"),
+    given.on("object-only"),
+    given.on("long"),
+  )
+  let whole = !repo.config.is_on("core.quotepath", true)
+  let write = f(out: Out, path: bytes, entry: TreeEntry) {
+    let own = paths::relative(path, from.to_bytes())
+    let shown = if zero { own } else { text::quoted(own, whole=whole) }
+    let id = if least > 0 { repo.store.short(entry.id, least).await? } else { entry.id.hex() }
+    let kind = entry.kind()
+    let size = if !long {
+      ""
+    } else if kind != Kind::Blob {
+      "       -"
+    } else {
+      match repo.store.about(entry.id).await? {
+        Option::Some(about) => " " + "${about.size}".pad_start(7, " "),
+        Option::None => "       -",
+      }
+    }
+    let head =
+      "${object::octal(entry.mode).pad_start(6, "0")} ${kind.name()} ${id}${size}\t".to_bytes()
+    out.put(
+      (if only_names { shown } else if only_ids { id.to_bytes() } else { head + shown })
+        + (if zero { b"\0" } else { b"\n" }),
+    )?
+  }
+  let listing = Listing {
+    repo,
+    paths: if named.length() == 0 && prefix != "" { [prefix.to_bytes()] } else { named },
+    recursive: given.on("recursive"),
+    trees: given.on("trees") || given.on("recursive") && given.on("folders"),
+    only_folders: given.on("folders"),
+    write,
+  }
+  listed(listing, out::NOTHING, tree, b"").await?.flush()?
+  0
+}
+
+// Shows what's in the tree `id`, whose path is `base`, and in those in it that are to be looked in.
+f listed(
+  listing: Listing,
+  out: Out,
+  id: Oid,
+  base: bytes,
+): Task<Result<Out, GitError | ProcessError>> {
+  let entries =
+    object::read_tree(listing.repo.store.read_kind(id, Kind::Tree).await?, listing.repo.hash)?
+  for entry in entries |out| |out| {
+    let path = base + entry.name
+    let is_asked =
+      listing.paths.length() == 0
+        || listing.paths.any(
+          f(one) =
+            one == path
+              || one.length() == 0
+              || path.starts_with(if one.ends_with(b"/") { one } else { one + b"/" }),
+        )
+    // One of the paths is in this folder.
+    let leads_on = listing.paths.any(f(one) = one.starts_with(path + b"/"))
+    if entry.is_folder() {
+      let opens = leads_on || is_asked && listing.recursive
+      let own = if (is_asked || leads_on) && (!opens || listing.trees) {
+        listing.write(out, path, entry).await?
+      } else {
+        out
+      }
+      if opens { listed(listing, own, entry.id, path + b"/").await? } else { own }
+    } else if is_asked && !(listing.only_folders && entry.kind() == Kind::Blob) {
+      listing.write(out, path, entry).await?
+    } else {
+      out
+    }
+  }
+}

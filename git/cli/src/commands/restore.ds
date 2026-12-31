@@ -1,0 +1,139 @@
+use flags::{ FlagError, Flags }
+use git::error::{ GitError }
+use git::head
+use root::src::args
+use root::src::args::{ Usage }
+use root::src::bringing
+use root::src::bringing::{ Bring }
+use root::src::commands::checkout::{ style_in }
+use root::src::paths
+use root::src::setup::{ Setup }
+
+pub f flags(): Flags =
+  Flags::new("dgit restore", "Brings back files, in the working tree or the index.")
+    .option(
+      "source",
+      "s",
+      "",
+      "From this commit, instead of the index, or of `HEAD` with `--staged`",
+    )
+    .switch("staged", "S", "In the index")
+    .switch("worktree", "W", "In the working tree: the default, unless it's `--staged`")
+    .switch("ours", "2", "For files with conflicts, bring back our side's")
+    .switch("theirs", "3", "For files with conflicts, bring back their side's")
+    .switch("merge", "m", "Show the conflicts of files again, with both sides merged")
+    .option("conflict", "", "", "The same, with conflicts shown so: merge, diff3 or zdiff3")
+    .switch("ignore-unmerged", "", "Leave files with conflicts alone")
+    .switch("overlay", "", "Leave files alone that aren't in the commit")
+    .switch("no-overlay", "", "Take those files away (the default)")
+    .switch("quiet", "q", "Say nothing, unless it can't")
+    .switch("no-progress", "", "Don't say how far it is, which it never does")
+    .positional("path", "The files, or the folders they're in")
+
+f bad<T>(why: string): Result<T, GitError> = Result::Err(GitError::Invalid { why })
+
+pub f run(
+  setup: Setup,
+  args: [string],
+): Task<Result<i32, GitError | FlagError | ProcessError | Usage>> {
+  let given = flags().parse(args)?
+  let names = given.rest()
+  let repo = setup.open().await?
+  let top = paths::top(repo)?
+  let staged = given.on("staged")
+  let files = given.on("worktree") || !staged
+  let source = if given.get("source") == "" && staged { "HEAD" } else { given.get("source") }
+  let from = if source == "" {
+    Option::None
+  } else {
+    match if source == "-" { Option::None } else { head::place(repo, source).await? } {
+      Option::Some(place) => Option::Some(place),
+      Option::None => bad("could not resolve ${source}")?,
+    }
+  }
+  if names.length() == 0 { bad("you must specify path(s) to restore")? }
+  let has_side = given.on("ours") || given.on("theirs")
+  if has_side && staged { bad("'--ours' or '--theirs' cannot be used with --staged")? }
+  let merges = given.on("merge") || given.get("conflict") != ""
+  let style = style_in(repo, given)?
+  if merges && staged { bad("'--merge' or '--conflict' cannot be used with --staged")? }
+  if merges && given.on("ignore-unmerged") {
+    bad("options '--ignore-unmerged' and '-m' cannot be used together")?
+  }
+  if [has_side, given.on("ignore-unmerged"), merges].count(f(one) = one) > 1 {
+    bad("git checkout: --ours/--theirs, --force and --merge are incompatible when\nchecking out of the index.")?
+  }
+  bringing::bring(repo, top, Bring {
+    paths: names,
+    from,
+    staged,
+    files,
+    removes: !given.on("overlay") || args::is_last(args, "no-overlay", "overlay"),
+    side: if !has_side {
+      0
+    } else if given.on("theirs") && args::is_last(args, "theirs", "ours", short="2") {
+      3
+    } else {
+      2
+    },
+    merges: if merges { Option::Some(style) } else { Option::None },
+    passes: given.on("ignore-unmerged"),
+    quiet: given.on("quiet"),
+  }).await?
+}
+
+use git::fixture
+use git::fixture::{ Fixture }
+use git::oid::{ Hash }
+use root::src::compared
+use root::src::out
+
+test "brings back files as git does" {
+  for hash in [Hash::Sha1, Hash::Sha256] {
+    with let ours = fixture::branched(hash).await? {
+      with let theirs = fixture::branched(hash).await? {
+        let setup = compared::as_git(ours)
+        let run = f(args: [string]) = (run(setup, args.slice(1)).await?, out::KEPT)
+        let name = ours.git(["ls-files"]).await?.lines()[0]
+        let steps = [
+          (name, "changed\n", [name]),
+          (name, "changed\n", []),
+          ("", "", ["--source=main~2", "."]),
+          ("", "", ["--staged", "--source=main~2", "."]),
+          ("", "", ["--staged", "."]),
+          ("", "", ["-SW", "--source=side", "--overlay", "."]),
+          ("", "", ["-s", "side", "-W", "nothing"]),
+          ("", "", ["-s", "nowhere", "."]),
+          ("", "", ["-SW", "."]),
+        ]
+        let steps = for (name, text, args) in steps { (name, text, ["restore"] + args) }
+        compared::same_after(ours, theirs, steps, run).await?
+      }
+    }
+  }
+}
+
+test "merges conflicts again as git does" {
+  for hash in [Hash::Sha1, Hash::Sha256] {
+    let steps = [
+      "!checkout -q left",
+      "!merge right",
+      ">both solved",
+      "restore -m both",
+      ">both solved",
+      "restore --conflict=diff3 both",
+      "restore -m data numbers",
+      "restore -m .",
+      "restore -m --staged both",
+      "restore -m -s HEAD both",
+    ]
+    with let ours = fixture::parted(hash).await? {
+      with let theirs = fixture::parted(hash).await? {
+        let setup = compared::as_git(ours)
+        let run = f(args: [string]): Task<Result<(i32, Option<string>), Error>> =
+          (run(setup, args.slice(1)).await?, Option::None)
+        compared::played(ours, theirs, steps, run).await?
+      }
+    }
+  }
+}

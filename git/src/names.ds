@@ -1,0 +1,177 @@
+// Which paths may be in the index and the working tree. A tree can hold any names at all, so one made
+// to attack could have us write into `.git`, or outside the working tree.
+
+// Whether `path`, such as `src/lib.ds`, is one git would have there: it has no empty parts, `.` or `..`,
+// nor any that's `.git`, or that Windows or macOS would take for it.
+pub f is_safe(path: bytes): boolean = path.split(b"/").all(f(part) = is_safe_part(part))
+
+// The same, for the name of one thing in a folder.
+pub f is_safe_part(part: bytes): boolean {
+  let length = part.length()
+  if length == 0 || part == b"." || part == b".." {
+    false
+  } else if part[0] != 46u8 && !is_letter_g(part[0]) && part[0] < 128u8 {
+    // (Most names end here.)
+    true
+  } else {
+    !is_git(part)
+  }
+}
+
+// Whether the name is `.git`, or Windows or macOS would take it for that.
+pub f is_git(part: bytes): boolean = is_windows_git(part) || is_mac_git(part)
+
+// Whether the name is one of these files, or would be taken for it. Git won't have `.gitmodules` as a link.
+pub f is_modules(part: bytes): boolean = is_like(part, b".gitmodules", b"gi7eba")
+pub f is_attributes(part: bytes): boolean = is_like(part, b".gitattributes", b"gi7d29")
+pub f is_ignore(part: bytes): boolean = is_like(part, b".gitignore", b"gi250a")
+pub f is_mailmap(part: bytes): boolean = is_like(part, b".mailmap", b"maba30")
+
+// The same for any such name. Windows also gives each file a short name: the first 6 letters, `~` and a number up to 4. If
+// those are all taken, it's `other`, which is made from the whole name, with a number in place of its end.
+f is_like(part: bytes, name: bytes, other: bytes): boolean = if lowered(seen_by_mac(part)) == name {
+  true
+} else {
+  let lower = lowered(part)
+  let colon = while at < lower.length() && lower[at] != 58u8 |0i32| |at| at + 1
+  let end = while at > 0 && (lower[at - 1] == 32u8 || lower[at - 1] == 46u8) |colon| |at| at - 1
+  let text = lower.slice(0, end)
+  let tilde = while at < text.length() && text[at] != 126u8 |0i32| |at| at + 1
+  let number = text.slice(tilde + 1).to_array()
+  text == name
+    || text.length() == 8
+      && number.length() > 0
+      && number[0] > 48u8
+      && number.all(f(byte) = byte >= 48u8 && byte <= 57u8)
+      && (
+        text.slice(0, tilde) == name.slice(1, 7) && number[0] < 53u8
+          || text.slice(0, tilde) == other.slice(0, tilde)
+      )
+}
+
+f is_letter_g(byte: u8): boolean = byte == 103u8 || byte == 71u8
+
+f lowered(text: bytes): bytes = (for byte in text.to_array() {
+  if byte >= 65u8 && byte <= 90u8 { byte + 32u8 } else { byte }
+}).to_bytes()
+
+// Windows takes no notice of dots and spaces at the end, nor of what's after a `:` or `\`, and its short name
+// for `.git` is `git~1`.
+f is_windows_git(part: bytes): boolean {
+  let bytes = lowered(part)
+  let start = if bytes.starts_with(b".git") {
+    4
+  } else if bytes.starts_with(b"git~1") {
+    5
+  } else {
+    -1
+  }
+  if start < 0 {
+    false
+  } else {
+    let end = while i < bytes.length() && (bytes[i] == 32u8 || bytes[i] == 46u8) |start| |i| i + 1
+    end == bytes.length() || bytes[end] == 58u8 || bytes[end] == 92u8
+  }
+}
+
+f is_mac_git(part: bytes): boolean = lowered(seen_by_mac(part)) == b".git"
+
+// macOS takes no notice of these characters, which can't be seen: U+200C to U+200F, U+202A to U+202E,
+// U+206A to U+206F, and U+FEFF.
+f seen_by_mac(part: bytes): bytes = if !part
+  .to_array()
+  .any(f(byte) = byte == 0xe2u8 || byte == 0xefu8) {
+  part
+} else {
+  let length = part.length()
+  let read = while s.at < length |{ at: 0i32, out: b"" }| |s| {
+    let next = part.slice(s.at, s.at + 3)
+    if next.length() == 3 && is_unseen(next[0], next[1], next[2]) {
+      { ...s, at: s.at + 3 }
+    } else {
+      { at: s.at + 1, out: s.out + part.slice(s.at, s.at + 1) }
+    }
+  }
+  read.out
+}
+
+f is_unseen(one: u8, two: u8, three: u8): boolean =
+  one == 0xe2u8
+    && two == 0x80u8
+    && (three >= 0x8cu8 && three <= 0x8fu8 || three >= 0xaau8 && three <= 0xaeu8)
+    || one == 0xe2u8 && two == 0x81u8 && three >= 0xaau8 && three <= 0xafu8
+    || one == 0xefu8 && two == 0xbbu8 && three == 0xbfu8
+
+test "knows the names that would be `.git`, or outside" {
+  for path in [
+    b"a",
+    b"src/lib.ds",
+    b".gitignore",
+    b".gitmodules",
+    b"a/.github/b",
+    b"git",
+    b"git~2",
+    b"..a",
+    b"a..",
+    b"...",
+    b".git-",
+    b"g",
+    b".gi",
+    "caf\u{e9}/\u{200c}".to_bytes(),
+  ] {
+    assert(is_safe(path), path.to_text_lossy())
+  }
+  for path in [
+    b"",
+    b"/a",
+    b"a/",
+    b"a//b",
+    b".",
+    b"..",
+    b"a/../b",
+    b"./a",
+    b".git",
+    b".git/config",
+    b"a/.GIT/x",
+    b".git ",
+    b".git. .",
+    b".git:x",
+    b".git\\x",
+    b"git~1",
+    b"GIT~1/config",
+    ".g\u{200c}it".to_bytes(),
+    "\u{feff}.git/x".to_bytes(),
+    ".git\u{206a}".to_bytes(),
+  ] {
+    assert(!is_safe(path), path.to_text_lossy())
+  }
+  assert(is_modules(b".gitmodules") && is_modules(b".GitModules") && !is_modules(b".gitmodule"))
+}
+
+test "knows the names that would be `.gitmodules`" {
+  for name in [
+    b".gitmodules",
+    b".GitModules",
+    b".gitmodules . .",
+    b".gitmodules:$DATA",
+    b".git\xe2\x80\x8cmodules",
+    b"gitmod~1",
+    b"GITMOD~4",
+    b"gi7eba~1",
+    b"gi7eb~10",
+    b"g~123456 ",
+  ] { assert(is_modules(name), name.to_text_lossy()) }
+  for name in [
+    b"gitmodules",
+    b".gitmodules2",
+    b".gitmodules/",
+    b"gitmod~5",
+    b"gitmod~0",
+    b"gitmod~",
+    b"gi7eba~a",
+    b"gi7eb~1",
+    b"gi7d29~1",
+    b"",
+  ] { assert(!is_modules(name), name.to_text_lossy()) }
+  assert(is_attributes(b"GITATT~1") && is_ignore(b"gi250a~3") && is_mailmap(b"mailma~2"))
+}

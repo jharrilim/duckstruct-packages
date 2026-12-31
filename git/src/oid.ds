@@ -1,0 +1,82 @@
+// The ids of objects: each is a hash of what the object holds. A repository uses SHA-1 or SHA-256
+// for all of its ids.
+use crypto::{ sha1, sha256, Hasher }
+use hex
+
+pub enum Hash { Sha1, Sha256 }
+
+pub struct Oid { raw: bytes }
+
+f zeros(count: i32): Oid = Oid { raw: (for _ in 0..count { 0u8 }).to_bytes() }
+
+let ZERO_SHA1 = zeros(20)
+let ZERO_SHA256 = zeros(32)
+
+impl Hash {
+  // The one with this name in a config or a protocol.
+  f named(name: string): Option<Hash> = match name {
+    "sha1" => Option::Some(Hash::Sha1),
+    "sha256" => Option::Some(Hash::Sha256),
+    _ => Option::None,
+  }
+
+  f name(self): string = match self { Hash::Sha1 => "sha1", Hash::Sha256 => "sha256" }
+
+  // How many bytes an id has. In hex, it's twice as many digits.
+  f width(self): i32 = match self { Hash::Sha1 => 20, Hash::Sha256 => 32 }
+
+  // The hash of `data`, such as a whole file with one at its end.
+  f of(self, data: bytes): bytes = match self {
+    Hash::Sha1 => sha1(data),
+    Hash::Sha256 => sha256(data),
+  }
+
+  // To hash something a part at a time.
+  f start(self): Hasher = match self {
+    Hash::Sha1 => Hasher::sha1(),
+    Hash::Sha256 => Hasher::sha256(),
+  }
+
+  // The id that means there's none.
+  f zero(self): Oid = match self { Hash::Sha1 => ZERO_SHA1, Hash::Sha256 => ZERO_SHA256 }
+}
+
+impl Oid {
+  // The one written as `text`, all of whose digits have to be there.
+  f parse(text: string, hash: Hash): Option<Oid> = Oid::read(text.to_bytes(), hash)
+
+  // The same, from bytes.
+  f read(digits: bytes, hash: Hash): Option<Oid> = if digits.length() != hash.width() * 2 {
+    Option::None
+  } else {
+    match hex::decode(digits) {
+      Result::Ok(raw) => Option::Some(Oid { raw }),
+      Result::Err(_) => Option::None,
+    }
+  }
+
+  f hex(self): string = self.raw.to_hex()
+
+  // Its first digits. See `Store.short` for as many as it takes to be the only one.
+  f short(self, digits: i32 = 7): string = self.raw.to_hex().slice(0, digits)
+
+  f is_zero(self): boolean = self.raw.to_array().all(f(byte) = byte == 0u8)
+}
+
+impl ToString for Oid { f to_string(self) = self.raw.to_hex() }
+
+test "ids are written in hex" {
+  let hash = Hash::Sha1
+  let text = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+  let Option::Some(id) = Oid::parse(text, hash) else { assert(false) }
+  assert(id.hex() == text && "${id}" == text && id.short() == "e69de29")
+  assert(Oid::parse(text, Hash::Sha256) == Option::None)
+  assert(Oid::parse("zz9de29bb2d1d6434b8b29ae775ad8c2e48c5391", hash) == Option::None)
+  for text in [text, text.to_uppercase()] {
+    assert(Oid::read(text.to_bytes(), hash) == Option::Some(id))
+  }
+  for text in ["", "zz" + text.slice(2), text.slice(1), text.slice(0, 39) + ":"] {
+    assert(Oid::read(text.to_bytes(), hash) == Option::None)
+  }
+  assert(!id.is_zero() && hash.zero().is_zero() && Hash::Sha256.zero().raw.length() == 32)
+}

@@ -1,0 +1,57 @@
+// Which refs of one repository go to which of another: `+refs/heads/*:refs/remotes/origin/*`, say. A
+// `*` is for any text, the same on both sides. With `+`, a ref can go back, or somewhere else.
+
+pub struct Refspec { force: boolean, from: string, to: string }
+
+impl Refspec {
+  // `text` as one of these. With no `:`, `to` is "".
+  f parse(text: string): Refspec {
+    let force = text.starts_with("+")
+    let rest = if force { text.slice(1) } else { text }
+    let colon = rest.index_of(":")
+    if colon < 0 {
+      Refspec { force, from: rest, to: "" }
+    } else {
+      Refspec { force, from: rest.slice(0, colon), to: rest.slice(colon + 1) }
+    }
+  }
+
+  // Where the ref `name` goes, if it's one of these.
+  f map(self, name: string): Option<string> {
+    let star = self.from.index_of("*")
+    let (before, after) = if star < 0 {
+      (self.from, "")
+    } else {
+      (self.from.slice(0, star), self.from.slice(star + 1))
+    }
+    if star < 0 {
+      if name == self.from { Option::Some(self.to) } else { Option::None }
+    } else if name.length() < before.length() + after.length()
+      || !name.starts_with(before)
+      || !name.ends_with(after) {
+      Option::None
+    } else {
+      Option::Some(
+        self.to.replace("*", name.slice(before.length(), name.length() - after.length())),
+      )
+    }
+  }
+
+  // Which ref goes to `name`, if one does.
+  f back(self, name: string): Option<string> = if self.to == "" {
+    Option::None
+  } else {
+    Refspec { force: false, from: self.to, to: self.from }.map(name)
+  }
+}
+
+test "maps names" {
+  let spec = Refspec::parse("+refs/heads/*:refs/remotes/origin/*")
+  assert(spec.force && spec.map("refs/heads/a/b") == Option::Some("refs/remotes/origin/a/b"))
+  assert(spec.map("refs/tags/a") == Option::None)
+  assert(Refspec::parse("refs/heads/a-*-z:x/*").map("refs/heads/a-z") == Option::None)
+  assert(Refspec::parse("main:refs/x").map("main") == Option::Some("refs/x"))
+  assert(spec.back("refs/remotes/origin/a/b") == Option::Some("refs/heads/a/b"))
+  assert(spec.back("refs/heads/a") == Option::None && Refspec::parse("a").back("") == Option::None)
+  assert(Refspec::parse("main") == Refspec { force: false, from: "main", to: "" })
+}

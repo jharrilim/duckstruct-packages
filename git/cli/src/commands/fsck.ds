@@ -1,0 +1,144 @@
+use flags::{ FlagError, Flags }
+use git::error::{ GitError }
+use git::fsck
+use git::fsck::{ Line, Order }
+use os
+use root::src::args::{ Usage }
+use root::src::setup::{ Setup }
+
+pub f flags(): Flags =
+  Flags::new("dgit fsck", "Checks that every object is there, and is as it should be.")
+    .switch("tags", "", "Say which tags there are")
+    .switch("root", "", "Say which commits have no parents")
+    .switch(
+      "unreachable",
+      "",
+      "Say what isn't in use, even if something else that isn't leads to it",
+    )
+    .switch("dangling", "", "Say what nothing at all leads to (default)")
+    .switch("no-dangling", "", "Don't")
+    .switch("cache", "", "What's in the index is in use, too: it's so if no objects are given")
+    .switch("no-reflogs", "", "What refs once led to isn't in use")
+    .switch("reflogs", "", "It is (default)")
+    .switch("full", "", "Look at what's in packs and at borrowed objects, too (default)")
+    .switch("no-full", "", "Only look inside objects in files of their own")
+    .switch("connectivity-only", "", "Only check that everything in use is there")
+    .switch("strict", "", "What git once did, but no longer does, is an error")
+    .switch("lost-found", "", "Put what nothing leads to in `.git/lost-found`")
+    .switch("name-objects", "", "Say how to find each object, such as `main~3:src/`")
+    .switch("verbose", "v", "It says no more than usual")
+    .switch("progress", "", "It doesn't show how far it's got")
+    .switch("no-progress", "", "The same")
+    .positional("objects", "What's in use, in place of what refs, logs and the index lead to")
+
+pub f run(
+  setup: Setup,
+  args: [string],
+): Task<Result<i32, GitError | FlagError | ProcessError | Usage>> = checked(
+  setup,
+  args,
+  f(line: Line) = if line.is_answer { print(line.text) } else { os::eprint(line.text) },
+).await?
+
+f checked(
+  setup: Setup,
+  args: [string],
+  tell: f(Line),
+): Task<Result<i32, GitError | FlagError | ProcessError | Usage>> {
+  let given = flags().parse(args)?
+  let repo = setup.open().await?
+  let order = Order {
+    heads: given.rest(),
+    reads: !given.on("connectivity-only"),
+    packed: !given.on("no-full") || given.on("lost-found"),
+    logs: !given.on("no-reflogs") && !given.on("lost-found"),
+    index: given.on("cache"),
+    strict: given.on("strict"),
+    dangling: !given.on("no-dangling"),
+    unreachable: given.on("unreachable"),
+    roots: given.on("root"),
+    tags: given.on("tags"),
+    names: given.on("name-objects"),
+    keeps: given.on("lost-found"),
+  }
+  fsck::run(repo, order, tell).await?
+}
+
+use git::fixture
+use git::oid::{ Hash }
+use os::{ Exit }
+use root::src::compared
+use thread::{ shared }
+
+// What to do to a repository, and what to ask then. `$1` is the file of the object that a name leads to.
+let FILE = "of() { git rev-parse $1 | sed 's#^..#.git/objects/&/#'; }; put() { git hash-object -w --literally -t $1 --stdin; };"
+
+test "finds what git does" {
+  let cases = [
+    ("git reset -q --hard HEAD~2; echo lost | put blob", ""),
+    ("git reset -q --hard HEAD~2; git tag -d v1.10; echo lost | put blob", "--unreachable"),
+    ("git reset -q --hard HEAD~2", "--no-reflogs --root --tags"),
+    ("git repack -q -a -d; git commit-graph write --reachable; git multi-pack-index write", ""),
+    ("rm $(of HEAD:README)", "--name-objects"),
+    ("rm $(of HEAD:README)", "--connectivity-only"),
+    ("rm $(of HEAD~3^{tree})", "--name-objects"),
+    ("rm $(of HEAD~1)", ""),
+    ("rm $(of HEAD~1)", "--no-reflogs --name-objects"),
+    ("rm $(of v1.10)", ""),
+    ("rm $(of HEAD)", "--no-dangling"),
+    ("git checkout -q --orphan new", ""),
+    ("git update-ref --no-deref HEAD feat/one; echo what >.git/refs/heads/bad", ""),
+    ("git symbolic-ref HEAD refs/tags/v1.10", ""),
+    ("printf 'tree x' | put commit; printf '100644 a' | put tree; printf 'x' | put tag", ""),
+    ("git cat-file commit HEAD | sed 's/> /> 0/' | put commit", ""),
+    ("git cat-file commit HEAD | sed '/^author/d' | put commit", "--strict"),
+    ("git cat-file commit HEAD | sed '/^author/d' | put commit", "HEAD"),
+    ("git config fsck.badDate ignore; git cat-file commit HEAD | sed 's/> /> x/' | put commit", ""),
+    ("git cat-file tag v1.10 | sed 's/^tag .*/tag a..b/' | put tag", ""),
+    ("(git cat-file tree HEAD; git cat-file tree HEAD) | put tree", ""),
+    ("printf '%s blob %s\\t.GIT\\n' 100644 $(git rev-parse HEAD:README) | git mktree", "--strict"),
+    (
+      "printf '100644 blob %s\\t.gitmodules\\n' $(printf '[submodule \"..\"]\\nurl=-x\\n' | put blob) | git mktree",
+      "",
+    ),
+    (
+      "git repack -q -a -d; chmod u+w .git/objects/pack/*; printf 'x' | dd of=$(ls .git/objects/pack/*.idx) bs=1 seek=1100 conv=notrunc 2>/dev/null",
+      "--strict",
+    ),
+  ]
+  let shown = f(text: string): string = text.trim().lines().sort().join("\n")
+  for hash in [Hash::Sha1, Hash::Sha256] {
+    with let base = fixture::branched(hash).await? {
+      // (Each object in a file of its own, to take away.)
+      let unpack =
+        "mv .git/objects/pack/*.pack p; rm -f .git/objects/pack/*; git unpack-objects -q <p; rm p"
+      assert(os::run("sh", ["-c", unpack], cwd=base.path, env=fixture::ALWAYS).await?.ok())
+      for (at, (more, args)) in cases.enumerate() where hash == Hash::Sha1 || at % 4 == 0 {
+        with let made = fixture::copied(base).await? {
+          let prepared =
+            os::run("sh", ["-c", FILE + more], cwd=made.path, env=fixture::ALWAYS).await?
+          assert(prepared.ok(), "${more}: ${prepared.stderr.to_text_lossy()}")
+          let args = if args == "" { [] } else { args.split(" ") }
+          let theirs = os::run(
+            "git",
+            ["fsck", "--no-progress"] + args,
+            cwd=made.path,
+            env=fixture::ALWAYS,
+          ).await?
+          let none: [string] = []
+          let said = shared(none)
+          let status = checked(compared::setup_for(made), args, f(line: Line) {
+            if line.is_answer { said.change(f(all) = (all.push(line.text), true)) }
+          }).await?
+          let answers = shown(said.read(f(all) = all).join("\n"))
+          let what = "${more}; fsck ${args.join(" ")}"
+          assert(answers == shown(theirs.stdout.to_text_lossy()), what)
+          assert(
+            theirs.exit == (if status == 0 { Exit::Success } else { Exit::Code { code: status } }),
+            "${what}: ${status}, ${theirs.stderr.to_text_lossy()}",
+          )
+        }
+      }
+    }
+  }
+}

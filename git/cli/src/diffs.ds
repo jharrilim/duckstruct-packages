@@ -1,0 +1,704 @@
+// How differences are shown: the flags that `diff`, `log` and `show` share, and what they print.
+use flags::{ Flags, Parsed }
+use git::basic
+use git::config
+use git::config::{ Config }
+use git::diff
+use git::diff::{ Pair, Source }
+use git::diff::combined
+use git::diff::combined::{ Joined }
+use git::diff::lines
+use git::diff::lines::{ Spaces }
+use git::diff::patch
+use git::diff::show
+use git::diff::show::{ Manner }
+use git::diff::stat
+use git::diff::stat::{ Count, Widths }
+use git::error::{ GitError, fail }
+use git::object
+use git::oid::{ Oid }
+use git::pathspec
+use git::pathspec::{ Pathspec }
+use git::rename
+use git::repository::{ Repo }
+use git::status::{ Change }
+use git::text
+use os
+use out::{ Out }
+use term
+
+pub f with_flags(flags: Flags): Flags = flags
+  .switch("patch", "p", "The lines that changed, with some around them")
+  .switch("unpatched", "u", "The same as -p")
+  .switch("no-patch", "s", "Nothing of what changed")
+  .option("unified", "U", "", "How many lines to have around each change: 3, unless told otherwise")
+  .option("inter-hunk-context", "", "", "How many more may be between changes shown together")
+  .optional(
+    "stat",
+    "",
+    "",
+    "80",
+    "How many lines changed in each file, with a graph. It can have a width",
+  )
+  .option("stat-width", "", "", "How wide that's to be")
+  .option("stat-name-width", "", "", "How wide its names are to be")
+  .option("stat-graph-width", "", "", "How wide its graph is to be")
+  .option("stat-count", "", "", "How many files it's to have")
+  .switch("shortstat", "", "Only the last line of --stat")
+  .switch("numstat", "", "How many lines changed in each file, for programs")
+  .switch("summary", "", "Which files are new, gone or moved, and which have another mode")
+  .switch("patch-with-stat", "", "The same as -p --stat")
+  .switch("raw", "", "The modes and ids of each file, for programs")
+  .switch("patch-with-raw", "", "The same as -p --raw")
+  .switch("name-only", "", "Only the names of files that changed")
+  .switch("name-status", "", "Those, and a letter for what happened to each")
+  .switch("zero", "z", "End names with a 0 byte, not a line's end, and don't quote them")
+  .optional(
+    "find-renames",
+    "M",
+    "",
+    "50",
+    "Find files that were moved, of which this much is the same",
+  )
+  .switch("no-renames", "", "Don't")
+  .option("rename-limit", "l", "", "How many files to compare for that, at most")
+  .optional("find-copies", "C", "", "50", "Find files that were copied")
+  .option(
+    "diff-filter",
+    "",
+    "",
+    "Only files that were Added, Copied, Deleted, Modified, Renamed, or Type-changed. Small letters leave those out",
+  )
+  .option("pick", "S", "", "Only files in which there's more, or less, of this text")
+  .option("pick-lines", "G", "", "Only files with changed lines that this pattern matches")
+  .switch("pickaxe-all", "", "With those, all the files of a commit that has one")
+  .switch("pickaxe-regex", "", "What -S has is a pattern")
+  .switch("reverse-sides", "R", "The other way round")
+  .switch("text", "a", "Compare all files as text")
+  .switch("ignore-all-space", "w", "Lines are the same if only spaces are different")
+  .switch("ignore-space-change", "b", "Or only how many there are")
+  .switch("ignore-space-at-eol", "", "Or only those at their ends")
+  .switch("ignore-cr-at-eol", "", "Or only a `\\r` at their ends")
+  .switch("ignore-blank-lines", "", "Leave out changes that are only empty lines")
+  .switch("function-context", "W", "The whole of each function that changed")
+  .switch("minimal", "", "Take the time to find the fewest changes")
+  .switch("patience", "", "Another way to find them")
+  .switch("histogram", "", "And another")
+  .option("diff-algorithm", "", "", "How to find them: default, myers or minimal")
+  .switch(
+    "indent-heuristic",
+    "",
+    "Go by how far lines are indented when a change could be in several places",
+  )
+  .switch("no-indent-heuristic", "", "Don't")
+  .switch("full-index", "", "Whole ids")
+  .switch("binary", "", "Patches of files that aren't text, too")
+  .optional("abbrev", "", "", "7", "How long ids are to be, at least")
+  .switch("no-abbrev", "", "Whole ids, with --raw")
+  .option("src-prefix", "", "\0", "What old names begin with: `a/`, unless told otherwise")
+  .option("dst-prefix", "", "\0", "What new names begin with")
+  .switch("no-prefix", "", "Nothing")
+  .switch("default-prefix", "", "`a/` and `b/`, whatever the settings say")
+  .optional("relative", "", "\0", "", "Only what's in this folder, and names from there")
+  .switch("no-relative", "", "Everything, whatever `diff.relative` is")
+  .switch("exit-code", "", "End with 1 if anything's different")
+  .switch("quiet", "", "Only that")
+  .switch("no-ext-diff", "", "Which it never uses")
+  .switch("no-textconv", "", "The same")
+  .optional("word-diff", "", "", "plain", "Words, not lines")
+  .switch("check", "", "Only lines that end in spaces, and the like")
+  .optional("submodule", "", "", "log", "What to show of submodules: only `short`")
+  .option("diff-merges", "", "", "What to show of merges")
+
+let OUTPUTS = [
+  "-p",
+  "-u",
+  "--patch",
+  "--stat",
+  "--shortstat",
+  "--numstat",
+  "--summary",
+  "--patch-with-stat",
+  "--raw",
+  "--patch-with-raw",
+  "--name-only",
+  "--name-status",
+]
+
+// `-s` says to print nothing of what those before it do, and then those after it count again.
+pub f prepared(args: [string]): [string] {
+  let nothing: [string] = []
+  let is_none = f(arg: string) = arg == "-s" || arg == "--no-patch"
+  let is_output = f(arg: string) =
+    OUTPUTS.contains(arg)
+      || arg.starts_with("--stat=")
+      || arg.starts_with("-U")
+      || arg.starts_with("--unified=")
+  let own = args.take_while(f(arg) = arg != "--")
+  let kept = for arg in own |nothing| |all| if is_none(arg) {
+    (for other in all where !is_output(other) { other }).push(arg)
+  } else if is_output(arg) {
+    (for other in all where !is_none(other) { other }).push(arg)
+  } else {
+    all.push(arg)
+  }
+  kept + args.slice(own.length())
+}
+
+// What to print, and how.
+pub struct Wanted {
+  patch: boolean,
+  raw: boolean,
+  names: boolean,
+  letters: boolean,
+  graph: boolean,
+  sum: boolean,
+  numbers: boolean,
+  summary: boolean,
+  zero: boolean,
+  manner: Manner,
+  moves: Option<rename::Look>, // `None` for not to look for any
+  widths: Widths,
+  filter: string,
+  pick: Option<Pick>,
+  exit_code: boolean,
+  quiet: boolean,
+  reverse: boolean,
+  whole_raw: boolean,
+}
+
+pub enum Pick { Text { text: bytes, whole: boolean }, Lines { pattern: string, whole: boolean } }
+
+impl Wanted {
+  // Whether there's anything to print.
+  f any(self): boolean =
+    self.patch
+      || self.raw
+      || self.names
+      || self.letters
+      || self.graph
+      || self.sum
+      || self.numbers
+      || self.summary
+
+  // Whether the spaces to ignore may mean that there's nothing different after all.
+  f is_loose(self): boolean =
+    !(self.manner.look.lines.spaces is Spaces::Kept) || self.manner.look.lines.minor
+}
+
+f count_in(text: string, what: string): Result<i32, GitError> {
+  let is_number = text != "" && text.chars().all(f(c) = c >= "0" && c <= "9") && text.length() < 10
+  match text.to_number() {
+    Option::Some(number) => if is_number {
+      number as i32
+    } else {
+      Result::Err(GitError::Invalid { why: "${what} expects a numerical value" })?
+    },
+    Option::None => Result::Err(GitError::Invalid { why: "${what} expects a numerical value" })?,
+  }
+}
+
+// `50%`, `50` and `5` are all half, and `100%` is all. It's out of `rename::ALL`.
+pub f score_in(text: string): Result<i32, GitError> {
+  let digits = if text.ends_with("%") { text.slice(0, text.length() - 1) } else { text }
+  let (whole, part) = match digits.index_of(".") {
+    -1 => (digits, ""),
+    _ => (digits.slice(0, digits.index_of(".")), digits.slice(digits.index_of(".") + 1)),
+  }
+  let is_number = digits != "" && (whole + part).chars().all(f(c) = c >= "0" && c <= "9")
+  if !is_number || digits.length() > 9 {
+    fail(GitError::Invalid { why: "invalid argument to find-renames" })?
+  }
+  let number = match (whole + part).to_number() {
+    Option::Some(n) => n as i64,
+    Option::None => 0i64,
+  }
+  // Without a `%`, it's as if there was a `0.` before it.
+  let scale = if text.ends_with("%") {
+    for _ in 0..part.length() |100i64| |all| all * 10i64
+  } else {
+    for _ in 0..(whole + part).length() |1i64| |all| all * 10i64
+  }
+  if number >= scale { rename::ALL } else { ((rename::ALL as i64) * number / scale) as i32 }
+}
+
+pub f is_colored(config: Config, given: Parsed): boolean {
+  let first = f(values: [string]) = match values.find(f(value) = value != "") {
+    Option::Some(value) => value,
+    Option::None => "",
+  }
+  let setting = f(name: string) =
+    match config.get(name) { Option::Some(value) => value, Option::None => "" }
+  let color = if given.on("no-color") {
+    "never"
+  } else {
+    first([given.get("color"), setting("color.diff"), setting("color.ui"), "auto"])
+  }
+  out::has_colors(color)
+}
+
+// How many columns the terminal has, if what's printed goes to one.
+pub f columns(): i32 {
+  let own = match os::env("COLUMNS") {
+    Option::Some(text) => match text.to_number() {
+      Option::Some(number) => number as i32,
+      Option::None => 0i32,
+    },
+    Option::None => 0i32,
+  }
+  if own > 0 {
+    own
+  } else if os::stdout().is_tty() {
+    match term::size() { Option::Some(size) => size.cols as i32, Option::None => 80i32 }
+  } else {
+    80i32
+  }
+}
+
+// What the flags and the settings ask for. With `usual`, it's a patch if they don't say. `kinds` are the letters
+// that `diff.mnemonicPrefix` has for the sides, and `from` is the folder we're in.
+pub f read(
+  repo: Repo,
+  given: Parsed,
+  usual: boolean,
+  kinds: (string, string),
+  from: string,
+): Result<Wanted, GitError> {
+  let config = repo.config
+  let setting = f(name: string) =
+    match config.get(name) { Option::Some(value) => value, Option::None => "" }
+  for (flag, name) in [
+    ("find-copies", "--find-copies"),
+    ("word-diff", "--word-diff"),
+    ("diff-merges", "--diff-merges"),
+  ] {
+    if given.get(flag) != "" { fail(GitError::Unsupported { what: "`${name}`" })? }
+  }
+  for flag in ["check", "binary", "patience", "function-context"] {
+    if given.on(flag) { fail(GitError::Unsupported { what: "`--${flag}`" })? }
+  }
+  if setting("diff.external") != "" { fail(GitError::Unsupported { what: "`diff.external`" })? }
+  if setting("diff.orderfile") != "" { fail(GitError::Unsupported { what: "`diff.orderFile`" })? }
+  let algorithm = if given.on("histogram") {
+    "histogram"
+  } else if given.get("diff-algorithm") != "" {
+    given.get("diff-algorithm")
+  } else {
+    setting("diff.algorithm")
+  }
+  match algorithm.to_lowercase() {
+    "" | "myers" | "default" | "minimal" | "histogram" => {},
+    "patience" => fail(GitError::Unsupported { what: "`--${algorithm}`" })?,
+    _ => fail(GitError::Invalid {
+      why: "option diff-algorithm accepts \"myers\", \"minimal\", \"patience\" and \"histogram\"",
+    })?,
+  }
+  if ["name-only", "name-status", "no-patch"].count(f(flag) = given.on(flag)) as i32 > 1 {
+    fail(GitError::Invalid {
+      why: "options '--name-only', '--name-status', '--check', and '-s' cannot be used together",
+    })?
+  }
+  let number = f(flag: string, name: string, usual: i32): Result<i32, GitError> =
+    if given.get(flag) != "" { count_in(given.get(flag), "--${flag}")? }
+    else if setting(name) != "" { count_in(setting(name), name)? }
+    else { usual }
+  let spaces = if given.on("ignore-all-space") {
+    Spaces::None
+  } else if given.on("ignore-space-change") {
+    Spaces::Amount
+  } else if given.on("ignore-space-at-eol") {
+    Spaces::Trailing
+  } else if given.on("ignore-cr-at-eol") {
+    Spaces::LineEnds
+  } else {
+    Spaces::Kept
+  }
+  let look = patch::Look {
+    context: number("unified", "diff.context", 3)?,
+    between: number("inter-hunk-context", "diff.interhunkcontext", 0)?,
+    lines: lines::Look {
+      spaces,
+      by_rarest: algorithm.to_lowercase() == "histogram",
+      is_least: given.on("minimal") || algorithm.to_lowercase() == "minimal",
+      by_indent: !given.on("no-indent-heuristic")
+        && (given.on("indent-heuristic") || config.is_on("diff.indentheuristic", true)),
+      minor: given.on("ignore-blank-lines"),
+    },
+  }
+  let own = given.get("relative")
+  let is_relative =
+    !given.on("no-relative") && (own != "\0" || config.is_on("diff.relative", false))
+  let prefix = if !is_relative {
+    ""
+  } else if own == "\0" || own == "" {
+    from
+  } else {
+    own
+  }
+  let plain = given.on("default-prefix")
+  let (one, other) = if given.on("no-prefix") || !plain && config.is_on("diff.noprefix", false) {
+    ("", "")
+  } else if !plain && config.is_on("diff.mnemonicprefix", false) {
+    kinds
+  } else {
+    ("a/", "b/")
+  }
+  let part = f(flag: string, usual: string) =
+    if given.get(flag) == "\0" { usual } else { given.get(flag) }
+  let (before, after) = (part("src-prefix", one), part("dst-prefix", other))
+  let is_turned = given.on("reverse-sides")
+  let abbrev = given.get("abbrev")
+  let manner = Manner {
+    look,
+    before: if is_turned { after } else { before },
+    after: if is_turned { before } else { after },
+    paints: if is_colored(config, given) {
+      Option::Some(show::paints(config)?)
+    } else {
+      Option::None
+    },
+    whole_ids: given.on("full-index"),
+    as_text: given.on("text"),
+    digits: if abbrev == "" {
+      0
+    } else {
+      let size = count_in(abbrev, "--abbrev")?
+      if size < 4 { 4 } else { size }
+    },
+    prefix: prefix.to_bytes(),
+  }
+  let renames = setting("diff.renames").to_lowercase()
+  if ["copies", "copy"].contains(renames)
+    && !given.on("no-renames")
+    && given.get("find-renames") == "" {
+    fail(GitError::Unsupported { what: "`diff.renames` set to `copies`" })?
+  }
+  let moves = if given.on("no-renames")
+    || given.get("find-renames") == "" && renames != "" && !config::is_true(renames) {
+    Option::None
+  } else {
+    let limit = number("rename-limit", "diff.renamelimit", 1000)?
+    let least = if given.get("find-renames") == "" {
+      rename::Look {}.least
+    } else {
+      score_in(given.get("find-renames"))?
+    }
+    Option::Some(rename::Look { least, most: limit })
+  }
+  let stat = given.get("stat")
+  let parts = stat.split(",")
+  let width = f(
+    at: i32,
+    flag: string,
+    name: string,
+    usual: i32,
+  ): Result<i32, GitError> = if given.get(flag) != "" {
+    count_in(given.get(flag), "--${flag}")?
+  }
+  // (`--stat` alone is 80, which stands for the terminal's width.)
+  else if stat != "80" && at < parts.length() && parts[at] != "" {
+    count_in(parts[at], "--stat")?
+  } else if name != "" && setting(name) != "" {
+    count_in(setting(name), name)?
+  } else {
+    usual
+  }
+  let asks = f(flag: string) = given.on(flag)
+  let any =
+    [
+      "patch",
+      "unpatched",
+      "no-patch",
+      "shortstat",
+      "numstat",
+      "summary",
+      "patch-with-stat",
+      "raw",
+      "patch-with-raw",
+      "name-only",
+      "name-status",
+      "quiet",
+    ].any(asks)
+      || stat != ""
+  let pick = if given.get("pick") != "" {
+    if given.on("pickaxe-regex") { fail(GitError::Unsupported { what: "`--pickaxe-regex`" })? }
+    Option::Some(Pick::Text { text: given.get("pick").to_bytes(), whole: given.on("pickaxe-all") })
+  } else if given.get("pick-lines") != "" {
+    Option::Some(Pick::Lines { pattern: given.get("pick-lines"), whole: given.on("pickaxe-all") })
+  } else {
+    Option::None
+  }
+  let quiet = given.on("quiet")
+  let is_brief = given.on("name-only") || given.on("name-status") || given.on("no-patch")
+  let on = f(flag: string) = given.on(flag) && !quiet && !is_brief
+  Wanted {
+    patch: !quiet
+      && !is_brief
+      && (
+        on("patch")
+          || on("unpatched")
+          || on("patch-with-stat")
+          || on("patch-with-raw")
+          || given.get("unified") != ""
+          || !any && usual
+      ),
+    raw: on("raw") || on("patch-with-raw"),
+    names: given.on("name-only") && !quiet,
+    letters: given.on("name-status") && !quiet,
+    graph: !quiet && !is_brief && (stat != "" || on("patch-with-stat")),
+    sum: on("shortstat"),
+    numbers: on("numstat"),
+    summary: on("summary"),
+    zero: given.on("zero"),
+    manner,
+    moves,
+    widths: Widths {
+      all: width(0, "stat-width", "", columns())?,
+      name: width(1, "stat-name-width", "diff.statnamewidth", 0)?,
+      graph: width(3, "stat-graph-width", "diff.statgraphwidth", 0)?,
+      most: width(2, "stat-count", "", 0)?,
+    },
+    filter: given.get("diff-filter"),
+    pick,
+    exit_code: given.on("exit-code") || quiet,
+    quiet,
+    reverse: is_turned,
+    whole_raw: given.on("no-abbrev") || given.on("full-index") && abbrev == "",
+  }
+}
+
+// `pairs` as they're to be shown: those that were moved as one, the other way round, and only the ones asked for.
+pub f settled(source: Source, pairs: [Pair], wanted: Wanted): Task<Result<[Pair], GitError>> {
+  let prefix = wanted.manner.prefix
+  let inside = if prefix.length() == 0 {
+    pairs
+  } else {
+    for pair in pairs where pair.new.path.starts_with(prefix) { pair }
+  }
+  let turned = if wanted.reverse { for pair in inside { show::reversed(pair) } } else { inside }
+  let moved = match wanted.moves {
+    Option::Some(look) => diff::with_moves(source, turned, look).await?,
+    Option::None => turned,
+  }
+  let picked = match wanted.pick {
+    Option::Some(pick) => picked(source, moved, pick, wanted.manner).await?,
+    Option::None => moved,
+  }
+  filtered(picked, wanted.filter)?
+}
+
+f filtered(pairs: [Pair], filter: string): Result<[Pair], GitError> {
+  let letters = filter.chars()
+  match letters.find(f(c) = !"ACDMRTUXB".contains(c.to_uppercase()) && c != "*") {
+    Option::Some(c) => Result::Err(GitError::Invalid {
+      why: "unknown change class '${c}' in --diff-filter=${filter}",
+    })?,
+    Option::None => {},
+  }
+  let named = for c in letters where c != "*" && c == c.to_uppercase() { c }
+  let without = for c in letters where c != c.to_uppercase() { c.to_uppercase() }
+  let fits = f(pair: Pair): boolean {
+    let letter = diff::letter(pair.change)
+    (named.length() == 0 || named.contains(letter)) && !without.contains(letter)
+  }
+  if filter == "" {
+    pairs
+  } else if letters.contains("*") {
+    if pairs.any(fits) { pairs } else { [] }
+  } else {
+    for pair in pairs where fits(pair) { pair }
+  }
+}
+
+f picked(
+  source: Source,
+  pairs: [Pair],
+  pick: Pick,
+  manner: Manner,
+): Task<Result<[Pair], GitError>> {
+  let whole = match pick { Pick::Text { whole } => whole, Pick::Lines { whole } => whole }
+  let found = for pair in pairs {
+    let (ours, theirs) = (source.data(pair.old).await?, source.data(pair.new).await?)
+    let fits = if ours == theirs {
+      false
+    } else {
+      match pick {
+        Pick::Text { text } => times(ours, text) != times(theirs, text),
+        Pick::Lines { pattern } => {
+          let pattern = match basic::pattern(pattern, false, false) {
+            Result::Ok(pattern) => pattern,
+            Result::Err(error) => Result::Err(GitError::Invalid {
+              why: "invalid regex: ${error.message()}",
+            })?,
+          }
+          let is_binary =
+            show::is_binary(source, pair.old, ours) || show::is_binary(source, pair.new, theirs)
+          (manner.as_text || !is_binary) && patch::hunks(ours, theirs, patch::Look {
+            ...manner.look,
+            context: 0,
+          }).any(f(hunk) = hunk.lines.any(f(line) = pattern.is_in(line.text)))
+        },
+      }
+    }
+    { pair, fits }
+  }
+  if whole && found.any(f(one) = one.fits) {
+    pairs
+  } else {
+    for one in found where one.fits { one.pair }
+  }
+}
+
+f times(data: bytes, text: bytes): i32 = data.split(text).length() - 1
+
+// What's to be said of `pairs`, which are `settled`.
+pub f write(
+  out: Out,
+  source: Source,
+  pairs: [Pair],
+  wanted: Wanted,
+): Task<Result<Out, GitError | ProcessError>> = if pairs.length() == 0 {
+  out
+} else {
+  let { manner } = wanted
+  let end = if wanted.zero { b"\0" } else { b"\n" }
+  let own = f(path: bytes) = show::own(path, manner)
+  let name = f(path: bytes) = if wanted.zero { own(path) } else { show::quoted(source, own(path)) }
+  let is_two = f(pair: Pair) = pair.change is Change::Moved || pair.change is Change::Copied
+  let gap = if wanted.zero { b"\0" } else { b"\t" }
+  let lines = if wanted.raw || wanted.letters {
+    for pair in pairs |out| |out| {
+      let score = if is_two(pair) { "${pair.score / 600}".pad_start(3, "0") } else { "" }
+      let letter = (diff::letter(pair.change) + score).to_bytes()
+      let start = if wanted.raw {
+        let mode = f(mode: i32) = object::octal(mode).pad_start(6, "0")
+        let ids =
+          "${raw_id(source, pair.old, wanted).await?} ${raw_id(source, pair.new, wanted).await?}"
+        ":${mode(pair.old.mode)} ${mode(pair.new.mode)} ${ids} ".to_bytes()
+      } else {
+        b""
+      }
+      let names = if is_two(pair) {
+        name(pair.old.path) + gap + name(pair.new.path)
+      } else {
+        name(if pair.new.mode == 0 { pair.old.path } else { pair.new.path })
+      }
+      out.put(start + letter + gap + names + end)?
+    }
+  } else if wanted.names {
+    for pair in pairs |out| |out|
+      out.put(name(if pair.new.mode == 0 { pair.old.path } else { pair.new.path }) + end)?
+  } else {
+    out
+  }
+  let counts = if wanted.graph || wanted.sum || wanted.numbers {
+    let nothing: [Count] = []
+    for pair in pairs |nothing| |all| match stat::count(source, pair, manner).await? {
+      Option::Some(count) => all.push(count),
+      Option::None => all,
+    }
+  } else {
+    []
+  }
+  let numbers = if wanted.numbers {
+    for count in counts |lines| |out| {
+      let start = if count.kind is stat::Kind::Binary {
+        b"-\t-\t"
+      } else {
+        "${count.added}\t${count.gone}\t".to_bytes()
+      }
+      let { old, new } = count.pair
+      out.put(
+        start
+          + (if wanted.zero && is_two(count.pair) {
+            b"\0" + own(old.path) + b"\0" + own(new.path)
+          } else if wanted.zero {
+            own(new.path)
+          } else {
+            stat::name_of(source, count.pair, manner)
+          })
+          + end,
+      )?
+    }
+  } else {
+    lines
+  }
+  let graph = if wanted.graph && counts.length() > 0 {
+    numbers.put(stat::graph(source, counts, manner, wanted.widths))?
+  } else {
+    numbers
+  }
+  let sum = if wanted.sum && counts.length() > 0 { graph.put(stat::sum(counts))? } else { graph }
+  let summary = if wanted.summary {
+    for pair in pairs |b""| |all| all + stat::summary(source, pair, manner)
+  } else {
+    b""
+  }
+  let all = sum.put(summary)?
+  if wanted.patch {
+    let is_after =
+      wanted.raw
+        || wanted.names
+        || wanted.letters
+        || wanted.graph
+        || wanted.sum
+        || wanted.numbers
+        || summary.length() > 0
+    let start = if is_after { all.put(end)? } else { all }
+    for pair in pairs |start| |out| out.put(show::text_of(source, pair, manner).await?)?
+  } else {
+    all
+  }
+}
+
+f raw_id(source: Source, file: diff::File, wanted: Wanted): Task<Result<string, GitError>> {
+  let { digits } = wanted.manner
+  let size = if digits > 0 { digits } else { source.repo.digits().await? }
+  if wanted.whole_raw { file.id.hex() }
+  else if file.id == source.repo.hash.zero() { file.id.hex().slice(0, size) }
+  else { source.repo.store.short(file.id, size).await? }
+}
+
+// What a merge changed: `joined`, next to all of its parents, and how many lines changed since the first, of
+// which `pairs` are the files.
+pub f write_merge(
+  out: Out,
+  source: Source,
+  pairs: [Pair],
+  joined: [Joined],
+  wanted: Wanted,
+  dense: boolean,
+): Task<Result<Out, GitError | ProcessError>> {
+  let { manner } = wanted
+  let only = Wanted { ...wanted, patch: false, raw: false, names: false, letters: false }
+  let start = write(out, source, pairs, only).await?
+  let end = if wanted.zero { b"\0" } else { b"\n" }
+  let is_list = wanted.raw || wanted.names || wanted.letters
+  let listed = if !is_list {
+    start
+  } else {
+    for one in joined |start| |out| {
+      let modes = for file in one.parents.push(one.result) {
+        object::octal(file.mode).pad_start(6, "0")
+      }
+      let ids = for file in one.parents.push(one.result) { raw_id(source, file, wanted).await? }
+      let letters = (for change in one.changes { diff::letter(change) }).join("")
+      let first = if wanted.raw {
+        "${":".repeat(one.parents.length())}${modes.join(" ")} ${ids.join(" ")} "
+      } else {
+        ""
+      }
+      let second = if wanted.names { "" } else { letters + (if wanted.zero { "\0" } else { "\t" }) }
+      let name = if wanted.zero { one.path } else { show::quoted(source, one.path) }
+      out.put((first + second).to_bytes() + name + end)?
+    }
+  }
+  if !wanted.patch || joined.length() == 0 {
+    listed
+  } else {
+    let is_after = is_list || wanted.graph || wanted.sum || wanted.numbers || wanted.summary
+    let start = if is_after { listed.put(end)? } else { listed }
+    for one in joined |start| |out|
+      out.put(combined::text_of(source, one, manner, dense=dense).await?)?
+  }
+}

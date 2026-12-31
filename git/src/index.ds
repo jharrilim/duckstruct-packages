@@ -1,0 +1,778 @@
+// The index: what the next commit will hold. It also has what each file was like when it was last the same
+// as its entry, so that one that hasn't been touched since needn't be read.
+//
+// It's one file, `.git/index`, which is written anew each time. It has "DIRC", its version and how many
+// entries it has; then those, by path; then extensions, each with a name of 4 letters; and a hash of all that.
+use config::{ Config }
+use error::{ GitError, damaged, fail, io, io_if_there }
+use file
+use file::{ Info }
+use oid::{ Hash, Oid }
+use text
+
+// What a file was like when it was last the same as its entry. Times are in seconds, and the
+// nanoseconds after that. All are cut to 32 bits, as there's no room for more.
+pub struct Seen {
+  changed: (u32, u32),
+  modified: (u32, u32),
+  device: u32,
+  inode: u32,
+  user: u32,
+  group: u32,
+  size: u32,
+}
+
+pub let NEVER = Seen {
+  changed: (0u32, 0u32),
+  modified: (0u32, 0u32),
+  device: 0u32,
+  inode: 0u32,
+  user: 0u32,
+  group: 0u32,
+  size: 0u32,
+}
+
+pub struct Entry {
+  path: bytes, // from the top of the working tree
+  mode: i32,
+  id: Oid,
+  stage: i32 = 0, // for a conflict: 1 is what both sides started from, 2 is ours, and 3 is theirs
+  seen: Seen = NEVER,
+  assumed: boolean = false, // said not to change, with `git update-index --assume-unchanged`
+  skipped: boolean = false, // not in the working tree, as with a sparse checkout
+  intended: boolean = false, // only promised, with `git add --intent-to-add`: nothing's in it yet
+}
+
+// What's known of the trees that entries make: `data` is as the file has it, and it's about `of`. Whoever changes an
+// index needn't think of this, as `Index.known` finds out what's changed since.
+pub struct Trees { of: [Entry], data: bytes }
+
+let NO_TREES = Trees { of: [], data: b"" }
+
+// The tree of a folder, and how many entries are in that, with the folders in it.
+pub struct Known { id: Oid, count: i32 }
+
+pub struct Index {
+  version: i32, // 2, 3 or 4
+  entries: [Entry], // by path, and then by stage
+  written: i64, // when its file was, in nanoseconds: 0 if it has none
+  resolved: bytes, // the conflicts that were resolved, as they are in the file
+  trees: Trees = NO_TREES,
+}
+
+pub let EMPTY = Index { version: 2, entries: [], written: 0i64, resolved: b"" }
+
+// What `info` says of a file, as an entry has it.
+pub f seen(info: Info): Seen = Seen {
+  changed: split(info.changed_ns),
+  modified: split(info.modified_ns),
+  device: info.device as u32,
+  inode: info.inode as u32,
+  user: info.user,
+  group: info.group,
+  size: (info.size as i64) as u32,
+}
+
+f split(nanoseconds: i64): (u32, u32) =
+  ((nanoseconds / 1000000000i64) as u32, (nanoseconds % 1000000000i64) as u32)
+
+// So that the file has to be read to know if it's changed: a size of 0 is never gone by.
+pub f doubted(entry: Entry): Entry = Entry { ...entry, seen: Seen { ...entry.seen, size: 0u32 } }
+
+// Whether its file ends in a hash of all that's in it.
+pub f is_summed(config: Config): boolean = !config.is_on("index.skiphash", false)
+
+impl Index {
+  // Where the first entry is that isn't before this path and stage. That may be the end.
+  f place(self, path: bytes, stage: i32 = 0): i32 {
+    let found = while s.0 < s.1 |(0i32, self.entries.length())| |s| {
+      let middle = (s.0 + s.1) / 2
+      let one = self.entries[middle]
+      if one.path < path || one.path == path && one.stage < stage {
+        (middle + 1, s.1)
+      } else {
+        (s.0, middle)
+      }
+    }
+    found.0
+  }
+
+  // The entry for this path, unless there's none or it has a conflict.
+  f get(self, path: bytes): Option<Entry> = match self.entries.get(self.place(path)) {
+    Option::Some(entry) =>
+      if entry.path == path && entry.stage == 0 { Option::Some(entry) } else { Option::None },
+    Option::None => Option::None,
+  }
+
+  // All that it has for this path: more than one if there's a conflict.
+  f stages(self, path: bytes): [Entry] {
+    let (from, to) = self.place_of(path)
+    self.entries.slice(from, to)
+  }
+
+  // Where those start, and where they end.
+  f place_of(self, path: bytes): (i32, i32) {
+    let from = self.place(path)
+    (from, while i < self.entries.length() && self.entries[i].path == path |from| |i| i + 1)
+  }
+
+  // Whether it has anything in the folder `path`.
+  f has_folder(self, path: bytes): boolean {
+    let inside = path + b"/"
+    match self.entries.get(self.place(inside)) {
+      Option::Some(entry) => entry.path.starts_with(inside),
+      Option::None => false,
+    }
+  }
+
+  // Whether a file was written so shortly before the index was that it could have been written again
+  // since, with nothing to show for it. This goes by whole seconds, as git compares no more than those: it
+  // would take a file for unchanged that we know isn't, from the nanoseconds.
+  f is_too_new(self, entry: Entry): boolean =
+    entry.seen != NEVER
+      && entry.stage == 0
+      && (entry.seen.modified.0 as i64) >= self.written / 1000000000i64
+
+  // Where the entries in the folder `path` start, and where they end.
+  f range(self, path: bytes): (i32, i32) = if path.length() == 0 {
+    (0, self.entries.length())
+  } else {
+    // (`0` is what comes after `/`.)
+    (self.place(path + b"/"), self.place(path + b"0"))
+  }
+
+  // The trees that are known of the folders in which nothing has changed since, by their paths: "", or `src/deep`.
+  f known(self, hash: Hash): Map<bytes, Known> {
+    let { of, data } = self.trees
+    let (count, before) = (self.entries.length(), of.length())
+    let start = { i: 0i32, j: 0i32, all: known_in(data, hash) }
+    let done = while (s.i < count || s.j < before) && s.all.length() > 0 |start| |s| {
+      let first =
+        if s.i >= count { 1i32 }
+        else if s.j >= before { -1i32 }
+        else if self.entries[s.i].path == of[s.j].path { 0i32 }
+        else if self.entries[s.i].path < of[s.j].path { -1i32 }
+        else { 1i32 }
+      if first < 0 {
+        { ...s, i: s.i + 1, all: without(s.all, self.entries[s.i].path) }
+      } else if first > 0 {
+        { ...s, j: s.j + 1, all: without(s.all, of[s.j].path) }
+      } else {
+        let is_same =
+          self.entries[s.i].id == of[s.j].id
+            && self.entries[s.i].mode == of[s.j].mode
+            && self.entries[s.i].stage == of[s.j].stage
+            && self.entries[s.i].intended == of[s.j].intended
+        let all = if is_same { s.all } else { without(s.all, self.entries[s.i].path) }
+        { i: s.i + 1, j: s.j + 1, all }
+      }
+    }
+    done.all
+  }
+
+  // With what's known of its trees now.
+  f with_known(self, known: Map<bytes, Known>): Index =
+    Index { ...self, trees: Trees { of: self.entries, data: written_trees(known) } }
+
+  // The sides that conflicts had which have been resolved since.
+  f settled(self, hash: Hash): [Entry] =
+    (for { value } in known(self.resolved, hash.width()) { value }).flatten()
+
+  // The paths that have conflicts.
+  f conflicts(self): [bytes] {
+    let none: [bytes] = []
+    for entry in self.entries where entry.stage > 0 |none| |all| if all.length() > 0
+      && all[all.length() - 1] == entry.path {
+      all
+    } else {
+      all.push(entry.path)
+    }
+  }
+
+  // With `changes`, by path, in place of all it has for those paths. A path with none is taken out. A file
+  // where there was a folder takes that folder's place, and so does a folder where there was a file.
+  f with(self, changes: Map<bytes, [Entry]>): Index {
+    let paths = changes.keys().sort()
+    let added = (for path in paths {
+      match changes.get(path) { Option::Some(entries) => entries, Option::None => [] }
+    }).flatten()
+    // The folders that what's added is in.
+    let folders: Map<bytes, boolean> = [:]
+    let folders = for entry in added |folders| |all| for folder in folders_of(
+      entry.path,
+    ) |all| |all| all.set(folder, true)
+    let files: Map<bytes, boolean> = [:]
+    let files = for entry in added |files| |all| all.set(entry.path, true)
+    // Where the entries are that give way.
+    let same = for path in paths + folders.keys() { self.place_of(path) }
+    let inside = for path in files.keys() { self.range(path) }
+    let gone = (for part in same + inside where part.0 < part.1 { part }).sort_by(f(part) = part.0)
+    let none: [Entry] = []
+    let start = { part: 0i32, kept: none, sides: none }
+    let done = if gone.length() == 0 {
+      { ...start, kept: self.entries }
+    } else {
+      for i in 0..self.entries.length() |start| |s| {
+        let part = while n < gone.length() && gone[n].1 <= i |s.part| |n| n + 1
+        let entry = self.entries[i]
+        if part == gone.length() || gone[part].0 > i {
+          { ...s, part, kept: s.kept.push(entry) }
+        } else if entry.stage > 0 {
+          { ...s, part, sides: s.sides.push(entry) }
+        } else {
+          { ...s, part }
+        }
+      }
+    }
+    Index {
+      ...self,
+      entries: if added.length() == 0 { done.kept } else { merged(done.kept, added) },
+      resolved: with_resolved(self.resolved, done.sides, added),
+    }
+  }
+}
+
+// `resolved` with those of `lost` that were part of a conflict which `added` has no more: so that it can be
+// brought back.
+f with_resolved(resolved: bytes, lost: [Entry], added: [Entry]): bytes {
+  let sides = for entry in lost where !added.any(f(one) = one.path == entry.path && one.stage > 0) {
+    entry
+  }
+  if sides.length() == 0 {
+    resolved
+  } else {
+    let all = for side in sides |known(resolved, side_width(sides))| |all| {
+      let old = match all.get(side.path) { Option::Some(old) => old, Option::None => [] }
+      let rest = for entry in old where entry.stage != side.stage { entry }
+      all.set(side.path, rest.push(side).sort_by(f(entry) = entry.stage))
+    }
+    for path in all.keys().sort() |b""| |out| {
+      let its = match all.get(path) { Option::Some(its) => its, Option::None => [] }
+      let modes = for stage in 1..=3 |b""| |out| {
+        let mode = match its.find(f(entry) = entry.stage == stage) {
+          Option::Some(entry) => entry.mode,
+          Option::None => 0,
+        }
+        out + octal(mode).to_bytes() + b"\0"
+      }
+      let ids = for entry in its |b""| |out| out + entry.id.raw
+      out + path + b"\0" + modes + ids
+    }
+  }
+}
+
+// Without the folders that `path` is in.
+f without(known: Map<bytes, Known>, path: bytes): Map<bytes, Known> =
+  for folder in folders_of(path) |known.remove(b"")| |all| all.remove(folder)
+
+// More folders in each other than a path has room for.
+let DEEPEST = 2048
+
+// What the extension `TREE` says. For each folder it has a name, how many entries are in it, how many folders come
+// next that are in it, and its tree's id. If the count is -1, the tree isn't known, and there's no id. If that's not how
+// it is, nothing is known: it's only there as a help.
+f known_in(data: bytes, hash: Hash): Map<bytes, Known> {
+  let none: Map<bytes, Known> = [:]
+  if data.length() == 0 {
+    none
+  } else {
+    let read = known_at(data, 0, b"", none, hash, 0)
+    if read.at == data.length() { read.all } else { none }
+  }
+}
+
+// The same for what's at `at` there, which is in the folder `outer`. The next is at `at` in what it gives: -1 if it
+// makes no sense.
+f known_at(
+  data: bytes,
+  at: i32,
+  outer: bytes,
+  all: Map<bytes, Known>,
+  hash: Hash,
+  depth: i32,
+): { at: i32, all: Map<bytes, Known> } {
+  let zero = text::find(data, 0u8, at)
+  let space = if zero < 0 { -1 } else { text::find(data, text::SPACE, zero) }
+  let end = if space < 0 { -1 } else { text::find(data, 10u8, space) }
+  let inside = if end < 0 { Option::None } else { text::decimal(data.slice(space + 1, end)) }
+  match inside {
+    Option::Some(inside) => {
+      let name = data.slice(at, zero)
+      let is_odd = depth > DEEPEST || depth > 0 && (name.length() == 0 || name.contains(b"/"))
+      let path = if outer.length() == 0 { name } else { outer + b"/" + name }
+      let next = end + 1 + hash.width()
+      let start = match text::decimal(data.slice(zero + 1, space)) {
+        Option::Some(count) => if is_odd || next > data.length() || count > 0x7fffffffi64 {
+          { at: -1, all }
+        } else {
+          let id = Oid { raw: data.slice(end + 1, next) }
+          { at: next, all: all.set(path, Known { id, count: count as i32 }) }
+        },
+        Option::None => { at: if is_odd { -1 } else { end + 1 }, all },
+      }
+      (while s.left > 0i64 && s.read.at >= 0 |{ left: inside, read: start }| |s| {
+        left: s.left - 1i64,
+        read: if s.read.at >= data.length() {
+          { ...s.read, at: -1 }
+        } else {
+          known_at(data, s.read.at, path, s.read.all, hash, depth + 1)
+        },
+      }).read
+    },
+    Option::None => { at: -1, all },
+  }
+}
+
+// `known` as the extension has it. The folders that a known one is in are there, too.
+f written_trees(known: Map<bytes, Known>): bytes = if known.length() == 0 {
+  b""
+} else {
+  let none: Map<bytes, boolean> = [:]
+  let paths = for path in known.keys() |none| |all| for folder in folders_of(path) |all.set(
+    path,
+    true,
+  )| |all| all.set(folder, true)
+  let inside: Map<bytes, [bytes]> = [:]
+  let inside = for path in paths.keys().sort() where path.length() > 0 |inside| |all| {
+    let outer = outer_of(path)
+    all.update(outer, [], f(names) = names.push(path))
+  }
+  written_tree(known, inside, b"")
+}
+
+// The folder that the folder `path` is in, or "".
+f outer_of(path: bytes): bytes =
+  match folders_of(path).last() { Option::Some(folder) => folder, Option::None => b"" }
+
+f written_tree(known: Map<bytes, Known>, inside: Map<bytes, [bytes]>, path: bytes): bytes {
+  let outer = outer_of(path)
+  let name = if outer.length() == 0 { path } else { path.slice(outer.length() + 1) }
+  // (Git has the shorter names first.)
+  let inner = inside.get_or(path, []).sort_by(f(path) = path.length())
+  let (count, id) = match known.get(path) {
+    Option::Some(one) => (one.count, one.id.raw),
+    Option::None => (-1, b""),
+  }
+  let start = name + "\0${count} ${inner.length()}\n".to_bytes() + id
+  for one in inner |start| |out| out + written_tree(known, inside, one)
+}
+
+f side_width(sides: [Entry]): i32 = sides[0].id.raw.length()
+
+f octal(mode: i32): string = if mode < 8 { "${mode}" } else { octal(mode >> 3) + "${mode & 7}" }
+
+// The sides of each conflict in `resolved`, by path. For each it has the path, three modes in octal, and the
+// ids of those that aren't 0. If that's not how it is, there's nothing: it's only there as a help.
+f known(resolved: bytes, width: i32): Map<bytes, [Entry]> {
+  let none: Map<bytes, [Entry]> = [:]
+  let nothing: [Entry] = []
+  let read = while s.at >= 0 && s.at < resolved.length() |{ at: 0i32, all: none }| |s| {
+    let name_end = text::find(resolved, 0u8, s.at)
+    let path = if name_end < 0 { b"" } else { resolved.slice(s.at, name_end) }
+    let first = { at: name_end + 1, sides: nothing }
+    let modes = for stage in 1..=3 |first| |m| {
+      let end = if m.at <= 0 { -1 } else { text::find(resolved, 0u8, m.at) }
+      let mode = if end < 0 {
+        Option::None
+      } else {
+        text::number_in(resolved.slice(m.at, end), 8i64)
+      }
+      match mode {
+        Option::Some(mode) => {
+          at: end + 1,
+          sides: if mode == 0i64 {
+            m.sides
+          } else {
+            m.sides.push(Entry { path, mode: mode as i32, id: Oid { raw: b"" }, stage })
+          },
+        },
+        Option::None => { at: 0, sides: nothing },
+      }
+    }
+    let next = modes.at + modes.sides.length() * width
+    if modes.at <= 0 || next > resolved.length() {
+      { at: -1, all: none }
+    } else {
+      let its = for i in 0..modes.sides.length() {
+        let from = modes.at + i * width
+        Entry { ...modes.sides[i], id: Oid { raw: resolved.slice(from, from + width) } }
+      }
+      { at: next, all: s.all.set(path, its) }
+    }
+  }
+  read.all
+}
+
+// The folders that `path` is in: `a` and `a/b`, for `a/b/c`.
+pub f folders_of(path: bytes): [bytes] {
+  let none: [bytes] = []
+  let read = while s.at >= 0 |{ at: text::find(path, 47u8, 0), all: none }| |s|
+    { at: text::find(path, 47u8, s.at + 1), all: s.all.push(path.slice(0, s.at)) }
+  read.all
+}
+
+// Both of these, which are in order and have no path in common, in order.
+pub f merged(one: [Entry], other: [Entry]): [Entry] {
+  let none: [Entry] = []
+  let start = { at: 0i32, all: none }
+  let done = for entry in one |start| |s| {
+    let next = while n.at < other.length() && other[n.at].path < entry.path |s| |n|
+      { at: n.at + 1, all: n.all.push(other[n.at]) }
+    { at: next.at, all: next.all.push(entry) }
+  }
+  done.all + other.slice(done.at)
+}
+
+// The index in the file `path`. It's an empty one if there's no such file.
+// With `summed`, the hash at its end has to be right: it takes as long as all the rest, so that's only for `fsck`, as with
+// git.
+pub f open(path: string, hash: Hash, summed: boolean = false): Task<Result<Index, GitError>> {
+  // (The time comes first: if the file is replaced between the two, more is checked than need be.)
+  let info = io_if_there(file::info(path).await)?
+  let data = io_if_there(file::read_bytes(path).await)?
+  match (info, data) {
+    (Option::Some(info), Option::Some(data)) => Index {
+      ...read(data, hash, path, summed=summed)?,
+      written: info.modified_ns,
+    },
+    _ => EMPTY,
+  }
+}
+
+let ZEROS = b"\0\0\0\0\0\0\0\0"
+
+let EXTENDED = 0x4000
+let ASSUMED = 0x8000
+let SKIPPED = 0x4000
+let INTENDED = 0x2000
+
+pub f read(
+  data: bytes,
+  hash: Hash,
+  what: string,
+  summed: boolean = false,
+): Result<Index, GitError> {
+  let end = data.length() - hash.width()
+  if end < 12 || data.slice(0, 4) != b"DIRC" { damaged(what, "it isn't an index")? }
+  let version = data.read_u32_be(4)
+  if version < 2u32 || version > 4u32 {
+    fail(GitError::Unsupported { what: "version ${version} of the index" })?
+  }
+  // (With `index.skipHash`, there's none.)
+  let sum = data.slice(end)
+  if summed && sum != hash.zero().raw && hash.of(data.slice(0, end)) != sum {
+    damaged(what, "it isn't what was written: its hash is another")?
+  }
+  let count = data.read_u32_be(8)
+  // (Each takes at least this many bytes, so this keeps the count sensible.)
+  if (count as i64) * ((44 + hash.width()) as i64) > (end as i64) {
+    damaged(what, "it ends too early")?
+  }
+  let none: [Entry] = []
+  let read = for _ in 0..(count as i32) |{ at: 12i32, before: b"", stage: 0i32, all: none }| |s| {
+    let (entry, next) = entry_at(data, s.at, end, version as i32, hash, s.before, what)?
+    if entry.path < s.before
+      || entry.path == s.before && entry.stage <= s.stage && s.all.length() > 0 {
+      damaged(what, "its entries aren't in order")?
+    }
+    { at: next, before: entry.path, stage: entry.stage, all: s.all.push(entry) }
+  }
+  let { resolved, trees } = extensions(data, read.at, end, what)?
+  Index {
+    version: version as i32,
+    entries: read.all,
+    written: 0i64,
+    resolved,
+    trees: Trees { of: read.all, data: trees },
+  }
+}
+
+// The entry at `at`, and where the next is. `before` is the path of the one before it.
+f entry_at(
+  data: bytes,
+  at: i32,
+  end: i32,
+  version: i32,
+  hash: Hash,
+  before: bytes,
+  what: string,
+): Result<(Entry, i32), GitError> {
+  let flags_at = at + 40 + hash.width()
+  if flags_at + 4 > end { damaged(what, "it ends partway through an entry")? }
+  let n = f(i: i32): u32 = data.read_u32_be(at + 4 * i)
+  let flags = data.read_u16_be(flags_at) as i32
+  let is_extended = flags & EXTENDED != 0
+  if is_extended && version < 3 { damaged(what, "an entry has flags that its version hasn't")? }
+  let more = if is_extended { data.read_u16_be(flags_at + 2) as i32 } else { 0 }
+  if more & (0xffff - SKIPPED - INTENDED) != 0 {
+    fail(GitError::Unsupported { what: "an entry in the index with the flags ${more}" })?
+  }
+  let start = if is_extended { flags_at + 4 } else { flags_at + 2 }
+  let (path, next) = if version == 4 {
+    // Only what's after the start it shares with the one before is written.
+    let (cut, from) = count_at(data, start, end, what)?
+    let zero = text::find(data, 0u8, from)
+    if zero < 0 || zero >= end || cut > before.length() {
+      damaged(what, "a path in it makes no sense")?
+    }
+    (before.slice(0, before.length() - cut) + data.slice(from, zero), zero + 1)
+  } else {
+    let zero = text::find(data, 0u8, start)
+    if zero < 0 || zero >= end { damaged(what, "it ends partway through a path")? }
+    // (From 1 to 8 zeros follow, to where a multiple of 8 bytes have been used.)
+    (data.slice(start, zero), at + ((zero - at + 8) / 8) * 8)
+  }
+  if path.length() == 0 || next > end { damaged(what, "an entry has no path, or doesn't end")? }
+  let entry = Entry {
+    path,
+    mode: n(6) as i32,
+    id: Oid { raw: data.slice(at + 40, flags_at) },
+    stage: (flags >> 12) & 3,
+    seen: Seen {
+      changed: (n(0), n(1)),
+      modified: (n(2), n(3)),
+      device: n(4),
+      inode: n(5),
+      user: n(7),
+      group: n(8),
+      size: n(9),
+    },
+    assumed: flags & ASSUMED != 0,
+    skipped: more & SKIPPED != 0,
+    intended: more & INTENDED != 0,
+  }
+  (entry, next)
+}
+
+// A number as version 4 writes it, 7 bits to a byte, and where it ends.
+f count_at(data: bytes, at: i32, end: i32, what: string): Result<(i32, i32), GitError> {
+  if at >= end { damaged(what, "it ends partway through an entry")? }
+  let first = data[at] as i32
+  let read = while s.more |{ at: at + 1, value: first & 127, more: first >= 128 }| |s| {
+    if s.at >= end || s.value > 0xffffff { damaged(what, "a number in it is too large")? }
+    let byte = data[s.at] as i32
+    { at: s.at + 1, value: ((s.value + 1) << 7) + (byte & 127), more: byte >= 128 }
+  }
+  (read.value, read.at)
+}
+
+// Goes through the extensions, and gives those we keep. The others are there to make git quicker, so it
+// does without them: they'd be wrong once the entries change.
+f extensions(
+  data: bytes,
+  from: i32,
+  end: i32,
+  what: string,
+): Result<{ resolved: bytes, trees: bytes }, GitError> {
+  let read = while s.at < end |{ at: from, resolved: b"", trees: b"" }| |s| {
+    let size = if s.at + 8 > end { 0xffffffffu32 } else { data.read_u32_be(s.at + 4) }
+    if (size as i64) > ((end - s.at - 8) as i64) {
+      damaged(what, "it ends partway through an extension")?
+    }
+    let name = data.slice(s.at, s.at + 4)
+    let next = s.at + 8 + (size as i32)
+    // One whose name starts with a small letter changes what the entries mean.
+    if name[0] < 65u8 || name[0] > 90u8 {
+      let kind = match name.to_text_lossy() {
+        "link" => "a split index",
+        "sdir" => "a sparse index",
+        _ => "an index with the extension `${name.to_text_lossy()}`",
+      }
+      fail(GitError::Unsupported { what: kind })?
+    }
+    let inside = f(old: bytes, own: bytes): bytes =
+      if name == own { data.slice(s.at + 8, next) } else { old }
+    { at: next, resolved: inside(s.resolved, b"REUC"), trees: inside(s.trees, b"TREE") }
+  }
+  { resolved: read.resolved, trees: read.trees }
+}
+
+// The bytes of its file. Without `summed`, it has zeros where its hash goes.
+pub f write(index: Index, hash: Hash, summed: boolean = true): bytes {
+  let is_extended = index.entries.any(f(one) = one.skipped || one.intended)
+  let version = if index.version == 4 { 4 } else if is_extended { 3 } else { 2 }
+  let head =
+    b"DIRC" + (version as u32).to_be_bytes() + (index.entries.length() as u32).to_be_bytes()
+  let body = for entry in index.entries |{ out: head, before: b"" }| |s| {
+    let more =
+      (if entry.skipped { SKIPPED } else { 0 }) | (if entry.intended { INTENDED } else { 0 })
+    let length = entry.path.length()
+    let flags =
+      (if entry.assumed { ASSUMED } else { 0 })
+        | (if more != 0 { EXTENDED } else { 0 })
+        | (entry.stage << 12)
+        | (if length > 0xfff { 0xfff } else { length })
+    let seen = entry.seen
+    let own =
+      s.out
+        + [
+          seen.changed.0,
+          seen.changed.1,
+          seen.modified.0,
+          seen.modified.1,
+          seen.device,
+          seen.inode,
+          entry.mode as u32,
+          seen.user,
+          seen.group,
+          seen.size,
+        ].to_be_bytes()
+        + entry.id.raw
+        + (flags as u16).to_be_bytes()
+        + (if more != 0 { (more as u16).to_be_bytes() } else { b"" })
+    let out = if version == 4 {
+      let same = while i < length
+        && i < s.before.length()
+        && entry.path[i] == s.before[i] |0i32| |i| i + 1
+      own + count(s.before.length() - same) + entry.path.slice(same) + b"\0"
+    } else {
+      let used = 42 + hash.width() + (if more != 0 { 2 } else { 0 }) + length
+      own + entry.path + ZEROS.slice(0, 8 - used % 8)
+    }
+    { out, before: entry.path }
+  }
+  let extension = f(name: bytes, inside: bytes): bytes = if inside.length() == 0 {
+    b""
+  } else {
+    name + (inside.length() as u32).to_be_bytes() + inside
+  }
+  let trees = if index.trees.data.length() == 0 { b"" } else { written_trees(index.known(hash)) }
+  let all = body.out + extension(b"TREE", trees) + extension(b"REUC", index.resolved)
+  all + (if summed { hash.of(all) } else { hash.zero().raw })
+}
+
+f count(value: i32): bytes {
+  let done = while s.left > 0 |{ left: value >> 7, out: [(value & 127) as u8].to_bytes() }| |s|
+    { left: (s.left - 1) >> 7, out: [(((s.left - 1) & 127) | 128) as u8].to_bytes() + s.out }
+  done.out
+}
+
+use fixture
+use object
+use path
+
+test "reads and writes what git does, in each version" {
+  for hash in [Hash::Sha1, Hash::Sha256] {
+    with let made = fixture::history(hash).await? {
+      let path = made.path + "/.git/index"
+      for version in [2, 3, 4] {
+        // (Version 3 is only for entries that need it.)
+        if version == 3 {
+          file::write(made.path + "/later", "").await?
+          made.git(["add", "--intent-to-add", "later"]).await?
+          made.git(["update-index", "--assume-unchanged", "README"]).await?
+        }
+        made.git(["update-index", "--index-version", "${version}", "--force-write-index"]).await?
+        let data = file::read_bytes(path).await?
+        let index = read(data, hash, path)?
+        assert(index.version == version)
+        let shown = (for one in index.entries {
+          "${object::octal(one.mode)} ${one.id} ${one.stage}\t".to_bytes() + one.path + b"\0"
+        })
+        assert(
+          (for one in shown |b""| |all| all + one)
+            == made.git(["ls-files", "-s", "-z"]).await?.to_bytes(),
+        )
+        // It's the same but for git's extensions, which come after the entries.
+        // Git doesn't know the top's tree once there's a file that's only promised.
+        let known = index.known(hash)
+        let folders = made.git(["ls-tree", "-r", "-t", "-d", "--name-only", "HEAD"]).await?.lines()
+        assert(known.length() == folders.length() + (if version == 2 { 1 } else { 0 }))
+        for { key, value } in known {
+          let id = made.git(["rev-parse", "HEAD:${key.to_text_lossy()}"]).await?.trim()
+          assert(value.id.hex() == id)
+          let (from, to) = index.range(key)
+          assert(value.count == to - from)
+        }
+        assert(written_trees(known) == index.trees.data)
+        let written = write(index, hash)
+        let length = write(Index { ...index, trees: NO_TREES }, hash).length() - hash.width()
+        assert(written.slice(0, length) == data.slice(0, length))
+        assert(read(written, hash, path)?.entries == index.entries)
+
+        file::write_bytes(path, write(index, hash, summed=false)).await?
+        assert(made.git(["ls-files", "-s", "-z"]).await?.length() > 0)
+        file::write_bytes(path, written).await?
+        made.git(["fsck", "--strict"]).await?
+      }
+    }
+  }
+}
+
+test "a damaged index is an error" {
+  with let made = fixture::empty(Hash::Sha1).await? {
+    for name in ["a", "b", "c"] { file::write(made.path + "/" + name, name).await? }
+    made.git(["add", "."]).await?
+    let data = file::read_bytes(made.path + "/.git/index").await?
+    let sum = data.length() - 20
+    for at in 0..sum {
+      for bit in [1u8, 128u8] {
+        let changed = data.slice(0, at) + [data[at] ^ bit].to_bytes() + data.slice(at + 1, sum)
+        assert(read(changed + data.slice(sum), Hash::Sha1, "it", summed=true) is Result::Err)
+        // Even one whose hash is right gives an error or some entries, and never stops the program.
+        let _ = read(changed + Hash::Sha1.of(changed), Hash::Sha1, "it")
+      }
+      assert(read(data.slice(0, at), Hash::Sha1, "it") is Result::Err)
+    }
+  }
+}
+
+test "knows which trees haven't changed" {
+  with let made = fixture::empty(Hash::Sha1).await? {
+    for path in ["a/b/c", "a/b/d", "a/e", "f/g", "h"] {
+      file::make_folder(path::parent(made.path + "/" + path)).await?
+      file::write(made.path + "/" + path, path).await?
+    }
+    made.git(["add", "."]).await?
+    made.git(["write-tree"]).await?
+    let path = made.path + "/.git/index"
+    let index = open(path, Hash::Sha1).await?
+    let known = f(index: Index): string = (for path in index.known(Hash::Sha1).keys().sort() {
+      "/" + path.to_text_lossy()
+    }).join(" ")
+    assert(known(index) == "/ /a /a/b /f")
+    let changed = f(path: bytes, entries: [Entry]) = known(index.with([path: entries]))
+    let new = f(path: bytes) = changed(path, [one(path)])
+    assert(new(b"h") == "/a /a/b /f" && new(b"a/b/x") == "/f" && new(b"a/x") == "/a/b /f")
+    assert(new(b"a/b/d") == "/f" && changed(b"a/e", []) == "/a/b /f" && new(b"z") == "/a /a/b /f")
+    // One that's all gone isn't known, nor what it was in.
+    assert(changed(b"f/g", []) == "/a /a/b" && new(b"a") == "/f")
+    let kept = Index { ...index, entries: for entry in index.entries { doubted(entry) } }
+    assert(known(kept) == known(index) && known(Index { ...index, entries: [] }) == "")
+    // What makes no sense is as if it weren't there.
+    let { data } = index.trees
+    for at in 0..data.length() {
+      let other = f(data: bytes) = known(Index { ...index, trees: Trees { ...index.trees, data } })
+      assert(other(data.slice(0, at)) == "")
+      other(data.slice(0, at) + b"9" + data.slice(at + 1))
+      other(data.slice(0, at) + b"\0" + data.slice(at))
+    }
+  }
+}
+
+f one(path: bytes, stage: i32 = 0): Entry =
+  Entry { path, mode: object::FILE, id: Hash::Sha1.zero(), stage }
+
+test "changes take the place of what was there" {
+  let index = Index {
+    ...EMPTY,
+    entries: for path in [b"a", b"b/c", b"b/d", b"b.x", b"e"].sort() { one(path) },
+  }
+  let shown = f(index: Index) =
+    (for entry in index.entries { "${entry.path.to_text_lossy()}:${entry.stage}" }).join(" ")
+  assert(shown(index) == "a:0 b.x:0 b/c:0 b/d:0 e:0")
+  assert(shown(index.with([b"b/c": [], b"f": [one(b"f")]])) == "a:0 b.x:0 b/d:0 e:0 f:0")
+  // A file for a folder, and a folder for a file.
+  assert(shown(index.with([b"b": [one(b"b")]])) == "a:0 b:0 b.x:0 e:0")
+  assert(shown(index.with([b"a/x/y": [one(b"a/x/y")]])) == "a/x/y:0 b.x:0 b/c:0 b/d:0 e:0")
+  let torn = index.with([b"e": [one(b"e", stage=1), one(b"e", stage=3)]])
+  assert(shown(torn) == "a:0 b.x:0 b/c:0 b/d:0 e:1 e:3")
+  assert(
+    torn.conflicts() == [b"e"] && torn.get(b"e") is Option::None && torn.stages(b"e").length() == 2,
+  )
+  assert(
+    torn.get(b"b/d") == Option::Some(one(b"b/d"))
+      && torn.has_folder(b"b")
+      && !torn.has_folder(b"a"),
+  )
+}

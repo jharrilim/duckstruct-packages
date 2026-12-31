@@ -1,0 +1,342 @@
+// Where another repository is, as people write it, and the settings that are for some addresses only.
+use os
+use root::src::config::{ Config }
+use root::src::error::{ GitError, fail }
+use url
+use url::{ Url }
+
+// `address`, once the settings `url.<this>.insteadOf = <that>` have changed how it starts. The longest that
+// fits counts.
+pub f rewritten(config: Config, address: string): string = changed(config, address, ".insteadof")
+
+// The same for pushing to it, where `url.<this>.pushInsteadOf = <that>` counts more.
+pub f for_push(config: Config, address: string): string {
+  let own = changed(config, address, ".pushinsteadof")
+  if own == address { rewritten(config, address) } else { own }
+}
+
+f changed(config: Config, address: string, key: string): string {
+  let none = { length: -1, base: "" }
+  let best = for { name, value } in config.section("url") where name.ends_with(
+    key,
+  ) |none| |best| match value {
+    Option::Some(start) => if address.starts_with(start) && start.length() > best.length {
+      { length: start.length(), base: name.slice(0, name.length() - key.length()) }
+    } else {
+      best
+    },
+    Option::None => best,
+  }
+  if best.length < 0 { address } else { best.base + address.slice(best.length) }
+}
+
+// How `address` is shown: without a user or a password.
+pub f shown(address: string): string {
+  let start = address.index_of("://")
+  if start < 0 {
+    let (at, colon, slash) = (address.index_of("@"), address.index_of(":"), address.index_of("/"))
+    let is_host = colon >= 0 && (slash < 0 || colon < slash)
+    if is_host && at >= 0 && at < colon { address.slice(at + 1) } else { address }
+  } else {
+    let rest = address.slice(start + 3)
+    let slash = rest.index_of("/")
+    let host = if slash < 0 { rest } else { rest.slice(0, slash) }
+    let parts = host.split("@")
+    address.slice(0, start + 3) + parts[parts.length() - 1] + rest.slice(host.length())
+  }
+}
+
+// How a repository is reached.
+pub enum Way { Http, Ssh }
+
+pub f way_to(address: string): Result<Way, GitError> {
+  let mark = address.index_of("://")
+  let colon = address.index_of(":")
+  let slash = address.index_of("/")
+  if mark >= 0 {
+    let scheme = address.slice(0, mark).to_lowercase()
+    match scheme {
+      "http" => Way::Http,
+      "https" => Way::Http,
+      "ssh" => Way::Ssh,
+      "git+ssh" => Way::Ssh,
+      "ssh+git" => Way::Ssh,
+      _ => Result::Err(GitError::Unsupported { what: "a remote at ${scheme}://" })?,
+    }
+  } else if address.slice(colon).starts_with("::") {
+    Result::Err(GitError::Unsupported {
+      what: "a remote that `git-remote-${address.slice(0, colon)}` reaches",
+    })?
+  } else if colon > 0 && (slash < 0 || slash > colon) {
+    // `git@example.com:path`, or `example.com:path`
+    Way::Ssh
+  } else {
+    Result::Err(GitError::Unsupported { what: "a remote that's a folder (${address})" })?
+  }
+}
+
+// `address`, which is one for HTTP.
+pub f parsed(address: string): Result<Url, GitError> = match url::parse(address) {
+  Result::Ok(value) => {
+    if value.host == "" { fail(GitError::Invalid { why: "`${shown(address)}` has no host" })? }
+    value
+  },
+  Result::Err(error) => Result::Err(GitError::Invalid {
+    why: "`${shown(address)}` isn't an address: ${error.reason}",
+  })?,
+}
+
+// What `ssh` is told: who to be there, and where. `port` is "" if the address has none.
+pub struct Place { host: string, port: string, path: string }
+
+// `address`, which is one for SSH: `ssh://git@example.com:22/ducks.git`, or `git@example.com:ducks.git`.
+pub f place_in(address: string): Result<Place, GitError> {
+  let mark = address.index_of("://")
+  let whole = if mark >= 0 { url::decode(address.slice(mark + 3)) } else { address }
+  // (An address of IPv6 has colons too, and is in brackets.)
+  let open = whole.index_of("[")
+  let close = whole.index_of("]")
+  let has_brackets =
+    close > 0
+      && (
+        open == 0
+          || open > 0 && whole.slice(open - 1, open) == "@" && !whole.slice(0, open).contains("/")
+      )
+  let from = if has_brackets { close + 1 } else { 0 }
+  let end = whole.slice(from).index_of(if mark >= 0 { "/" } else { ":" })
+  let end = if end < 0 { whole.length() } else { from + end }
+  let path = whole.slice(if mark >= 0 { end } else { end + 1 })
+  // Without what's before a `~`, which is somebody's home.
+  let path = if path.starts_with("/~") { path.slice(1) } else { path }
+  let (before, inside, after) = if has_brackets {
+    (whole.slice(0, open), whole.slice(open + 1, close), whole.slice(close + 1, end))
+  } else {
+    ("", whole.slice(0, end), "")
+  }
+  let colon = inside.last_index_of(":")
+  let is_one = colon >= 0 && inside.index_of(":") == colon
+  let (host, port) = if after.starts_with(":") {
+    (inside, after.slice(1))
+  } else if is_one {
+    (inside.slice(0, colon), inside.slice(colon + 1))
+  } else {
+    (inside, "")
+  }
+  let port_is_fine = port.chars().all(f(digit) = "0123456789".contains(digit))
+  if host == "" || !port_is_fine {
+    fail(GitError::Invalid { why: "`${shown(address)}` isn't an address" })?
+  }
+  // (These would be taken for flags.)
+  if (before + host).starts_with("-") {
+    fail(GitError::Invalid { why: "strange hostname '${before + host}' blocked" })?
+  }
+  if path.starts_with("-") {
+    fail(GitError::Invalid { why: "strange pathname '${path}' blocked" })?
+  }
+  if path == "" { fail(GitError::Invalid { why: "`${shown(address)}` has no path" })? }
+  Place { host: before + host, port, path }
+}
+
+// It's an error if the settings, or the environment, say not to use `scheme`.
+pub f allowed(config: Config, scheme: string): Result<boolean, GitError> {
+  let may = match os::env("GIT_ALLOW_PROTOCOL") {
+    Option::Some(names) => names.split(":").contains(scheme),
+    Option::None => {
+      let own = config.get("protocol.${scheme}.allow")
+      match if own is Option::Some { own } else { config.get("protocol.allow") } {
+        Option::Some(when) => match when.to_lowercase() {
+          "never" => false,
+          "user" => os::env("GIT_PROTOCOL_FROM_USER") != Option::Some("0"),
+          _ => true,
+        },
+        Option::None => true,
+      }
+    },
+  }
+  if !may { fail(GitError::Invalid { why: "transport '${scheme}' not allowed" })? }
+  true
+}
+
+// How well the address in a setting's name fits one: by its host, then its path, then its user.
+struct Fit { host: i32, path: i32, user: boolean }
+
+f is_worse(one: Fit, other: Fit): boolean = if one.host != other.host {
+  one.host < other.host
+} else if one.path != other.path {
+  one.path < other.path
+} else {
+  !one.user && other.user
+}
+
+// The values of `<section>.<key>`, and of `<section>.<address>.<key>` for the addresses that `to` is in, as in
+// `http.https://example.com/ducks.extraHeader`. The last is what counts, if there's only one of it. Those that fit
+// better count, wherever they are.
+pub f settings(config: Config, section: string, to: Url, key: string): [string] {
+  let key = key.to_lowercase()
+  let none: [string] = []
+  let found = for { name, value } in config.section(section) |{
+    best: Fit { host: 0, path: 0, user: false },
+    values: none,
+  }| |s| {
+    let fit = if name == key {
+      Option::Some(Fit { host: 0, path: 0, user: false })
+    } else if name.ends_with("." + key) {
+      fitting(name.slice(0, name.length() - key.length() - 1), to)
+    } else {
+      Option::None
+    }
+    match fit {
+      Option::Some(fit) => if is_worse(fit, s.best) {
+        s
+      } else {
+        let value = match value { Option::Some(value) => value, Option::None => "true" }
+        { best: fit, values: s.values.push(value) }
+      },
+      Option::None => s,
+    }
+  }
+  found.values
+}
+
+pub f setting(config: Config, section: string, to: Url, key: string): Option<string> =
+  settings(config, section, to, key).last()
+
+// What stands for a `*` in a host, which can't have one.
+let ANY = "xx--any--xx"
+
+// How `to` fits `pattern`, an address that may have `*` for a part of its host. It can also be a host alone.
+f fitting(pattern: string, to: Url): Option<Fit> {
+  let whole = if pattern.contains("://") { pattern } else { "${to.scheme}://${pattern}" }
+  match url::parse(whole.replace("*", ANY)) {
+    Result::Ok(from) => {
+      let path = if from.path.ends_with("/") {
+        from.path.slice(0, from.path.length() - 1)
+      } else {
+        from.path
+      }
+      let fits =
+        from.scheme == to.scheme
+          && host_fits(from.host, to.host)
+          && port_of(from) == port_of(to)
+          && (from.user == "" || from.user == to.user)
+          && (to.path == path || to.path.starts_with(path + "/"))
+      if fits {
+        Option::Some(Fit {
+          host: from.host.length(),
+          path: path.length(),
+          user: from.user != "",
+        })
+      } else {
+        Option::None
+      }
+    },
+    Result::Err(_) => Option::None,
+  }
+}
+
+f host_fits(pattern: string, host: string): boolean {
+  let (ours, theirs) = (pattern.split("."), host.split("."))
+  ours.length() == theirs.length()
+    && ours.enumerate().all(f((at, part)) = part == ANY || part == theirs[at])
+}
+
+pub f port_of(url: Url): number = match url.port {
+  Option::Some(port) => port,
+  Option::None => if url.scheme == "https" { 443 } else { 80 },
+}
+
+let NONE = Config { all: [] }
+
+f with_all(settings: [(string, string)]): Config = for (name, value) in settings |NONE| |all|
+  all.set(name, Option::Some(value))
+
+test "an address can be changed by settings" {
+  let config = with_all([
+    ("url.https://example.com/.insteadOf", "ex:"),
+    ("url.https://other.example/.insteadOf", "ex:other/"),
+    ("url./tmp/.insteadOf", "ex"),
+  ])
+  assert(rewritten(config, "ex:a.git") == "https://example.com/a.git")
+  assert(rewritten(config, "ex:other/a.git") == "https://other.example/a.git")
+  assert(rewritten(config, "https://ex:a") == "https://ex:a")
+}
+
+test "settings can be for some addresses" {
+  let config = with_all([
+    ("http.proxy", "one"),
+    ("http.https://Example.com.proxy", "two"),
+    ("http.https://example.com/ducks/.proxy", "three"),
+    ("http.https://*.example.com.proxy", "four"),
+    ("http.https://dot@example.com.proxy", "five"),
+    ("http.http://example.com.proxy", "six"),
+    ("http.proxy", "seven"),
+    ("http.example.org.proxy", "eight"),
+    ("http.https://example.net:8443.proxy", "nine"),
+  ])
+  let at = f(address: string): Result<string, GitError> =
+    match setting(config, "http", parsed(address)?, "proxy") {
+      Option::Some(value) => value,
+      Option::None => "",
+    }
+  assert(at("https://example.com/geese")? == "two")
+  assert(at("https://example.com:443/ducks/a.git")? == "three")
+  assert(at("https://example.com/ducksandgeese")? == "two")
+  assert(at("https://a.example.com/")? == "four" && at("https://a.b.example.com/")? == "seven")
+  assert(at("https://dot@example.com/geese")? == "five")
+  assert(at("http://example.com/geese")? == "six")
+  assert(at("https://example.org/x")? == "eight")
+  assert(at("https://example.net:8443/x")? == "nine" && at("https://example.net/x")? == "seven")
+  assert(settings(config, "http", parsed("https://example.com/")?, "proxy") == ["one", "two"])
+}
+
+test "tells how to reach a repository" {
+  for address in ["https://example.com/a.git", "HTTP://dot:quack@example.com:8080/a"] {
+    assert(way_to(address)? == Way::Http && parsed(address) is Result::Ok)
+  }
+  for address in ["git@example.com:a.git", "example.com:a.git", "ssh://example.com/a", "a:b/c"] {
+    assert(way_to(address)? == Way::Ssh)
+  }
+  for address in [
+    "git://example.com/a",
+    "file:///a",
+    "../a",
+    "/a:b",
+    "a/b:c",
+    "a",
+    "ext::sh -c quack",
+  ] {
+    assert(way_to(address) is Result::Err)
+  }
+  for address in ["https://", "https://exa mple.com/"] { assert(parsed(address) is Result::Err) }
+  assert(shown("https://dot:quack@example.com/a@b") == "https://example.com/a@b")
+  assert(shown("git@example.com:a.git") == "example.com:a.git" && shown("./a@b:c") == "./a@b:c")
+}
+
+test "reads addresses for SSH" {
+  for (address, host, port, path) in [
+    ("ssh://example.com/a.git", "example.com", "", "/a.git"),
+    ("ssh://dot@example.com:2222/a%20b", "dot@example.com", "2222", "/a b"),
+    ("ssh://example.com:/~dot/a", "example.com", "", "~dot/a"),
+    ("ssh://[::1]:2222/a", "::1", "2222", "/a"),
+    ("ssh://dot@[::1]/a:b", "dot@::1", "", "/a:b"),
+    ("dot@example.com:a/b.git", "dot@example.com", "", "a/b.git"),
+    ("example.com:/a/b:c", "example.com", "", "/a/b:c"),
+    ("example.com:/~/a", "example.com", "", "~/a"),
+    ("[::1]:a", "::1", "", "a"),
+    ("dot@[::1]:a", "dot@::1", "", "a"),
+    ("[dot@example.com:2222]:a", "dot@example.com", "2222", "a"),
+  ] {
+    assert(place_in(address)? == Place { host, port, path })
+  }
+  for address in [
+    "ssh://-oProxyCommand=quack/a",
+    "-oProxyCommand=quack:a",
+    "example.com:-a",
+    "ssh://example.com",
+    "example.com:",
+    "ssh://example.com:quack/a",
+    "ssh:///a",
+  ] {
+    assert(place_in(address) is Result::Err)
+  }
+}

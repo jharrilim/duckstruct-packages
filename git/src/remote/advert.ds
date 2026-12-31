@@ -1,0 +1,193 @@
+// What a server says first. In version 2 of git's protocol that's what it can do. Before that, it's every ref it has too.
+use root::src::error::{ GitError, fail }
+use root::src::oid::{ Hash, Oid }
+use root::src::remote::pkt
+use root::src::remote::pkt::{ Answer, Packet }
+
+// What to ask a server for: to send, or to take what we send.
+pub let UPLOAD = "git-upload-pack"
+pub let RECEIVE = "git-receive-pack"
+
+// A ref of a server's. `peeled` is what a tag's object is of, and `leads_to` the ref that `HEAD` holds.
+pub struct Theirs {
+  name: string,
+  id: Oid,
+  peeled: Option<Oid> = Option::None,
+  leads_to: string = "",
+}
+
+// `unborn` is the branch that `HEAD` is on, if there are no commits on it yet.
+pub struct Listing { refs: [Theirs], unborn: string }
+
+pub struct Advert {
+  hash: Hash,
+  abilities: [string], // such as `fetch=shallow`
+  listing: Option<Listing>, // its refs, if it's said them
+  shallow: [Oid] = [], // the commits where its history stops
+  more: [Oid] = [], // what it has besides what its refs lead to
+}
+
+// The value of what a server can do called `name`, if it can: "" if there's no more to say.
+pub f value_of(abilities: [string], name: string): Option<string> =
+  match abilities.find(f(one) = one == name || one.starts_with(name + "=")) {
+    Option::Some(one) => Option::Some(one.slice(name.length() + 1)),
+    Option::None => Option::None,
+  }
+
+// Reads it, up to where it ends.
+pub f read(answer: Answer): Task<Result<Advert, GitError>> {
+  // (Over HTTP, most say what they are before that, and some don't.)
+  let (line, rest) = answer.text().await?
+  let (line, rest) = match line {
+    Option::Some(text) => if text.starts_with("# service=") {
+      let (_, rest) = rest.next().await?
+      rest.text().await?
+    } else {
+      (line, rest)
+    },
+    Option::None => (line, rest),
+  }
+  match line {
+    Option::Some("version 2") => of_abilities(rest).await?,
+    Option::Some("version 1") => {
+      let (line, rest) = rest.text().await?
+      of_refs(line, rest).await?
+    },
+    _ => of_refs(line, rest).await?,
+  }
+}
+
+f hash_in(abilities: [string]): Result<Hash, GitError> = match value_of(
+  abilities,
+  "object-format",
+) {
+  Option::Some(name) => match Hash::named(name) {
+    Option::Some(hash) => hash,
+    Option::None => Result::Err(GitError::Unsupported { what: "the hash ${name}" })?,
+  },
+  Option::None => Hash::Sha1,
+}
+
+// (A server can say what's wrong in place of any line.)
+pub f checked(line: string): Result<string, GitError> {
+  if line.starts_with("ERR ") { fail(GitError::Remote { why: line.slice(4) })? }
+  line
+}
+
+f of_abilities(answer: Answer): Task<Result<Advert, GitError>> {
+  let none: [string] = []
+  let read = while !s.is_over |{ rest: answer, all: none, is_over: false }| |s| {
+    let (line, rest) = s.rest.text().await?
+    match line {
+      Option::Some(line) => { rest, all: s.all.push(checked(line)?), is_over: false },
+      Option::None => { ...s, rest, is_over: true },
+    }
+  }
+  Advert { hash: hash_in(read.all)?, abilities: read.all, listing: Option::None }
+}
+
+// `line` is the first of them, which has what the server can do after its ref.
+f of_refs(line: Option<string>, answer: Answer): Task<Result<Advert, GitError>> {
+  let (first, abilities) = match line {
+    Option::Some(line) => {
+      let end = checked(line)?.index_of("\0")
+      if end < 0 {
+        (Option::Some(line), [])
+      } else {
+        (Option::Some(line.slice(0, end)), line.slice(end + 1).split(" "))
+      }
+    },
+    Option::None => (Option::None, []),
+  }
+  let hash = hash_in(abilities)?
+  let (refs, ids): ([Theirs], [Oid]) = ([], [])
+  let start = { line: first, rest: answer, refs, shallow: ids, more: ids }
+  let read = while (s.line is Option::Some) |start| |s| match s.line {
+    Option::Some(line) => {
+      let line = checked(line)?
+      let (next, rest) = s.rest.text().await?
+      let space = line.index_of(" ")
+      let (before, name) = (line.slice(0, space), line.slice(space + 1))
+      let id = match Oid::parse(if before == "shallow" { name } else { before }, hash) {
+        Option::Some(id) => id,
+        Option::None => Result::Err(pkt::broken(answer, "a line of it has no id"))?,
+      }
+      let now = { ...s, line: next, rest }
+      let last = s.refs.length() - 1
+      if before == "shallow" {
+        { ...now, shallow: s.shallow.push(id) }
+      } else if name == ".have" {
+        { ...now, more: s.more.push(id) }
+      } else if name == "capabilities^{}" {
+        now
+      } else if name.ends_with("^{}") && last >= 0 && s.refs[last].name + "^{}" == name {
+        { ...now, refs: s.refs.set(last, Theirs { ...s.refs[last], peeled: Option::Some(id) }) }
+      } else {
+        { ...now, refs: s.refs.push(Theirs { name, id }) }
+      }
+    },
+    Option::None => s,
+  }
+  let heads = for one in abilities where one.starts_with("symref=") { one.slice(7) }
+  let refs = for { name, id, peeled } in read.refs {
+    let leads_to = match heads.find(f(head) = head.starts_with(name + ":")) {
+      Option::Some(head) => head.slice(name.length() + 1),
+      Option::None => "",
+    }
+    Theirs { name, id, peeled, leads_to }
+  }
+  Advert {
+    hash,
+    abilities,
+    listing: Option::Some(Listing { refs, unborn: "" }),
+    shallow: read.shallow,
+    more: read.more,
+  }
+}
+
+let ONE = "1111111111111111111111111111111111111111"
+let TWO = "2222222222222222222222222222222222222222"
+
+use root::src::error::{ need }
+
+test "reads what servers of any version say" {
+  let abilities =
+    pkt::line("version 2") + pkt::line("fetch=shallow") + pkt::line("ls-refs") + pkt::FLUSH
+  for start in [b"", pkt::line("# service=git-upload-pack") + pkt::FLUSH] {
+    let two = read(pkt::whole(start + abilities)).await?
+    assert(
+      two.listing is Option::None && value_of(two.abilities, "fetch") == Option::Some("shallow"),
+    )
+    assert(value_of(two.abilities, "ls") is Option::None)
+    let refs =
+      pkt::line("${ONE} HEAD\0 side-band-64k symref=HEAD:refs/heads/main agent=a")
+        + pkt::line("${ONE} refs/heads/main")
+        + pkt::line("${TWO} refs/tags/a")
+        + pkt::line("${ONE} refs/tags/a^{}")
+        + pkt::line("${TWO} .have")
+        + pkt::line("shallow ${ONE}")
+        + pkt::FLUSH
+    for version in [b"", pkt::line("version 1")] {
+      let old = read(pkt::whole(start + version + refs)).await?
+      let listing = need(old.listing, GitError::Invalid { why: "" })?
+      assert((for one in listing.refs { one.name }) == ["HEAD", "refs/heads/main", "refs/tags/a"])
+      assert(listing.refs[0].leads_to == "refs/heads/main" && listing.refs[1].leads_to == "")
+      assert(listing.refs[2].peeled == Option::Some(old.shallow[0]))
+      assert(old.more == [listing.refs[2].id] && old.hash == Hash::Sha1)
+    }
+  }
+  let none = "0".repeat(64) + " capabilities^{}\0delete-refs object-format=sha256"
+  let empty = read(pkt::whole(pkt::line(none) + pkt::FLUSH)).await?
+  assert(
+    empty.hash == Hash::Sha256 && empty.listing == Option::Some(Listing { refs: [], unborn: "" }),
+  )
+  assert(read(pkt::whole(pkt::FLUSH)).await?.abilities == [])
+}
+
+test "what makes no sense is an error" {
+  for line in ["quack", "ERR no ducks here", "${ONE.slice(1)} HEAD\0"] {
+    assert(read(pkt::whole(pkt::line(line) + pkt::FLUSH)).await is Result::Err)
+  }
+  assert(read(pkt::whole(b"")).await is Result::Err)
+  assert(read(pkt::whole(pkt::line("version 2"))).await is Result::Err)
+}

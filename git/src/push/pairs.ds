@@ -1,0 +1,394 @@
+// Which refs a push is of: what's here, and what's to have it there.
+use root::src::config::{ Config }
+use root::src::error::{ GitError, fail }
+use root::src::object::{ Kind }
+use root::src::oid::{ Oid }
+use root::src::refs
+use root::src::refs::{ Ref, Target }
+use root::src::refspec::{ Refspec }
+use root::src::remote
+use root::src::remote::advert::{ Theirs }
+use root::src::repository::{ Repo }
+use root::src::revision
+use root::src::walk
+
+// `ours` is what it's called here, or "" to take `theirs` away, and `id` what it's to lead to.
+pub struct Pair { ours: string, theirs: string, id: Oid, forced: boolean }
+
+// The refs to push, and what's wrong with those that were asked for: then nothing is pushed.
+pub struct Asked { all: [Pair], wrong: [string] }
+
+f bad<T>(why: string): Result<T, GitError> = Result::Err(GitError::Invalid { why })
+
+// Those that `specs` ask for, of a server that has `theirs`. With `prunes`, what isn't here goes there too, and with
+// `mirrors` everything else does.
+pub f pairs(
+  repo: Repo,
+  specs: [Refspec],
+  theirs: [Theirs],
+  prunes: boolean = false,
+  mirrors: boolean = false,
+): Task<Result<Asked, GitError>> {
+  let ours = repo.refs.list().await?.refs
+  let none: [Pair] = []
+  let wrong: [string] = []
+  let names = for one in theirs { one.name }
+  let is_many = f(spec: Refspec) = spec.from.contains("*") || spec.from == "" && spec.to == ""
+  // First, whether we have all that's named.
+  let named = for spec in specs where !is_many(spec) { spec }
+  let sources = for spec in named { source(repo, spec, ours).await? }
+  let missing = for one in sources |wrong| |wrong|
+    match one { Result::Err(why) => wrong.push(why), Result::Ok(_) => wrong }
+  // It can't be two things at once there, nor the same twice.
+  let named = for (i, spec) in named.enumerate() |Asked { all: none, wrong: missing }| |s| {
+    let pair = match sources[i] {
+      Result::Ok(from) => if missing.length() == 0 {
+        // (Those that are to be made count as there.)
+        let there = (names + for one in s.all { one.theirs }).distinct()
+        Option::Some(one_pair(repo, spec, from, there).await?)
+      } else {
+        Option::None
+      },
+      Result::Err(_) => Option::None,
+    }
+    match pair {
+      Option::Some(Result::Ok(one)) => if s.all.any(f(other) = other.theirs == one.theirs) {
+        Asked {
+          ...s,
+          wrong: s.wrong.push("dst ref ${one.theirs} receives from more than one src"),
+        }
+      } else {
+        Asked { ...s, all: s.all.push(one) }
+      },
+      Option::Some(Result::Err(why)) => Asked { ...s, wrong: s.wrong.push(why) },
+      Option::None => s,
+    }
+  }
+  // Each ref of ours goes where the first pattern says that's about it. `:` is for the branches that both have.
+  let many = (for one in ours {
+    let start: Option<Pair> = Option::None
+    let to = f(name: string, spec: Refspec): Option<Pair> =
+      Option::Some(Pair { ours: one.name, theirs: name, id: one.id, forced: spec.force })
+    let found = for spec in specs where is_many(spec) |start| |found| if spec.from == "" {
+      if one.name.starts_with("refs/heads/") && names.contains(one.name) {
+        to(one.name, spec)
+      } else {
+        found
+      }
+    } else {
+      match with_name(spec, one.name) {
+        Option::Some(name) => break to(name, spec),
+        Option::None => found,
+      }
+    }
+    match found { Option::Some(pair) => [pair], Option::None => [] }
+  }).flatten()
+  let start: { met: Map<string, boolean>, all: [Pair] } = { met: [:], all: [] }
+  let once = for one in named.all + many |start| |s| if s.met.has(one.theirs) {
+    s
+  } else {
+    { met: s.met.set(one.theirs, true), all: s.all.push(one) }
+  }
+  let gone = f(name: string) = Pair { ours: "", theirs: name, id: repo.hash.zero(), forced: false }
+  let left = if mirrors {
+    for name in names where !once.met.has(name) { gone(name) }
+  } else if !prunes {
+    none
+  } else {
+    let is_here = f(name: string) = specs.any(f(spec) = if spec.from.contains("*") {
+      ours.any(f(one) = with_name(spec, one.name) == Option::Some(name))
+    } else {
+      false
+    })
+    let is_asked = f(name: string) = specs.any(f(spec) = if spec.from.contains("*") {
+      Refspec { ...spec, from: if spec.to == "" { spec.from } else { spec.to }, to: "x" }.map(
+        name,
+      ) is Option::Some
+    } else {
+      spec.from == "" && spec.to == "" && name.starts_with("refs/heads/")
+    })
+    for name in names where !once.met.has(name) && is_asked(name) && !is_here(name) { gone(name) }
+  }
+  Asked { all: once.all + left, wrong: named.wrong }
+}
+
+f with_name(spec: Refspec, name: string): Option<string> =
+  (if spec.to == "" { Refspec { ...spec, to: spec.from } } else { spec }).map(name)
+
+// Those of `names` that `name` is short for. Branches, tags and whole names count more than others.
+f short_for(name: string, names: [string]): [string] {
+  let all = for one in names where remote::is_short(name, one) { one }
+  let strong = for one in all where one == name
+    || one == "refs/" + name
+    || one.starts_with("refs/heads/")
+    || one.starts_with("refs/tags/") { one }
+  if strong.length() > 0 { strong } else { all }
+}
+
+struct From { name: string, id: Oid }
+
+// What `spec` is to push, or why there's no such thing.
+f source(repo: Repo, spec: Refspec, ours: [Ref]): Task<Result<Result<From, string>, GitError>> {
+  let spec = if spec.from == "@" { Refspec { ...spec, from: "HEAD" } } else { spec }
+  let found = short_for(spec.from, for one in ours { one.name })
+  if spec.from == "" {
+    Result::Ok(From { name: "", id: repo.hash.zero() })
+  } else if found.length() > 1 {
+    Result::Err("src refspec ${spec.from} matches more than one")
+  } else {
+    match ours.find(f(one) = found.length() == 1 && one.name == found[0]) {
+      Option::Some(one) => Result::Ok(From { name: one.name, id: one.id }),
+      Option::None => match revision::find(repo, spec.from).await? {
+        Option::Some(id) => Result::Ok(From { name: spec.from, id }),
+        Option::None => Result::Err("src refspec ${spec.from} does not match any"),
+      },
+    }
+  }
+}
+
+// Where `spec` has that go, or why it can't.
+f one_pair(
+  repo: Repo,
+  spec: Refspec,
+  from: From,
+  names: [string], // what the server has
+): Task<Result<Result<Pair, string>, GitError>> {
+  let { name, id } = from
+  // The ref that `HEAD` holds, say.
+  let whole = match if refs::is_valid(name) {
+    repo.refs.read(name).await?
+  } else {
+    Option::None
+  } {
+    Option::Some(Target::Name(other)) => other,
+    Option::Some(_) => name,
+    Option::None => "",
+  }
+  let to = if spec.to != "" {
+    spec.to
+  } else if whole == "" || whole != name && !whole.starts_with("refs/heads/") {
+    bad("${name} cannot be resolved to branch")?
+  } else {
+    whole
+  }
+  let there = short_for(to, names)
+  let kind = for start in ["refs/heads/", "refs/tags/"] where whole.starts_with(start) { start }
+  if there.length() > 1 {
+    Result::Err("dst refspec ${to} matches more than one")
+  } else if there.length() == 0 && !to.starts_with("refs/") && spec.from == "" {
+    Result::Err("unable to delete '${to}': remote ref does not exist")
+  } else if there.length() == 0 && !to.starts_with("refs/") && kind.length() == 0 {
+    Result::Err(not_whole(repo, name, to, id).await?)
+  } else {
+    let theirs = if there.length() == 1 {
+      there[0]
+    } else if to.starts_with("refs/") {
+      to
+    } else {
+      kind[0] + to
+    }
+    Result::Ok(Pair { ours: name, theirs, id, forced: spec.force })
+  }
+}
+
+f not_whole(repo: Repo, name: string, to: string, id: Oid): Task<Result<string, GitError>> {
+  let kind = match repo.store.about(id).await? {
+    Option::Some(about) => about.kind,
+    Option::None => Kind::Commit,
+  }
+  let hint = match kind {
+    Kind::Commit => ("commit", "branch", "heads"),
+    Kind::Tag => ("tag", "tag", "tags"),
+    Kind::Tree => ("tree", "tag a new tree", "tags"),
+    Kind::Blob => ("blob", "tag a new blob", "tags"),
+  }
+  let (what, make, place) = hint
+  let start = if make.starts_with("tag a") { make } else { "create a new ${make}" }
+  let hints = if repo.config.is_on("advice.pushunqualifiedrefname", true) {
+    "\nhint: The <src> part of the refspec is a ${what} object.\nhint: Did you mean to ${start} by pushing to\nhint: '${name}:refs/${place}/${to}'?"
+  } else {
+    ""
+  }
+  "The destination you provided is not a full refname (i.e.,\nstarting with \"refs/\"). We tried to guess what you meant by:\n\n- Looking for a ref that matches '${to}' on the remote side.\n- Checking if the <src> being pushed ('${name}')\n  is a ref in \"refs/{heads,tags}/\". If so we add a corresponding\n  refs/{heads,tags}/ prefix on the remote side.\n\nNeither worked, so we gave up. You must fully qualify the ref.${hints}"
+}
+
+// What's wrong with `spec`, if it's one that can't be pushed.
+pub f check(spec: Refspec): Result<boolean, GitError> {
+  let is_name = f(name: string) =
+    name.split("*").length() <= 2 && refs::is_valid("refs/x/" + name.replace("*", "x"))
+  // (What's pushed can be any revision, if it's said where it goes.)
+  let is_fine = if spec.to == "" {
+    spec.from == "" || spec.from == "@" || is_name(spec.from)
+  } else {
+    is_name(spec.to) && spec.from.contains("*") == spec.to.contains("*")
+  }
+  if !is_fine {
+    fail(GitError::Invalid {
+      why: "invalid refspec '${if spec.force { "+" } else { "" }}${spec.from}${if spec.to == "" { "" } else { ":" + spec.to }}'",
+    })?
+  }
+  true
+}
+
+// `name`, as it was given to push from: it may have a place there of its own, in the settings.
+pub f placed(repo: Repo, remote: string, name: string): Task<Result<Refspec, GitError>> {
+  if name == "" || name.ends_with(":") && name != ":" && name != "+:" {
+    bad("invalid refspec '${name}'")?
+  }
+  let given = Refspec::parse(name)
+  // (As in git, one with a `+` goes where it says, whatever the settings have.)
+  if name.contains(":") || given.from.contains("*") || given.force {
+    given
+  } else {
+    let found = short_for(given.from, for one in repo.refs.list().await?.refs { one.name })
+    let own = for text in repo.config.values("remote.${remote}.push") { Refspec::parse(text) }
+    let whole = if found.length() == 1 { found[0] } else { "" }
+    let start: Option<Refspec> = Option::None
+    let mapped = for spec in own |start| |mapped| match with_name(spec, whole) {
+      Option::Some(to) => break Option::Some(Refspec {
+        force: spec.force || given.force,
+        from: whole,
+        to,
+      }),
+      Option::None => mapped,
+    }
+    match mapped {
+      Option::Some(spec) => spec,
+      Option::None => {
+        let merges = match whole.strip_prefix("refs/heads/") {
+          Option::Some(branch) => repo.config.values("branch.${branch}.merge"),
+          Option::None => [],
+        }
+        if ["upstream", "tracking"].contains(way_of(repo.config)) && merges.length() == 1 {
+          Refspec { ...given, to: merges[0] }
+        } else {
+          given
+        }
+      },
+    }
+  }
+}
+
+f way_of(config: Config): string = match config.get("push.default") {
+  Option::Some(way) => way.to_lowercase(),
+  Option::None => "simple",
+}
+
+// What's pushed to `remote` when nothing's asked for. `follows` is whether the branch is to follow what it's pushed to.
+pub struct Usual { specs: [Refspec], follows: boolean = false }
+
+pub f usual(repo: Repo, remote: string): Task<Result<Usual, GitError>> {
+  let config = repo.config
+  let own = for text in config.values("remote.${remote}.push") { Refspec::parse(text) }
+  let way = way_of(config)
+  if own.length() > 0 {
+    Usual { specs: own }
+  } else if way == "matching" {
+    Usual { specs: [Refspec { force: false, from: "", to: "" }] }
+  } else if way == "nothing" {
+    bad("You didn't specify any refspecs to push, and push.default is \"nothing\".")?
+  } else if !["simple", "current", "upstream", "tracking"].contains(way) {
+    bad("bad value for 'push.default': ${way}")?
+  } else {
+    let on = match repo.refs.read("HEAD").await? {
+      Option::Some(Target::Name(name)) => name,
+      _ => "",
+    }
+    let branch = match on.strip_prefix("refs/heads/") {
+      Option::Some(branch) => branch,
+      Option::None => bad("You are not currently on a branch.\nTo push the history leading to the current (detached HEAD)\nstate now, use\n\n    git push ${remote} HEAD:<name-of-remote-branch>\n")?,
+    }
+    let same = Refspec { force: false, from: on, to: on }
+    let from = match config.get("branch.${branch}.remote") {
+      Option::Some(name) => name,
+      Option::None => remote::only(config),
+    }
+    // Pushing somewhere else than what it's fetched from.
+    let is_elsewhere = from != remote
+    let merges = config.values("branch.${branch}.merge")
+    let follows_none = merges.length() == 0 || config.get("branch.${branch}.remote") is Option::None
+    let follows = follows_none && config.is_on("push.autosetupremote", false)
+    if way == "current" || way == "simple" && is_elsewhere {
+      Usual { specs: [same], follows }
+    } else if is_elsewhere {
+      bad("You are pushing to remote '${remote}', which is not the upstream of\nyour current branch '${branch}', without telling me what to push\nto update which remote branch.")?
+    } else if follows_none {
+      if follows {
+        Usual { specs: [same], follows }
+      } else {
+        bad("The current branch ${branch} has no upstream branch.\nTo push the current branch and set the remote as upstream, use\n\n    git push --set-upstream ${remote} ${branch}\n\nTo have this happen automatically for branches without a tracking\nupstream, see 'push.autoSetupRemote' in 'git help config'.\n")?
+      }
+    } else if merges.length() > 1 {
+      bad("The current branch ${branch} has multiple upstream branches, refusing to push.")?
+    } else if way == "simple" && merges[0] != on {
+      let short = merges[0].replace_first("refs/heads/", "")
+      let either = if config.get("push.default") is Option::None {
+        "To choose either option permanently, see push.default in 'git help config'.\n\n"
+      } else {
+        ""
+      }
+      bad("The upstream branch of your current branch does not match\nthe name of your current branch.  To push to the upstream branch\non the remote, use\n\n    git push ${remote} HEAD:${short}\n\nTo push to the branch of the same name on the remote, use\n\n    git push ${remote} HEAD\n\n${either}To avoid automatically configuring an upstream branch when its name\nwon't match the local branch, see option 'simple' of branch.autoSetupMerge\nin 'git help config'.\n")?
+    } else {
+      Usual { specs: [Refspec { ...same, to: merges[0] }] }
+    }
+  }
+}
+
+// Which remote to push to when none's given, or `None` if there's none to go by.
+pub f remote_for(repo: Repo): Task<Result<string, GitError>> {
+  let on = match repo.refs.read("HEAD").await? {
+    Option::Some(Target::Name(name)) => name.replace_first("refs/heads/", ""),
+    _ => "",
+  }
+  let found = [
+    repo.config.get("branch.${on}.pushremote"),
+    repo.config.get("remote.pushdefault"),
+    repo.config.get("branch.${on}.remote"),
+  ].find(f(one) = one is Option::Some)
+  match found {
+    Option::Some(Option::Some(name)) => name,
+    _ => remote::only(repo.config),
+  }
+}
+
+// Our annotated tags of what a server will have after `pairs` have been pushed, if it has `theirs` now: those it doesn't have,
+// and isn't sent already.
+pub f tags_of(repo: Repo, pairs: [Pair], theirs: [Theirs]): Task<Result<[Pair], GitError>> {
+  let sent = (for one in pairs { one.theirs }).to_set()
+  let has = (for one in theirs { one.name }).to_set().union(sent)
+  let stays = for one in theirs where !sent.has(one.name) && repo.store.has(one.id).await? {
+    one.id
+  }
+  let tips = (for one in pairs where one.ours != "" { one.id }) + stays
+  let source = revision::source_of(repo)
+  let commits = (for id in tips {
+    match revision::peel(repo.store, id, Option::Some(Kind::Commit)).await? {
+      Option::Some(id) => [id],
+      Option::None => [],
+    }
+  }).flatten()
+  let none: [Pair] = []
+  for one in repo.refs.list("refs/tags/").await?.refs where !has.has(one.name) |none| |all| {
+    let is_tag = match repo.store.about(one.id).await? {
+      Option::Some(about) => about.kind == Kind::Tag,
+      Option::None => false,
+    }
+    let commit = if is_tag {
+      revision::peel(repo.store, one.id, Option::Some(Kind::Commit)).await?
+    } else {
+      Option::None
+    }
+    match commit {
+      Option::Some(commit) => {
+        let is_before = for tip in commits |false| |found|
+          if walk::is_ancestor(source, commit, tip).await? { break true } else { found }
+        if is_before {
+          all.push(Pair { ours: one.name, theirs: one.name, id: one.id, forced: false })
+        } else {
+          all
+        }
+      },
+      Option::None => all,
+    }
+  }
+}

@@ -1,0 +1,240 @@
+use flags::{ FlagError, Flags }
+use git::add
+use git::add::{ Added, Look }
+use git::error::{ GitError }
+use git::index::{ Entry, Index }
+use git::object
+use git::pathspec
+use git::repository::{ Repo }
+use git::status
+use git::text
+use git::worktree
+use os
+use root::src::args::{ Usage }
+use root::src::out
+use root::src::out::{ Out }
+use root::src::paths
+use root::src::setup::{ Setup }
+
+pub f flags(): Flags =
+  Flags::new("dgit add", "Puts what's in the working tree in the index, for the next commit.")
+    .switch("dry-run", "n", "Only say what it would do")
+    .switch("verbose", "v", "Say what it does")
+    .switch("force", "f", "Add files that are ignored, too")
+    .switch("update", "u", "Only files that are in the index")
+    .switch("all", "A", "Everything, and take out what's gone. It does so for paths anyway")
+    .switch("no-ignore-removal", "", "The same")
+    .switch("no-all", "", "Don't take out what's gone")
+    .switch("ignore-removal", "", "The same")
+    .switch("intent-to-add", "N", "Only promise to add files that aren't in the index")
+    .option("chmod", "", "", "`+x` or `-x`: whether the files can be run")
+    .positional("paths", "What to add")
+
+pub f run(
+  setup: Setup,
+  args: [string],
+): Task<Result<i32, GitError | FlagError | ProcessError | Usage>> {
+  let given = flags().parse(args)?
+  let repo = setup.open().await?
+  let top = paths::top(repo)?
+  let (update, asking) = (given.on("update"), given.on("dry-run"))
+  let said = last_said(args)
+  let all = said == Option::Some(true)
+  let chmod = given.get("chmod")
+  let named = given.rest()
+  if all && update {
+    Result::Err(GitError::Invalid { why: "options '-A' and '-u' cannot be used together" })?
+  }
+  if !["", "+x", "-x"].contains(chmod) {
+    Result::Err(GitError::Invalid { why: "--chmod param '${chmod}' must be either -x or +x" })?
+  }
+  if named.length() == 0 && !all && !update {
+    os::eprint("Nothing specified, nothing added.")
+    advise(repo, "addEmptyPathspec", "Maybe you wanted to say 'git add .'?")
+    0
+  } else {
+    let look = Look {
+      paths: pathspec::read(named, repo.prefix, top, whole=true)?,
+      others: !update,
+      gone: update || said != Option::Some(false),
+      forced: given.on("force"),
+      promised: given.on("intent-to-add"),
+      asking,
+    }
+    let done = if asking {
+      let index = git::index::open(repo.index, repo.hash).await?
+      let added = add::find(repo, top, index, look).await?
+      { added, failed: with_mode(index, look, chmod, true).failed }
+    } else {
+      worktree::change(repo, top, f(index: Index) {
+        let added = add::find(repo, top, index, look).await?
+        let changed = with_mode(added.index, look, chmod, false)
+        (changed.index, { added, failed: changed.failed })
+      }).await?
+    }
+    say(repo, done.added, asking || given.on("verbose"))?
+    for path in done.failed { os::eprint("error: cannot chmod ${chmod} '${path.to_text_lossy()}'") }
+    if done.failed.length() > 0 { 255 } else if done.added.ignored.length() > 0 { 1 } else { 0 }
+  }
+}
+
+// Whether to take out what's gone, by the last of the flags that say so.
+f last_said(args: [string]): Option<boolean> {
+  let flags = args.take_while(f(arg) = arg != "--")
+  for arg in flags |Option::None| |said| match arg {
+    "--all" | "--no-ignore-removal" => Option::Some(true),
+    "--no-all" | "--ignore-removal" => Option::Some(false),
+    _ => if arg.starts_with("-") && !arg.starts_with("--") && arg.contains("A") {
+      Option::Some(true)
+    } else {
+      said
+    },
+  }
+}
+
+// `index` with the files that are meant as `chmod` says, and those that can't be, such as links.
+f with_mode(index: Index, look: Look, chmod: string, asking: boolean) {
+  let none: [bytes] = []
+  if chmod == "" || look.paths.is_all() {
+    { index, failed: none }
+  } else {
+    let mode = if chmod == "+x" { object::EXECUTABLE } else { object::FILE }
+    let is_file = f(entry: Entry) = entry.mode == object::EXECUTABLE || entry.mode == object::FILE
+    let meant = for entry in index.entries where status::matches(
+      look.paths,
+      entry.path,
+      entry.mode,
+    ) { entry }
+    let nothing: Map<bytes, [Entry]> = [:]
+    let changes = for entry in meant where is_file(entry) && entry.stage == 0 |nothing| |all|
+      all.set(entry.path, [Entry { ...entry, mode }])
+    {
+      index: if asking { index } else { index.with(changes) },
+      failed: for entry in meant where !is_file(entry) { entry.path },
+    }
+  }
+}
+
+f say(repo: Repo, added: Added, verbose: boolean): Result<Out, ProcessError> {
+  for warning in added.warnings { os::eprint("warning: ${warning}") }
+  if added.ignored.length() > 0 {
+    os::eprint("The following paths are ignored by one of your .gitignore files:")
+    for path in added.ignored { os::eprint(path.to_text_lossy()) }
+    advise(repo, "addIgnoredFile", "Use -f if you really want to add them.")
+  }
+  for path in added.nested {
+    os::eprint("warning: adding embedded git repository: ${path.to_text_lossy()}")
+  }
+  if added.nested.length() > 0 {
+    let path = added.nested[0].to_text_lossy()
+    advise(
+      repo,
+      "addEmbeddedRepo",
+      "You've added another git repository inside your current repository.
+Clones of the outer repository will not contain the contents of
+the embedded repository and will not know how to obtain it.
+If you meant to add a submodule, use:
+
+	git submodule add <url> ${path}
+
+If you added this path by mistake, you can remove it from the
+index with:
+
+	git rm --cached ${path}
+
+See \"git help submodule\" for more information.",
+      can_stop=false,
+    )
+  }
+  let lines = for change in added.changes where verbose |out::NOTHING| |out| {
+    let is_nested = added.nested.contains(change.path)
+    let path = if is_nested { change.path + b"/" } else { change.path }
+    out.put((if change.is_gone { b"remove '" } else { b"add '" }) + path + b"'\n")?
+  }
+  lines.flush()?
+}
+
+// Says `text` as a hint, unless the setting `advice.<name>` is off.
+f advise(repo: Repo, name: string, text: string, can_stop: boolean = true) = if repo.config.is_on(
+  "advice.${name.to_lowercase()}",
+  true,
+) {
+  for line in text.split("\n") { os::eprint("hint: ${line}".trim_end()) }
+  if can_stop {
+    os::eprint("hint: Turn this message off by running")
+    os::eprint("hint: \"git config advice.${name} false\"")
+  }
+}
+
+use file
+use git::fixture
+use git::fixture::{ Fixture }
+use git::oid::{ Hash }
+
+// Runs `work` in one copy of a messy tree and `git` with `args` in another, and compares what's there then.
+pub f compared(
+  hash: Hash,
+  args: [string],
+  work: f(Setup): Task<Result<i32, GitError | FlagError | ProcessError | Usage>>,
+) {
+  with let ours = fixture::messy(hash).await? {
+    with let theirs = fixture::messy(hash).await? {
+      let setup = Setup { repository: ours.path + "/.git", work_tree: ours.path }
+      let did = work(setup).await
+      let git = theirs.git(args).await
+      let shown = args.join(" ")
+      assert((did is Result::Ok) == (git is Result::Ok), shown)
+      let state = f(made: Fixture) {
+        let index = made.git(["ls-files", "-s", "-t"]).await?
+        let undone = made.git(["ls-files", "--resolve-undo"]).await?
+        let status = made.git(["status", "--porcelain=v2", "-uall", "--ignored"]).await?
+        index + undone + status
+      }
+      assert(state(ours).await? == state(theirs).await?, shown)
+      ours.git(["fsck", "--strict", "--no-dangling"]).await?
+      assert(!file::exists(ours.path + "/.git/index.lock").await, shown)
+    }
+  }
+}
+
+test "puts in the index what git does" {
+  for args in [
+    ["."],
+    ["-A"],
+    ["-u"],
+    ["-n", "."],
+    ["-N", "."],
+    ["src"],
+    ["--no-all", "."],
+    ["-f", "."],
+    ["--chmod=+x", "src"],
+    ["none"],
+    ["*w"],
+    [":!src"],
+    [],
+  ] {
+    compared(Hash::Sha1, ["add"] + args, f(setup: Setup) = run(setup, args)).await?
+  }
+  compared(Hash::Sha256, ["add", "."], f(setup: Setup) = run(setup, ["."])).await?
+}
+
+test "a repository in it goes in as a submodule does, if its ids fit" {
+  for (hash, fits) in [(Hash::Sha1, true), (Hash::Sha256, false)] {
+    with let made = fixture::empty(hash).await? {
+      made.git(["init", "-q", "--object-format=sha1", "nest"]).await?
+      let setup = Setup {
+        repository: made.path + "/.git",
+        work_tree: made.path,
+      }.with_setting("advice.addEmbeddedRepo=false")
+      // It has nothing to go in yet.
+      assert(run(setup, ["."]).await is Result::Err)
+      file::write(made.path + "/nest/a", "a").await?
+      made.git(["-C", "nest", "add", "a"]).await?
+      made.git(["-C", "nest", "commit", "-q", "-m", "One"]).await?
+      assert((run(setup, ["."]).await is Result::Ok) == fits)
+      let id = made.git(["-C", "nest", "rev-parse", "HEAD"]).await?.trim()
+      let index = made.git(["ls-files", "-s"]).await?
+      assert(index == if fits { "160000 ${id} 0\tnest\n" } else { "" })
+    }
+  }
+}

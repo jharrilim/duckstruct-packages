@@ -1,0 +1,146 @@
+// A server for the tests, which answers with `git http-backend`. Nothing else uses it.
+use base64
+use http::{ Request, Response, Server, redirect, send, text }
+use net::{ listen, Listener }
+use os
+use root::src::config::{ Config }
+use root::src::fixture
+use thread::{ shared, Shared }
+
+// The repositories in a folder, served over HTTP or as if over SSH.
+pub struct Served {
+  address: string, // `http://127.0.0.1:1234`, say
+  settings: Config, // what it takes to ask it
+  listener: Option<Listener>,
+  seen: Shared<[Request]>, // what's been asked, over HTTP
+}
+
+impl Served {
+  f close(self) = match self.listener {
+    Option::Some(listener) => listener.close(),
+    Option::None => false,
+  }
+
+  // The bodies of the requests since this was last called.
+  f asked(self): [bytes] =
+    self.seen.change(f(all) = ([], for one in all where one.method == "POST" { one.body }))
+}
+
+// How the server acts. With `login`, as in `dot:quack`, it wants that. Some of its paths are special: those in `/moved`
+// redirect to the rest, and `/page` is a page for people.
+// Without a `version`, it answers in version 0 of git's protocol. With `ssh`, it's that rather than HTTP.
+pub struct Manner { login: string = "", version: string = "version=2", ssh: boolean = false }
+
+pub let WAYS = [
+  Manner {},
+  Manner { version: "" },
+  Manner { ssh: true },
+  Manner { ssh: true, version: "" },
+]
+
+pub f serve(folder: string, manner: Manner): Task<Result<Served, NetError>> = if manner.ssh {
+  // What's run in place of `ssh` runs its last argument here, as a server would there.
+  let forgets = if manner.version == "" { "unset GIT_PROTOCOL; " } else { "" }
+  let allows = "export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=uploadpack.allowAnySHA1InWant GIT_CONFIG_VALUE_0=true; "
+  let command = "f() { while [ $# -gt 1 ]; do shift; done; ${forgets}${allows}cd \"$HOME\" && exec sh -c \"$1\"; }; f"
+  let nothing: [Request] = []
+  Served {
+    address: "ssh://localhost" + folder,
+    settings: Config { all: [] }
+      .set("core.sshcommand", Option::Some(command))
+      .set("ssh.variant", Option::Some("ssh")),
+    listener: Option::None,
+    seen: shared(nothing),
+  }
+} else {
+  over_http(folder, manner).await?
+}
+
+f over_http(folder: string, manner: Manner): Task<Result<Served, NetError>> {
+  let listener = listen("127.0.0.1:0").await?
+  let nothing: [Request] = []
+  let seen: Shared<[Request]> = shared(nothing)
+  let serving = Server {}
+    .middleware(f(req: Request): Task<Response> {
+      seen.change(f(all) = (all.push(req), true))
+      answer(folder, manner, req).await
+    })
+    .listen_on(listener)
+  Served {
+    address: "http://" + listener.address(),
+    settings: Config { all: [] },
+    listener: Option::Some(listener),
+    seen,
+  }
+}
+
+f answer(folder: string, manner: Manner, req: Request): Task<Response> {
+  let login = "Basic " + base64::encode(manner.login.to_bytes())
+  if req.path.starts_with("/moved/") {
+    redirect(301, req.target.slice(6))
+  } else if req.path.starts_with("/page/") {
+    send(200, b"<html>", "text/html")
+  } else if req.path.starts_with("/teapot/") {
+    text(418, "I'm a\nteapot")
+  } else if manner.login != "" && req.header("authorization") != Option::Some(login) {
+    text(401, "Who are you?").with_header("www-authenticate", "Basic realm=\"ducks\"")
+  } else {
+    from_git(folder, manner, req).await
+  }
+}
+
+f from_git(folder: string, manner: Manner, req: Request): Task<Response> {
+  let query = req.target.index_of("?")
+  let header = f(name: string) = match req.header(name) {
+    Option::Some(value) => value,
+    Option::None => "",
+  }
+  let ran = os::run(
+    "git",
+    ["http-backend"],
+    env=[
+      "GIT_CONFIG_NOSYSTEM": "1",
+      "GIT_CONFIG_GLOBAL": "/dev/null",
+      "GIT_CONFIG_COUNT": "3",
+      "GIT_CONFIG_KEY_0": "safe.directory",
+      "GIT_CONFIG_VALUE_0": "*",
+      "GIT_CONFIG_KEY_1": "uploadpack.allowAnySHA1InWant",
+      "GIT_CONFIG_VALUE_1": "true",
+      "GIT_CONFIG_KEY_2": "http.receivepack",
+      "GIT_CONFIG_VALUE_2": "true",
+      "GIT_PROJECT_ROOT": folder,
+      "GIT_HTTP_EXPORT_ALL": "1",
+      "PATH_INFO": req.path,
+      "QUERY_STRING": if query < 0 { "" } else { req.target.slice(query + 1) },
+      "REQUEST_METHOD": req.method,
+      "CONTENT_TYPE": header("content-type"),
+      "CONTENT_LENGTH": "${req.body.length()}",
+      "HTTP_CONTENT_ENCODING": header("content-encoding"),
+      "GIT_PROTOCOL": if header("git-protocol") == "version=2" { manner.version } else { "" },
+    ],
+    input=req.body,
+  ).await
+  match ran {
+    Result::Ok(out) => {
+      let end = out.stdout.index_of(b"\r\n\r\n")
+      let lines = out.stdout.slice(0, end).to_text_lossy().split("\r\n")
+      let start = Response { status: 200, headers: [], body: out.stdout.slice(end + 4) }
+      for line in lines |start| |response| {
+        let colon = line.index_of(": ")
+        let (name, value) = (line.slice(0, colon), line.slice(colon + 2))
+        if name == "Status" {
+          Response {
+            ...response,
+            status: match value.split(" ")[0].to_number() {
+              Option::Some(number) => number,
+              Option::None => 500,
+            },
+          }
+        } else {
+          response.with_header(name, value)
+        }
+      }
+    },
+    Result::Err(error) => text(500, error.message()),
+  }
+}

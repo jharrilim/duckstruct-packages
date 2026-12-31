@@ -1,0 +1,470 @@
+// Going to another branch or commit, as `switch` and `checkout` do, with a new branch or without.
+use file
+use git::branch
+use git::branch::{ Follow, Followed }
+use git::carry
+use git::checkout
+use git::checkout::{ Left, Loss, Refused }
+use git::error::{ GitError }
+use git::head
+use git::head::{ Head, Place, Spot }
+use git::hooks
+use git::object
+use git::object::{ Kind }
+use git::merge
+use git::merge::texts::{ Names, Style }
+use git::merge::trees::{ Look }
+use git::oid::{ Oid }
+use git::refs
+use git::repository::{ Repo }
+use git::revision
+use git::tree
+use os
+use root::src::aside
+use root::src::commands::branch::{ new, told }
+use root::src::out
+use root::src::out::{ Out }
+use root::src::paths
+use root::src::tracking
+
+pub struct Way {
+  is_switch: boolean, // whether it's `switch`, which is stricter
+  quiet: boolean,
+  forced: boolean, // what's been changed is thrown away
+  merges: boolean, // or it's taken along, whatever it takes
+  style: Style = Style::Merge, // and conflicts are shown so
+  stays: boolean = false, // whether the files are left alone if it's only for a new branch
+  alone: boolean, // to the commit, even if it's given as a branch
+  anywhere: boolean, // even to a branch that's checked out elsewhere
+  new: string = "", // the branch to make
+  resets: boolean = false, // whether that can be there already
+  begins: boolean = false, // whether it's to have no commit before its first
+  follow: Follow = Follow::Usual,
+  logs: boolean = false,
+}
+
+f bad<T>(why: string): Result<T, GitError> = Result::Err(GitError::Invalid { why })
+
+// It's an error if the branch to be made can't be.
+pub f can_make(repo: Repo, way: Way): Task<Result<boolean, GitError>> {
+  if way.new != "" {
+    let ref = branch::ref_of(repo, way.new).await?
+    if !way.resets && repo.refs.read(ref).await? is Option::Some {
+      bad("a branch named '${branch::short(ref)}' already exists")?
+    }
+  }
+  true
+}
+
+// Which flags don't go together, or don't go with where it's to.
+f check(repo: Repo, from: Head, to: Option<Place>, way: Way): Task<Result<boolean, GitError>> {
+  let clash = f(one: string, other: string) = bad("'${one}' cannot be used with '${other}'")?
+  let follows = !(way.follow is Follow::Usual)
+  if way.forced && way.merges { clash("-f", "-m")? }
+  if way.alone && way.new != "" { clash("--detach", "-b/-B/--orphan")? }
+  if way.begins {
+    if follows { clash("--orphan", "-t")? }
+    if way.is_switch && to is Option::Some { bad("'--orphan' cannot take <start-point>")? }
+  }
+  if way.alone && follows { clash("--detach", "-t")? }
+  let stays = way.new == "" && !way.alone
+  match to {
+    Option::Some(place) => {
+      if place.commit is Option::None {
+        bad("Cannot switch branch to a non-commit '${place.name}'")?
+      }
+      if way.is_switch && stays && place.branch == "" { no_branch(repo, place).await? }
+    },
+    Option::None => {
+      if way.is_switch && stays { bad("missing branch or commit argument")? }
+    },
+  }
+  if way.is_switch { nothing_under_way(repo).await? }
+  let ref = match to {
+    Option::Some(place) => if stays {
+      place.branch
+    } else if way.resets {
+      branch::ref_of(repo, way.new).await?
+    } else {
+      ""
+    },
+    Option::None => if way.resets { branch::ref_of(repo, way.new).await? } else { "" },
+  }
+  if ref != "" && ref != from.branch && !way.anywhere {
+    match head::elsewhere(repo, ref).await? {
+      Option::Some(top) => bad("'${branch::short(ref)}' is already used by worktree at '${top}'")?,
+      Option::None => {},
+    }
+  }
+  true
+}
+
+f no_branch(repo: Repo, place: Place): Task<Result<boolean, GitError>> {
+  let one = revision::find_ref(repo, place.name).await?
+  let names = revision::names_of(repo, place.name).await?
+  // (`HEAD` isn't the name to give it, if it's on a branch.)
+  let name = match one {
+    Option::Some(one) => if names.length() != 1 {
+      ""
+    } else if one.leads_to != "" {
+      one.leads_to
+    } else {
+      one.name
+    },
+    Option::None => "",
+  }
+  let hint = if repo.config.is_on("advice.suggestdetachinghead", true) {
+    "\nhint: If you want to detach HEAD at the commit, try again with the --detach option."
+  } else {
+    ""
+  }
+  bad(expected(name, place.name) + hint)?
+}
+
+f expected(ref: string, given: string): string {
+  let what = if ref.starts_with("refs/tags/") {
+    "tag '${ref.slice(10)}'"
+  } else if ref.starts_with("refs/remotes/") {
+    "remote branch '${ref.slice(13)}'"
+  } else if ref != "" {
+    "'${ref}'"
+  } else {
+    "commit '${given}'"
+  }
+  "a branch is expected, got ${what}"
+}
+
+f nothing_under_way(repo: Repo): Task<Result<boolean, GitError>> {
+  let there = f(name: string): Task<boolean> = file::exists("${repo.folder}/${name}").await
+  let cant = f(what: string, command: string) = bad("cannot switch branch ${what}\nConsider \"git ${command} --quit\" or \"git worktree add\".")?
+  if there("MERGE_HEAD").await { cant("while merging", "merge")? }
+  if there("rebase-apply/applying").await { cant("in the middle of an am session", "am")? }
+  if there("rebase-apply").await || there("rebase-merge").await {
+    cant("while rebasing", "rebase")?
+  }
+  if there("CHERRY_PICK_HEAD").await { cant("while cherry-picking", "cherry-pick")? }
+  if there("REVERT_HEAD").await { cant("while reverting", "revert")? }
+  if there("BISECT_LOG").await { os::eprint("warning: you are switching branch while bisecting") }
+  true
+}
+
+// Goes `to` there, or makes a branch where we are with `None`. It gives the status to end with.
+pub f go(
+  repo: Repo,
+  top: string,
+  from: Head,
+  to: Option<Place>,
+  way: Way,
+  out: Out = out::NOTHING,
+): Task<Result<(i32, Out), GitError | ProcessError>> {
+  check(repo, from, to, way).await?
+  if from.commit is Option::None && to is Option::None && way.new != "" {
+    head::begin(repo, branch::ref_of(repo, way.new).await?, why="checkout -b").await?
+    if !way.quiet { os::eprint("Switched to a new branch '${way.new}'") }
+    (0, out)
+  } else {
+    let is_empty = way.begins && way.is_switch
+    let place = match to {
+      Option::Some(place) => place,
+      Option::None => match from.commit {
+        Option::Some(commit) => Place {
+          name: "HEAD",
+          branch: "",
+          commit: Option::Some(commit),
+          tree: checkout::tree_of(repo, commit).await?,
+        },
+        Option::None => if is_empty {
+          Place { name: "HEAD", branch: "", commit: Option::None, tree: repo.hash.zero() }
+        } else {
+          bad("You are on a branch yet to be born")?
+        },
+      },
+    }
+    // (Without going anywhere, a new branch has no need of the files.)
+    let done = if way.stays && !is_empty && to is Option::None {
+      Option::None
+    } else {
+      let new = if is_empty { tree::write(repo.store, []).await? } else { place.tree }
+      let old = match from.commit {
+        Option::Some(id) => Option::Some(checkout::tree_of(repo, id).await?),
+        Option::None => Option::None,
+      }
+      let loses = if way.forced { Loss::All } else { Loss::None }
+      let done = checkout::switch(repo, top, old, new, loses, tells=true).await?
+      let stops = f(why: Refused) = why.conflicts + why.folders + why.here + why.removed
+      match old {
+        Option::Some(old) where way.merges
+          && done.refused != checkout::NOTHING
+          && stops(done.refused).length() == 0 => {
+          let short = f(name: string): bytes = branch::short(name).to_bytes()
+          let base = match from.commit {
+            Option::Some(id) where from.branch == "" => repo.short(id).await?.to_bytes(),
+            _ => short(from.branch),
+          }
+          let ours = if place.branch == "" { place.name.to_bytes() } else { short(place.branch) }
+          let usual = merge::look_of(repo.config, ours, b"local")?
+          let names = Names { ...usual.names, base }
+          let look = Look { ...usual, names, style: way.style }
+          let { outcome, warnings } = carry::go(repo, top, old, new, look).await?
+          for line in warnings { warn(line)? }
+          Option::Some(outcome)
+        },
+        _ => Option::Some(done),
+      }
+    }
+    let refused = match done {
+      Option::Some(done) => done.refused,
+      Option::None => checkout::NOTHING,
+    }
+    if refused != checkout::NOTHING {
+      let lost = refused.written.sort()
+      if way.merges
+        && from.commit is Option::Some
+        && lost.length() > 0
+        && refused.conflicts.length() == 0 {
+        warn(
+          b"error: Untracked working tree file '" + lost[0] + b"' would be overwritten by merge.",
+        )?
+        (128, out)
+      } else {
+        refuse(refused)?
+        (1, out)
+      }
+    } else {
+      let out = match done {
+        Option::Some(done) => {
+          say_left(done.left)?
+          if way.quiet || is_empty {
+            out
+          } else {
+            for one in done.changes |out| |out|
+              out.put(one.letter.to_bytes() + b"\t" + paths::shown(repo, one.path, "") + b"\n")?
+          }
+        },
+        Option::None => out,
+      }
+      if !way.quiet && from.branch == "" {
+        say_where_from(repo, from, if is_empty { Option::None } else { place.commit }).await?
+      }
+      arrived(repo, from, place, way, out).await?
+    }
+  }
+}
+
+// The files are there: now for the branch, and HEAD.
+f arrived(
+  repo: Repo,
+  from: Head,
+  place: Place,
+  way: Way,
+  out: Out,
+): Task<Result<(i32, Out), GitError | ProcessError>> {
+  let commit = match place.commit { Option::Some(id) => id, Option::None => repo.hash.zero() }
+  let made = if way.new != "" && !way.begins {
+    Option::Some(new(repo, way.new, place.name, way.follow, way.resets, way.logs, true).await?)
+  } else {
+    Option::None
+  }
+  let out = match made {
+    Option::Some(made) => told(out, made.name, made.followed, way.quiet)?,
+    Option::None => out,
+  }
+  // (`HEAD` alone is to stay where we are.)
+  let moves = way.alone || way.new != "" || place.name != "HEAD"
+  let to = if way.new == "" {
+    Spot { name: place.name, branch: place.branch, commit }
+  } else {
+    let ref = branch::ref_of(repo, way.new).await?
+    Spot { name: branch::short(ref), branch: ref, commit }
+  }
+  if way.begins {
+    head::begin(repo, to.branch).await?
+  } else if moves {
+    head::move(repo, to, head::note(repo, from, to)?, alone=way.alone).await?
+  }
+  let ended = head::end(repo).await?
+  let is_there = match made { Option::Some(made) => made.was_there, Option::None => false }
+  if !way.quiet {
+    if moves { say_where_to(repo, from, to, way, is_there).await? }
+    for what in ended where what != "autostash" {
+      os::eprint("warning: cancelling a ${what} in progress")
+    }
+  }
+  if ended.contains("autostash") { aside::kept(f(line) { os::eprint(line) }) }
+  let ref = if way.quiet || way.begins {
+    ""
+  } else if to.branch != "" {
+    to.branch
+  } else if moves {
+    ""
+  } else {
+    from.branch
+  }
+  let out = if ref == "" { out } else { say_tracking(repo, ref, out).await? }
+  let now = if way.begins && way.is_switch { Option::None } else { Option::Some(commit) }
+  (if ran(repo, from.commit, now, true).await? == 0 { 0 } else { 1 }, out)
+}
+
+// Runs the hook that comes after a checkout, and gives its status. `is_all` is for going somewhere, and not for files by
+// name.
+pub f ran(
+  repo: Repo,
+  from: Option<Oid>,
+  to: Option<Oid>,
+  is_all: boolean,
+): Task<Result<i32, GitError>> {
+  let text = f(id: Option<Oid>): string = match id {
+    Option::Some(id) => id.hex(),
+    Option::None => repo.hash.zero().hex(),
+  }
+  let args = [text(from), text(to), if is_all { "1" } else { "0" }]
+  hooks::run(repo, "post-checkout", args=args).await?.status()
+}
+
+pub f warn(text: bytes): Result<boolean, ProcessError> {
+  os::stderr().write_bytes(text + b"\n")?
+  true
+}
+
+// Why it did nothing.
+pub f refuse(why: Refused): Result<boolean, ProcessError> = if why.conflicts.length() > 0 {
+  for path in why.conflicts { os::stdout().write_bytes(path + b": needs merge\n")? }
+  warn(b"error: you need to resolve your current index first")?
+} else {
+  warn(in_the_way(why, "checkout", "switch branches"))?
+}
+
+// What's said of the files that are in the way of a `checkout`, or of another command that needs them gone `before` it can
+// do its work.
+pub f in_the_way(why: Refused, command: string, before: string): bytes {
+  let say = f(paths: [bytes], what: string, hint: string): bytes = if paths.length() > 0 {
+    let list = for path in paths |b""| |all| all + b"\t" + path + b"\n"
+    "error: ${what}\n".to_bytes() + list + hint.to_bytes() + b"\n"
+  } else {
+    b""
+  }
+  let local = "Your local changes to the following files would be overwritten by ${command}:"
+  let keep = "Please commit your changes or stash them before you ${before}."
+  let other = f(what: string) =
+    "The following untracked working tree files would be ${what} by ${command}:"
+  let move = "Please move or remove them before you ${before}."
+  say(why.staged, local, keep)
+    + say(why.changed, local, keep)
+    + say(why.folders, "Updating the following directories would lose untracked files in them:", "")
+    + say(why.here, "Refusing to remove the current working directory:", "")
+    + say(why.written, other("overwritten"), move)
+    + say(why.removed, other("removed"), move)
+    + b"Aborting"
+}
+
+// Says which files and folders were left where they were.
+pub f say_left(left: [Left]): Result<boolean, ProcessError> {
+  for { path, was_submodule } in left {
+    let (what, why) = if was_submodule {
+      ("rmdir", "Directory not empty")
+    } else {
+      ("unlink", "Is a directory")
+    }
+    warn("warning: unable to ${what} '".to_bytes() + path + "': ${why}".to_bytes())?
+  }
+  true
+}
+
+// A commit as one line has it.
+pub f brief(repo: Repo, id: Oid): Task<Result<bytes, GitError>> {
+  let commit = object::read_commit(repo.store.read_kind(id, Kind::Commit).await?, repo.hash)?
+  "${repo.short(id).await?} ".to_bytes() + commit.subject()
+}
+
+let SHOWN = 4
+
+// What we were on, if that was no branch. Commits that no branch has are easily lost.
+f say_where_from(
+  repo: Repo,
+  from: Head,
+  to: Option<Oid>,
+): Task<Result<boolean, GitError | ProcessError>> {
+  let old = match from.commit { Option::Some(id) => id, Option::None => repo.hash.zero() }
+  if from.commit is Option::Some && from.commit != to {
+    let lost = head::left_behind(repo, old, to).await?
+    let count = lost.length()
+    if count == 0 {
+      warn(b"Previous HEAD position was " + brief(repo, old).await?)?
+    } else {
+      let first = for step in lost.slice(0, if count > SHOWN { SHOWN } else { count }) {
+        b"  " + brief(repo, step.id).await? + b"\n"
+      }
+      let rest = if count > SHOWN { " ... and ${count - SHOWN} more.\n" } else { "" }
+      let what = if count == 1 { "1 commit" } else { "${count} commits" }
+      let start =
+        "Warning: you are leaving ${what} behind, not connected to\nany of your branches:\n\n"
+      warn(start.to_bytes() + (for line in first |b""| |all| all + line) + rest.to_bytes())?
+      if repo.config.is_on("advice.detachedhead", true) {
+        let short = repo.short(old).await?
+        let them = if count == 1 { "it" } else { "them" }
+        os::eprint("If you want to keep ${them} by creating a new branch, this may be a good time\nto do so with:\n\n git branch <new-branch-name> ${short}\n")
+      }
+    }
+  }
+  true
+}
+
+pub let ALONE = "
+You are in 'detached HEAD' state. You can look around, make experimental
+changes and commit them, and you can discard any commits you make in this
+state without impacting any branches by switching back to a branch.
+
+If you want to create a new branch to retain commits you create, you may
+do so (now or later) by using -c with the switch command. Example:
+
+  git switch -c <new-branch-name>
+
+Or undo this operation with:
+
+  git switch -
+
+Turn off this advice by setting config variable advice.detachedHead to false
+"
+
+f say_where_to(
+  repo: Repo,
+  from: Head,
+  to: Spot,
+  way: Way,
+  was_there: boolean,
+): Task<Result<boolean, GitError | ProcessError>> {
+  if to.branch != "" && !way.alone {
+    let what = if to.branch == from.branch {
+      if way.resets { "Reset branch" } else { "Already on" }
+    } else if way.new == "" {
+      "Switched to branch"
+    } else if was_there {
+      "Switched to and reset branch"
+    } else {
+      "Switched to a new branch"
+    }
+    os::eprint("${what} '${to.name}'")
+  } else {
+    if from.branch != "" && !way.alone && repo.config.is_on("advice.detachedhead", true) {
+      os::eprint("Note: switching to '${to.name}'.\n${ALONE}")
+    }
+    warn(b"HEAD is now at " + brief(repo, to.commit).await?)?
+  }
+  true
+}
+
+f say_tracking(repo: Repo, name: string, out: Out): Task<Result<Out, GitError | ProcessError>> {
+  let short = match name.strip_prefix("refs/heads/") {
+    Option::Some(short) => short,
+    Option::None => name,
+  }
+  let branch = tracking::branch(repo, short, repo.refs.resolve(name).await?, true).await?
+  let hints = repo.config.is_on("advice.statushints", true)
+  let say = f(out: Out, text: string): Result<Out, ProcessError> = out.line(text)?
+  let hint = f(out: Out, text: string): Result<Out, ProcessError> =
+    if hints { out.line("  (${text})")? } else { out }
+  match branch.other {
+    Option::Some(other) => tracking::say(out, say, hint, other)?,
+    Option::None => out,
+  }
+}

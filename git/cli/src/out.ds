@@ -1,0 +1,49 @@
+// What the program prints, gathered up so it's written in a few large pieces.
+use git::config
+use os
+
+pub struct Out {
+  held: bytes,
+  is_kept: boolean = false, // whether to hold all of it until it's asked for
+}
+
+pub let NOTHING = Out { held: b"" }
+
+pub let KEPT = Out { held: b"", is_kept: true }
+
+impl Out {
+  f put(self, data: bytes): Result<Out, ProcessError> {
+    let held = self.held + data
+    if self.is_kept || held.length() < 65536 {
+      Out { ...self, held }
+    } else {
+      os::stdout().write_bytes(held)?
+      NOTHING
+    }
+  }
+
+  f line(self, text: string): Result<Out, ProcessError> = self.put((text + "\n").to_bytes())?
+
+  // Writes what's left. Someone may be waiting for it.
+  f flush(self): Result<Out, ProcessError> = if self.is_kept {
+    self
+  } else {
+    if self.held.length() > 0 { os::stdout().write_bytes(self.held)? }
+    NOTHING
+  }
+}
+
+// Whether what's printed goes to a terminal that does more than show letters.
+pub f is_dumb(): boolean = match os::env("TERM") {
+  Option::Some(term) => term == "" || term == "dumb",
+  Option::None => true,
+}
+
+// Whether to use colours, by what a setting for them or a flag says.
+pub f has_colors(said: string, is_tty: boolean = os::stdout().is_tty()): boolean =
+  match said.to_lowercase() {
+    "always" => true,
+    "never" => false,
+    "auto" => is_tty && !is_dumb(),
+    _ => config::is_true(said) && is_tty && !is_dumb(),
+  }

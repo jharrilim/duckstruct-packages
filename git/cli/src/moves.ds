@@ -1,0 +1,195 @@
+// Commits as the logs of refs have them, for `log -g` and `reflog`: what each ref has been, the latest first.
+use flags::{ Parsed }
+use git::date
+use git::error::{ GitError }
+use git::format
+use git::format::{ Manner, Move }
+use git::history
+use git::object::{ Kind }
+use git::refs::{ Log, Logged, Target }
+use git::repository::{ Repo }
+use git::revision
+use git::walk
+use git::walk::{ Narrow, Source }
+use root::src::args::{ Usage }
+use root::src::asked
+use root::src::asked::{ Request }
+use root::src::commits
+use root::src::commits::{ Showing, Shown }
+
+// What a ref has been, how much of it has been shown, and the next one, unless that was all. Unless it was asked for by a number, its changes may be named by
+// when they were.
+struct Moves {
+  name: string,
+  log: Log,
+  at: i32,
+  next: Option<Logged> = Option::None,
+  is_dated: boolean,
+  is_numbered: boolean,
+}
+
+f bad<T>(why: string): Result<T, GitError> = Result::Err(GitError::Invalid { why })
+
+// The names asked for, or `HEAD`.
+f names(repo: Repo, given: Parsed): Task<Result<[string], GitError | Usage>> {
+  let words = asked::sorted(repo, given).await?.revisions
+  let all = (for word in words {
+    if word.starts_with("\0") {
+      let is_branch = word.starts_with("\0--branches")
+      for one in asked::refs_for(repo, word.slice(1), true).await? {
+        if is_branch { one.name.slice(11) } else { one.name }
+      }
+    } else if word.starts_with("^") || word.index_of("..") >= 0 {
+      let name = if word.starts_with("^") {
+        word.slice(1)
+      } else {
+        word.slice(0, word.index_of(".."))
+      }
+      bad("cannot walk reflogs for ${if name == "" { "HEAD" } else { name }}")?
+    } else {
+      [word]
+    }
+  }).flatten()
+  if words.length() == 0 { ["HEAD"] } else { all }
+}
+
+// `name` can be `main@{3}`, to start there, or `main@{yesterday}`. There's nothing for one that isn't a ref.
+f moves(repo: Repo, name: string): Task<Result<Option<Moves>, GitError>> {
+  let open = name.index_of("@{")
+  let before = if open < 0 { name } else { name.slice(0, open) }
+  let inside = if open < 0 { "0" } else { name.slice(open + 2, name.length() - 1) }
+  let own = if name.starts_with("@{-") || name == "@" {
+    match if name == "@" { Option::Some("HEAD") } else { revision::prior(repo, name).await? } {
+      Option::Some(name) => name,
+      Option::None => name,
+    }
+  } else if before != "" {
+    before
+  } else {
+    match repo.refs.read("HEAD").await? {
+      Option::Some(Target::Name(name)) => name,
+      _ => "HEAD",
+    }
+  }
+  let first = repo.refs.lines_of(own).await?
+  let found = for start in ["refs/", "refs/heads/"] |first| |log|
+    if log.length() > 0 { log } else { repo.refs.lines_of(start + own).await? }
+  // (A branch goes by the name it was given, and anything else by its whole one.)
+  let (own, log) = if found.length() > 0 {
+    (own, found)
+  } else {
+    match revision::log_of(repo, own).await? {
+      Option::Some(name) => (name, repo.refs.lines_of(name).await?),
+      Option::None => (own, found),
+    }
+  }
+  let number = if inside.starts_with("-") { Option::Some(0) } else { inside.to_number() }
+  let at = match number {
+    Option::Some(number) => number as i32,
+    Option::None => {
+      let time = date::parse(inside, date::now())?
+      while at < log.length() && log.at(at)?.by.time > time |0i32| |at| at + 1
+    },
+  }
+  if at < log.length() {
+    let is_dated = number is Option::None
+    // (`@{-1}` is a branch, and not a number of changes.)
+    let is_numbered = !is_dated && open >= 0 && !name.starts_with("@{-")
+    Option::Some(Moves { name: own, log, at, is_dated, is_numbered })
+  } else {
+    Option::None
+  }
+}
+
+// Goes on to the first one from `at` that led to a commit.
+f settled(repo: Repo, moves: Moves, at: i32): Task<Result<Moves, GitError>> {
+  let at = while at < moves.log.length() && !is_commit(repo, moves.log.at(at)?).await? |at| |at|
+    at + 1
+  let next = if at < moves.log.length() { Option::Some(moves.log.at(at)?) } else { Option::None }
+  Moves { ...moves, at, next }
+}
+
+f is_commit(repo: Repo, one: Logged): Task<Result<boolean, GitError>> =
+  match repo.store.about(one.to).await? {
+    Option::Some(about) => about.kind == Kind::Commit,
+    Option::None => false,
+  }
+
+// Prints them.
+pub f write(
+  repo: Repo,
+  given: Parsed,
+  request: Request,
+  showing: Showing,
+  start: Shown,
+): Task<Result<Shown, GitError | ProcessError | Usage>> {
+  let found = for name in names(repo, given).await? { moves(repo, name).await? }
+  if request.choice.reverse {
+    bad("options '--reverse' and '--walk-reflogs' cannot be used together")?
+  }
+  let nothing: [Moves] = []
+  let all = for one in found |nothing| |all| match one {
+    Option::Some(one) => all.push(settled(repo, one, one.at).await?),
+    Option::None => all,
+  }
+  let choice = request.choice
+  let source = Source { ...revision::source_of(repo), keeps: true }
+  let done = while s.shown.count < s.end && s.all.any(f(one) = one.next is Option::Some) |{
+    all,
+    shown: start,
+    skipped: 0i32,
+    end: if choice.most < 0 { 2147483647i32 } else { choice.most },
+  }| |s| {
+    // The latest of them all.
+    let time = f(one: Moves): i64 =
+      match one.next { Option::Some(next) => next.by.time, Option::None => 0i64 }
+    let next = for i in 0..s.all.length() |-1i32| |best| if s.all[i].next is Option::None {
+      best
+    } else if best < 0 || time(s.all[i]) > time(s.all[best]) {
+      i
+    } else {
+      best
+    }
+    let own = s.all[next]
+    let one = own.log.at(own.at)?
+    let step = walk::narrowed_at(source, request.route, one.to).await?
+    let all = s.all.set(next, settled(repo, own, own.at + 1).await?)
+    let is_since = match request.route.since {
+      Option::Some(time) => one.by.time >= time,
+      Option::None => true,
+    }
+    let is_until = match request.route.until {
+      Option::Some(time) => one.by.time <= time,
+      Option::None => true,
+    }
+    let is_meant =
+      is_since
+        && is_until
+        && (request.route.narrow is Narrow::All || !step.same)
+        && history::fits(step, choice).await?
+    if !is_meant {
+      { ...s, all }
+    } else if s.skipped < choice.skip {
+      { ...s, all, skipped: s.skipped + 1 }
+    } else {
+      let place = if own.is_dated || !own.is_numbered && given.get("date") != "" {
+        date::shown(one.by, showing.manner.look, showing.manner.now)?
+      } else {
+        "${own.at}"
+      }
+      let move = Move {
+        place: "${own.name}@{${place}}",
+        short: "${if own.name.starts_with("refs/") {
+          revision::shortened(repo, own.name).await?
+        } else {
+          own.name
+        }}@{${place}}",
+        by: one.by,
+        why: one.why,
+      }
+      let manner = Manner { ...showing.manner, move: Option::Some(move) }
+      { ...s, all, shown: commits::write(s.shown, Showing { ...showing, manner }, step).await? }
+    }
+  }
+  done.shown
+}

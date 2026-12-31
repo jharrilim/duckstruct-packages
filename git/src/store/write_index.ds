@@ -1,0 +1,59 @@
+// The files that go with a pack: its index, which says where each object is, and for one with what nothing leads to any
+// more, how old each of those is.
+use root::src::oid::{ Hash, Oid }
+
+// An object of a pack: where it starts, and the checksum of what's there.
+pub struct Row { id: Oid, at: i64, crc: u32 }
+
+// An index of version 2, for the pack that ends in `sum`: see `pack.ds`, which reads it.
+pub f index_of(rows: [Row], sum: bytes, hash: Hash): bytes {
+  let order = rows.sort_by(f(row) = row.id.raw)
+  let starts = for row in rows |for _ in 0..256 { 0u32 }| |counts| {
+    let first = row.id.raw[0] as i32
+    counts.set(first, counts[first] + 1u32)
+  }
+  let none: [u32] = []
+  let upto = for count in starts |{ all: none, sum: 0u32 }| |s| {
+    all: s.all.push(s.sum + count),
+    sum: s.sum + count,
+  }
+  let far: [u64] = []
+  let places = for { at } in order |{ near: none, far }| |s| if at < 2147483648i64 {
+    { ...s, near: s.near.push(at as u32) }
+  } else {
+    {
+      near: s.near.push(0x80000000u32 | (s.far.length() as u32)),
+      far: s.far.push(at as u64),
+    }
+  }
+  let names = for { id } in order |b"\xfftOc\x00\x00\x00\x02" + upto.all.to_be_bytes()| |out|
+    out + id.raw
+  let all =
+    names
+      + (for { crc } in order { crc }).to_be_bytes()
+      + places.near.to_be_bytes()
+      + places.far.to_be_bytes()
+      + sum
+  all + hash.of(all)
+}
+
+// The file `.mtimes` of a pack that ends in `sum`: when each of its objects was last written, as `ages` has it, in seconds.
+pub f times_of(rows: [Row], ages: Map<Oid, i64>, sum: bytes, hash: Hash): bytes {
+  let number = if hash == Hash::Sha1 { 1u32 } else { 2u32 }
+  let times = for { id } in rows.sort_by(f(row) = row.id.raw) {
+    let time = ages.get_or(id, 0i64)
+    if time < 0i64 { 0u32 } else if time > 4294967295i64 { 4294967295u32 } else { time as u32 }
+  }
+  let all = b"MTME" + [1u32, number].to_be_bytes() + times.to_be_bytes() + sum
+  all + hash.of(all)
+}
+
+// The times in `data`, what `times_of` gives, of a pack with `count` objects, if that's what it is. They're in the order
+// of the ids.
+pub f times_in(data: bytes, count: i32, hash: Hash): Option<[u32]> = if data.length()
+  != 12 + 4 * count + 2 * hash.width()
+  || data.slice(0, 4) != b"MTME" {
+  Option::None
+} else {
+  Option::Some(data.read_u32s_be(12, count))
+}

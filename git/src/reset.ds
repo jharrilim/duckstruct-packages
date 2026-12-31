@@ -1,0 +1,249 @@
+// Having the branch we're on go to another commit, or only the index have what a commit has.
+use checkout
+use checkout::{ Loss, Refused }
+use error::{ GitError, fail, io_if_there }
+use file
+use file::{ FileKind }
+use head
+use head::{ Head }
+use index
+use index::{ Entry, Index }
+use object
+use oid::{ Oid }
+use os
+use pathspec
+use pathspec::{ Pathspec }
+use person
+use person::{ Role }
+use refs
+use refs::{ Note, Target }
+use repository::{ Repo }
+use status
+use tree
+use worktree
+
+// How far it goes. `Soft` leaves the index and the files as they are, and `Mixed` the files. `Hard` has everything be as
+// in the commit. `Merge` does, too, but for files that have been changed next to the index, and `Keep` but for those that
+// have been changed next to the last commit: if one of those is another in the commit, nothing is done.
+pub enum How { Soft, Mixed, Hard, Merge, Keep }
+
+// Has the index be as the tree `to` for `paths`, or be empty with `None`. With `intends`, a file that the tree hasn't is
+// still said to be added some day. (Git has any of those as a plain file until then.)
+pub f to_tree(
+  repo: Repo,
+  index: Index,
+  to: Option<Oid>,
+  paths: Pathspec = pathspec::ALL,
+  intends: boolean = false,
+): Task<Result<Index, GitError>> {
+  // (What's the same in both stays.)
+  let apart = tree::against(repo.store, to, index).await?
+  let theirs = for entry in apart.old where status::matches(paths, entry.path, entry.mode) { entry }
+  let nothing: Map<bytes, Entry> = [:]
+  let new = for entry in theirs |nothing| |all| all.set(entry.path, entry)
+  // (A path can't be both a file and a folder: the tree's counts.)
+  let empty: Map<bytes, boolean> = [:]
+  let folders = if intends {
+    for entry in theirs |empty| |all| for folder in index::folders_of(entry.path) |all| |all|
+      all.set(folder, true)
+  } else {
+    empty
+  }
+  let is_free = f(path: bytes): boolean =
+    !folders.has(path) && !index::folders_of(path).any(f(folder) = new.has(folder))
+  // What's promised leads to that, so it has to be there.
+  let empty_file = if intends {
+    repo.store.write(object::Kind::Blob, b"").await?
+  } else {
+    repo.hash.zero()
+  }
+  let none: Map<bytes, [Entry]> = [:]
+  let gone = for entry in apart.new where !new.has(entry.path)
+    && status::matches(paths, entry.path, entry.mode) |none| |all| all.set(entry.path, if intends
+    && is_free(entry.path) {
+    let id = empty_file
+    [Entry { path: entry.path, mode: object::FILE, id, intended: true, skipped: entry.skipped }]
+  } else {
+    []
+  })
+  let changes = for entry in theirs |gone| |all| match index.get(entry.path) {
+    Option::Some(own) => all.set(entry.path, [Entry { ...entry, skipped: own.skipped }]),
+    Option::None => all.set(entry.path, [entry]),
+  }
+  if changes.length() == 0 {
+    index
+  } else {
+    let after = index.with(changes)
+    after.with_known(tree::against(repo.store, to, after).await?.known)
+  }
+}
+
+// A file that's not as the index has it: `M`, `D`, `T`, `A`, or `U` for a conflict.
+pub struct Changed { letter: string, path: bytes }
+
+// The letter for a file that isn't there. As git has it, that's another one if there's something else.
+f gone(top: string, entry: Entry): Task<string> {
+  let kind = f(path: bytes): Task<string> =
+    match file::info(worktree::place(top, path), follow_links=false).await {
+      Result::Ok(info) => match info.kind {
+        FileKind::Folder => "folder",
+        FileKind::Link => "link",
+        _ => "file",
+      },
+      Result::Err(_) => "",
+    }
+  // (The outer folders come first.)
+  let above = for folder in index::folders_of(entry.path).sort() |"folder"| |found|
+    if found == "folder" { kind(folder).await } else { found }
+  if above == "file" {
+    if entry.intended { "A" } else { "M" }
+  } else if above == "folder" && kind(entry.path).await == "folder" {
+    "T"
+  } else {
+    "D"
+  }
+}
+
+// The index with what the files are like now, and which of those aren't as it has them.
+pub f refreshed(repo: Repo, top: string, index: Index): Task<Result<(Index, [Changed]), GitError>> {
+  let current = worktree::compare(repo, top, index, index.entries).await?
+  let none: [Changed] = []
+  let changed = for i in 0..index.entries.length() |none| |all| {
+    let (entry, now) = (index.entries[i], current[i])
+    let letter = if entry.stage > 0 {
+      if all.length() > 0 && all[all.length() - 1].path == entry.path { "" } else { "U" }
+    } else if now.same {
+      ""
+    } else if now.mode == 0 {
+      gone(top, entry).await
+    } else if entry.intended {
+      "A"
+    } else if now.mode & 0xf000 != entry.mode & 0xf000 {
+      "T"
+    } else {
+      "M"
+    }
+    if letter == "" { all } else { all.push(Changed { letter, path: entry.path }) }
+  }
+  (worktree::refreshed(index, current), changed)
+}
+
+pub struct Outcome { refused: Refused = checkout::NOTHING, changed: [Changed] = [] }
+
+// Has the files and the index be as in the commit `to`, as far as `how` says. `from` is where we are. With no commit, it's
+// a branch that has none yet.
+pub f files(
+  repo: Repo,
+  top: string,
+  from: Head,
+  to: Option<Oid>,
+  how: How,
+  intends: boolean = false,
+  refreshes: boolean = true,
+): Task<Result<Outcome, GitError>> {
+  let old = match from.commit {
+    Option::Some(id) => Option::Some(checkout::tree_of(repo, id).await?),
+    Option::None => Option::None,
+  }
+  let new = match to {
+    Option::Some(id) => Option::Some(checkout::tree_of(repo, id).await?),
+    Option::None => Option::None,
+  }
+  if how is How::Soft {
+    Outcome {}
+  } else {
+    worktree::change(repo, top, f(index: Index): Task<Result<(Index, Outcome), GitError>> {
+      if how is How::Mixed {
+        let after = to_tree(repo, index, new, intends=intends).await?
+        if refreshes {
+          let (after, changed) = refreshed(repo, top, after).await?
+          (after, Outcome { changed })
+        } else {
+          (after, Outcome {})
+        }
+      } else {
+        let loses = match how {
+          How::Hard => Loss::All,
+          How::Merge => Loss::Staged,
+          _ => Loss::None,
+        }
+        let tree = match new {
+          Option::Some(id) => id,
+          Option::None => tree::write(repo.store, []).await?,
+        }
+        let (after, done) = checkout::step(repo, top, index, old, tree, loses).await?
+        if done.refused != checkout::NOTHING {
+          (index, Outcome { refused: done.refused })
+        } else {
+          (if how is How::Keep { to_tree(repo, after, new).await? } else { after }, Outcome {})
+        }
+      }
+    }).await?
+  }
+}
+
+// Notes in `ORIG_HEAD` where we are, before going somewhere else.
+pub f remember(repo: Repo, from: Head, why: string): Task<Result<boolean, GitError>> =
+  match from.commit {
+    Option::Some(id) => {
+      let note = Note {
+        by: person::find(repo.config, Role::Committer, strict=false)?,
+        why,
+        begins: refs::is_logged(repo.config, "ORIG_HEAD"),
+      }
+      repo.refs.set("ORIG_HEAD", Target::Id(id), id, note).await?
+    },
+    Option::None => io_if_there(file::remove(repo.folder + "/ORIG_HEAD").await)? is Option::Some,
+  }
+
+// Has HEAD, or the branch it's on, go to `to`, and notes where it was in `ORIG_HEAD`. `name` is what `to` was called.
+pub f move(repo: Repo, from: Head, to: Oid, name: string): Task<Result<boolean, GitError>> {
+  let before = match os::env("GIT_REFLOG_ACTION") {
+    Option::Some(why) => why + ": ",
+    Option::None => "reset: ",
+  }
+  remember(repo, from, before + "updating ORIG_HEAD").await?
+  head::advance(repo, from, to, "${before}moving to ${name}").await?
+}
+
+// It's an error if a merge is under way, or there's a conflict, as `how` can't be done then.
+pub f can_do(repo: Repo, how: How): Task<Result<boolean, GitError>> {
+  let name = match how { How::Soft => "soft", _ => "keep" }
+  let is_merging =
+    file::exists(repo.folder + "/MERGE_HEAD").await
+      || index::open(repo.index, repo.hash).await?.conflicts().length() > 0
+  if is_merging {
+    fail(GitError::Invalid { why: "Cannot do a ${name} reset in the middle of a merge." })?
+  }
+  true
+}
+
+use config
+use error::{ need }
+use fixture
+use oid::{ Hash }
+use repository
+
+test "a path is a file or a folder, even if it's only promised" {
+  with let made = fixture::empty(Hash::Sha1).await? {
+    made.commit("One", "b", "1\n").await?
+    made.commit("Two", "c", "1\n").await?
+    let repo = repository::find(made.path, config::NONE).await?
+    let tree = checkout::tree_of(
+      repo,
+      need(head::find(repo).await?.commit, GitError::NotFound { what: "HEAD" })?,
+    ).await?
+    file::remove(made.path + "/b").await?
+    file::make_folder(made.path + "/b").await?
+    file::write(made.path + "/b/in", "2\n").await?
+    file::write(made.path + "/d", "2\n").await?
+    made.git(["add", "-A"]).await?
+    let before = index::open(repo.index, repo.hash).await?
+    let after = to_tree(repo, before, Option::Some(tree), intends=true).await?
+    let entries = for entry in after.entries { (entry.path, entry.intended) }
+    assert(entries == [(b"b", false), (b"c", false), (b"d", true)])
+    for entry in after.entries where entry.intended {
+      assert(repo.store.read(entry.id).await?.data == b"")
+    }
+  }
+}

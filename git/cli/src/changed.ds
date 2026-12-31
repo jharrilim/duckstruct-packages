@@ -1,0 +1,36 @@
+// Whether something has changed that a command would have to put aside.
+use git::checkout
+use git::error::{ GitError }
+use git::head::{ Head }
+use git::repository::{ Repo }
+use git::status
+use git::status::{ Look, Untracked }
+use root::src::out
+
+// Whether nothing has, next to `from`, where we are. If something has, it says that we can't do `what`.
+pub f is_none(
+  repo: Repo,
+  top: string,
+  from: Head,
+  what: string,
+  say: f(string),
+): Task<Result<boolean, GitError | ProcessError>> {
+  let tree = match from.commit {
+    Option::Some(id) => Option::Some(checkout::tree_of(repo, id).await?),
+    Option::None => Option::None,
+  }
+  let { rows } = status::find(repo, top, tree, Look { untracked: Untracked::None }).await?
+  let clashes = for row in rows where row.stages.length() > 0 { row.path }
+  let out = for path in clashes |out::NOTHING| |out| out.put(path + b": needs merge\n")?
+  out.flush()?
+  let has_clash = clashes.length() > 0
+  let is_changed = has_clash || rows.any(f(row) = row.changed is Option::Some)
+  let is_staged = has_clash || rows.any(f(row) = row.staged is Option::Some)
+  if is_changed { say("error: cannot ${what}: You have unstaged changes.") }
+  if is_staged {
+    let start = if is_changed { "additionally, your" } else { "cannot ${what}: Your" }
+    say("error: ${start} index contains uncommitted changes.")
+  }
+  if is_changed || is_staged { say("error: Please commit or stash them.") }
+  !is_changed && !is_staged
+}

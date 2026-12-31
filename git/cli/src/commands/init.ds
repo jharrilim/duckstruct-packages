@@ -1,0 +1,75 @@
+use flags::{ FlagError, Flags }
+use git::error::{ GitError }
+use git::oid::{ Hash }
+use git::repository
+use os
+use root::src::out
+use path
+use root::src::setup::{ Setup }
+
+pub f flags(): Flags = Flags::new("dgit init", "Makes a repository.")
+  .switch("bare", "", "Without a working tree")
+  .switch("quiet", "q", "Say nothing unless something's wrong")
+  .option("initial-branch", "b", "", "The branch to start on")
+  .option("object-format", "", "", "Which hash to use: sha1 or sha256")
+  .positional("folder", "Where. It's made if it isn't there")
+
+pub f run(setup: Setup, args: [string]): Task<Result<i32, GitError | FlagError | ProcessError>> {
+  let given = flags().parse(args)?
+  let config = setup.config().await?
+  let folder = match given.rest().first() { Option::Some(folder) => folder, Option::None => "." }
+  let name = if given.get("object-format") != "" {
+    given.get("object-format")
+  } else {
+    match os::env("GIT_DEFAULT_HASH") {
+      Option::Some(name) => name,
+      Option::None => match config.get("init.defaultobjectformat") {
+        Option::Some(name) => name,
+        Option::None => "sha1",
+      },
+    }
+  }
+  let hash = match Hash::named(name) {
+    Option::Some(hash) => hash,
+    Option::None => Result::Err(GitError::Invalid { why: "unknown hash algorithm '${name}'" })?,
+  }
+  let branch = if given.get("initial-branch") != "" {
+    given.get("initial-branch")
+  } else {
+    match config.get("init.defaultbranch") { Option::Some(name) => name, Option::None => "master" }
+  }
+  let is_set = f(name: string) = match os::env(name) {
+    Option::Some(value) => value != "",
+    Option::None => false,
+  }
+  if is_set("GIT_TEMPLATE_DIR") || config.get("init.templatedir") is Option::Some {
+    Result::Err(GitError::Unsupported { what: "`init` with a template" })?
+  }
+  let refs = match os::env("GIT_DEFAULT_REF_FORMAT") {
+    Option::Some(name) => name,
+    Option::None => match config.get("init.defaultrefformat") {
+      Option::Some(name) => name,
+      Option::None => "files",
+    },
+  }
+  if refs != "files" { Result::Err(GitError::Unsupported { what: "keeping refs as `${refs}`" })? }
+  if setup.repository != "" {
+    Result::Err(GitError::Unsupported { what: "`init` with `GIT_DIR`" })?
+  }
+  let is_new = repository::create(folder, hash, branch, given.on("bare")).await?
+  let top = match os::absolute(folder) { Result::Ok(top) => top, Result::Err(_) => folder }
+  let place = if given.on("bare") { top + "/" } else { path::join(top, ".git") + "/" }
+  if !is_new {
+    let own = repository::at(place, Option::None, config).await?.hash
+    if own != hash && given.get("object-format") != "" {
+      Result::Err(GitError::Invalid {
+        why: "attempt to reinitialize repository with different hash",
+      })?
+    }
+  }
+  if !given.on("quiet") {
+    let what = if is_new { "Initialized empty" } else { "Reinitialized existing" }
+    out::NOTHING.line("${what} Git repository in ${place}")?.flush()?
+  }
+  0
+}

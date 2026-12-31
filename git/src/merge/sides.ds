@@ -1,0 +1,246 @@
+// Going through three trees at once: what both sides of a merge were made from, and the two sides. What's the same on
+// all three isn't looked into, nor is what only one side changed, if nothing that was moved could be there.
+use root::src::error::{ GitError }
+use root::src::merge::hashed
+use root::src::merge::renames
+use root::src::merge::renames::{ Given, Matters, Need }
+use root::src::object
+use root::src::object::{ Kind, TreeEntry }
+use root::src::oid::{ Oid }
+use root::src::rename::{ Side }
+use root::src::store::{ Store }
+use root::src::tree
+
+// Each of the three has a bit, so that a number says which of them have something.
+pub let BASE = 1i32
+pub let OURS = 2i32
+pub let THEIRS = 4i32
+pub let ALL = 7i32
+
+// A file or folder as one of them has it. `mode` is 0 if there's none.
+pub struct Version { mode: i32, id: Oid }
+
+// What's known of a path.
+pub struct Item {
+  sides: [Version], // of the base, ours and theirs
+  names: [bytes], // the paths that each of those had it at
+  files: i32, // which of them have a file there
+  folders: i32, // and which a folder
+  same: i32, // which of them have the same, if it's more than one
+  apart: boolean = false, // whether something about where it is has to be decided by someone
+  is_done: boolean = false, // whether `result` is what's to be there
+  result: Version,
+}
+
+impl Item {
+  // Whether it's a file and a folder at once.
+  f clashes(self): boolean = self.files != 0 && self.folders != 0
+}
+
+struct Met {
+  path: bytes,
+  item: Item,
+  need: i32, // see `into`
+  later: i32 = 0, // the side that may have moved something here, if that's all there's to look for
+}
+
+pub struct Gathered { paths: Map<bytes, Item>, ours: Given, theirs: Given }
+
+pub f gather(store: Store, trees: [Oid]): Task<Result<Gathered, GitError>> {
+  let nothing: Map<bytes, Matters> = [:]
+  let nowhere: Map<bytes, Need> = [:]
+  let given = Given { gone: [], new: [], matters: nothing, folders: nowhere }
+  let first = into(store, trees, b"", 0, [true, true]).await?
+  let paths: Map<bytes, Item> = [:]
+  let start = noted(Gathered { paths, ours: given, theirs: given }, first)
+  // If nothing that this side has could be what's been moved, all that only it changed can be taken as it is.
+  let later = f(s: Gathered, side: i32): Task<Result<Gathered, GitError>> {
+    let own = if side == 1 { s.ours } else { s.theirs }
+    let is_plain = own.matters.length() == 0
+    let none: Map<bytes, Met> = [:]
+    let waiting = for one in first where one.later == side |none| |all| all.set(one.path, one)
+    let names = for one in first where one.later == side { one.path }
+    for name in hashed::in_order(names) |s| |s| match waiting.get(name) {
+      Option::None => s,
+      Option::Some(one) => if is_plain {
+        let item = Item { ...one.item, is_done: true, result: one.item.sides[side] }
+        Gathered { ...s, paths: s.paths.set(one.path, item) }
+      } else {
+        let inside = within(store, one, [false, false]).await?
+        let item = Item { ...one.item, same: one.item.same & one.item.files }
+        noted(Gathered { ...s, paths: s.paths.set(one.path, item) }, inside)
+      },
+    }
+  }
+  later(later(start, 1).await?, 2).await?
+}
+
+f within(store: Store, met: Met, waits: [boolean]): Task<Result<[Met], GitError>> {
+  let trees = for i in 0..3 {
+    if (met.item.folders >> i) & 1 != 0 { met.item.sides[i].id } else { store.hash.zero() }
+  }
+  into(store, trees, met.path + b"/", met.need, waits).await?
+}
+
+f entries_of(store: Store, id: Oid): Task<Result<[TreeEntry], GitError>> = if id
+  == store.hash.zero()
+  || id == object::id_of(store.hash, Kind::Tree, b"") {
+  []
+} else {
+  let entries = object::read_tree(store.read_kind(id, Kind::Tree).await?, store.hash)?
+  entries.sort_by(f(entry) = entry.name)
+}
+
+// What's in the folder `path`, which is "" or ends in `/`, where `trees` has an id for each of the three, or zero. `need`
+// is 0 unless one side has taken this folder away, or one that it's in. Then it's which side hasn't, until there's a
+// folder on the way that this one added a file to: from there on it's `ALL`, as it matters where the folder went.
+f into(
+  store: Store,
+  trees: [Oid],
+  path: bytes,
+  need: i32,
+  waits: [boolean], // whether what only one side changed is to be left for later
+): Task<Result<[Met], GitError>> {
+  let base = entries_of(store, trees[0]).await?
+  let ours = if trees[1] == trees[0] { base } else { entries_of(store, trees[1]).await? }
+  let theirs = if trees[2] == trees[0] {
+    base
+  } else if trees[2] == trees[1] {
+    ours
+  } else {
+    entries_of(store, trees[2]).await?
+  }
+  let all = [base, ours, theirs]
+  let none = Version { mode: 0, id: store.hash.zero() }
+  let nothing: [{ name: bytes, sides: [Version], files: i32, folders: i32 }] = []
+  let rows =
+    (while s.at[0] < base.length() || s.at[1] < ours.length() || s.at[2] < theirs.length() |{
+      at: [0i32, 0i32, 0i32],
+      rows: nothing,
+    }| |s| {
+      let name = for i in 0..3 where s.at[i] < all[i].length() |Option::None| |first| {
+        let own = all[i][s.at[i]].name
+        match first {
+          Option::Some(name) => if own < name { Option::Some(own) } else { first },
+          Option::None => Option::Some(own),
+        }
+      }
+      let name = match name { Option::Some(name) => name, Option::None => b"" }
+      let has = for i in 0..3 { s.at[i] < all[i].length() && all[i][s.at[i]].name == name }
+      let sides = for i in 0..3 {
+        if has[i] {
+          let entry = all[i][s.at[i]]
+          Version {
+            mode: if entry.is_folder() { object::FOLDER } else { tree::canonical(entry.mode) },
+            id: entry.id,
+          }
+        } else {
+          none
+        }
+      }
+      let of = f(is_folder: boolean): i32 = for i in 0..3 where has[i]
+        && (sides[i].mode == object::FOLDER) == is_folder |0i32| |sum| sum | (1i32 << i)
+      {
+        at: for i in 0..3 { if has[i] { s.at[i] + 1 } else { s.at[i] } },
+        rows: s.rows.push({ name, sides, files: of(false), folders: of(true) }),
+      }
+    }).rows
+  let need = if need != 0 && need != ALL && rows.any(f(row) = row.files == need) {
+    ALL
+  } else {
+    need
+  }
+  let start: [Met] = []
+  for { name, sides, files, folders } in rows |start| |all| {
+    let path = path + name
+    let is_same = f(i: i32, j: i32): boolean = sides[i].mode != 0 && sides[i] == sides[j]
+    let same =
+      if is_same(0, 1) && is_same(0, 2) { ALL }
+      else if is_same(0, 1) { BASE | OURS }
+      else if is_same(0, 2) { BASE | THEIRS }
+      else if is_same(1, 2) { OURS | THEIRS }
+      else { 0i32 }
+    let item = Item { sides, names: [path, path, path], files, folders, same, result: none }
+    if same == ALL || files == ALL && same != 0 {
+      // Nothing was changed, or only on one side, or the same was on both.
+      let result = if same == (BASE | OURS) { sides[2] } else { sides[1] }
+      all.push(Met { path, item: Item { ...item, is_done: true, result }, need })
+    } else {
+      let need = if need != ALL && (folders == (BASE | OURS) || folders == (BASE | THEIRS)) {
+        folders - BASE
+      } else {
+        need
+      }
+      let met = Met { path, item, need }
+      if folders == 0 {
+        all.push(met)
+      } else {
+        // The side that isn't the same is the one that may have moved something here.
+        let is_new = files == 0 && (folders == OURS || folders == THEIRS)
+        let side =
+          if is_new { folders / 2 }
+          else if same == (BASE | OURS) { 2 }
+          else if same == (BASE | THEIRS) { 1 }
+          else { 0 }
+        if need != ALL && side != 0 && waits[side - 1] {
+          let same = if is_new { ALL - folders } else { same }
+          all.push(Met { ...met, item: Item { ...item, same }, later: side })
+        } else {
+          let whole = Met { ...met, item: Item { ...item, same: same & files } }
+          all.push(whole) + within(store, met, waits).await?
+        }
+      }
+    }
+  }
+}
+
+// `s` with those that were met, and what they say of what may have been moved.
+f noted(s: Gathered, all: [Met]): Gathered = for met in all |s| |s| {
+  let { path, item, need } = met
+  let whole = Gathered { ...s, paths: s.paths.set(path, item) }
+  if item.is_done {
+    whole
+  } else {
+    let { files, folders } = item
+    let is_away = f(side: i32): boolean = folders & BASE != 0 && folders & (1i32 << side) == 0
+    let has_file = f(side: i32): boolean = files & (1i32 << side) != 0
+    let folder = renames::folder_of(path)
+    // (While a folder is waiting for later, what's the same there isn't only about its files.)
+    let is_changed = item.same & files == 0
+    let on = f(given: Given, side: i32): Given {
+      let given = if is_away(side) {
+        Given {
+          ...given,
+          folders: given.folders.set(path, if need == ALL { Need::Outer } else { Need::None }),
+        }
+      } else {
+        given
+      }
+      let given = if need == ALL && files == 1i32 << (3 - side) {
+        Given { ...given, folders: given.folders.set(folder, Need::Own) }
+      } else {
+        given
+      }
+      if files == ALL {
+        given
+      } else if files & BASE != 0 && !has_file(side) {
+        let given = Given { ...given, gone: given.gone.push(side_of(path, item, 0)) }
+        if is_changed {
+          Given { ...given, matters: given.matters.set(path, Matters::Content) }
+        } else if need == ALL {
+          Given { ...given, matters: given.matters.set(path, Matters::Folder) }
+        } else {
+          given
+        }
+      } else if files & BASE == 0 && has_file(side) {
+        Given { ...given, new: given.new.push(side_of(path, item, side)) }
+      } else {
+        given
+      }
+    }
+    Gathered { ...whole, ours: on(whole.ours, 1), theirs: on(whole.theirs, 2) }
+  }
+}
+
+f side_of(path: bytes, item: Item, side: i32): Side =
+  Side { path, mode: item.sides[side].mode, id: item.sides[side].id }

@@ -1,0 +1,119 @@
+use file
+use flags::{ FlagError, Flags }
+use git::commit
+use git::commit::{ New }
+use git::error::{ GitError, io }
+use git::oid::{ Oid }
+use git::person
+use git::person::{ Role }
+use git::repository::{ Repo }
+use git::revision
+use os
+use root::src::args::{ Usage }
+use root::src::setup::{ Setup }
+
+// What's before the name of a file, among the messages. (No argument can have one.)
+let FROM = "\0"
+
+pub f flags(): Flags =
+  Flags::new("dgit commit-tree", "Makes a commit of a tree, and gives its id. No branch changes.")
+    .many("parent", "p", "The commit before it: more than one for a merge")
+    .many("message", "m", "A paragraph of its message. Without one, that's read from stdin")
+    .many("file", "F", "A file to read it from, or `-` for stdin")
+    .positional("tree", "What's in it")
+
+pub f run(
+  setup: Setup,
+  args: [string],
+): Task<Result<i32, GitError | FlagError | ProcessError | Usage>> {
+  let given = flags().parse(in_order(args))?
+  let repo = setup.open().await?
+  let named = given.rest()
+  if named.length() == 0 { Result::Err(Usage { why: "it takes a tree" })? }
+  if named.length() > 1 {
+    Result::Err(GitError::Invalid { why: "must give exactly one tree" })?
+  }
+  let tree = id_of(repo, named[0]).await?
+  let none: [Oid] = []
+  let named = for text in given.all("parent") { id_of(repo, text).await? }
+  let parents = for parent in named |none| |all| if all.contains(parent) {
+    os::eprint("error: duplicate parent ${parent} ignored")
+    all
+  } else {
+    all.push(parent)
+  }
+  let parts = given.all("message")
+  let message = if parts.length() == 0 {
+    os::stdin().read_to_end().await?
+  } else {
+    for part in parts |b""| |all| {
+      let start = if all.length() > 0 { all + b"\n" } else { all }
+      if part.starts_with(FROM) {
+        start + read(part.slice(1)).await?
+      } else {
+        let text = part.to_bytes()
+        start + text + (if text.length() == 0 || text.ends_with(b"\n") { b"" } else { b"\n" })
+      }
+    }
+  }
+  let id = commit::write(repo.store, New {
+    tree,
+    parents,
+    author: person::find(repo.config, Role::Author)?,
+    committer: person::find(repo.config, Role::Committer)?,
+    message,
+    encoding: commit::encoding_of(repo.config),
+  }).await?
+  print(id.hex())
+  0
+}
+
+f id_of(repo: Repo, text: string): Task<Result<Oid, GitError>> =
+  match revision::find(repo, text).await? {
+    Option::Some(id) => id,
+    Option::None => Result::Err(GitError::Invalid { why: "not a valid object name ${text}" })?,
+  }
+
+// With each `-F` among the messages, as they go in the order they're given.
+f in_order(args: [string]): [string] {
+  let none: [string] = []
+  (for arg in args |{ all: none, before: "" }| |s| match s.before {
+    "-F" => { all: s.all + ["-m", FROM + arg], before: "" },
+    "-m" | "-p" | "--message" | "--parent" | "--" => {
+      all: s.all.push(arg),
+      before: if s.before == "--" { "--" } else { "" },
+    },
+    _ => if arg == "-F" || arg == "--file" {
+      { ...s, before: "-F" }
+    } else if arg.starts_with("--file=") {
+      { ...s, all: s.all + ["-m", FROM + arg.slice(7)] }
+    } else if arg.starts_with("-F") {
+      { ...s, all: s.all + ["-m", FROM + arg.slice(2)] }
+    } else {
+      { all: s.all.push(arg), before: arg }
+    },
+  }).all
+    + (if args.length() > 0 && ["-F", "--file"].contains(args[args.length() - 1]) {
+      ["-F"]
+    } else {
+      []
+    })
+}
+
+f read(path: string): Task<Result<bytes, GitError | ProcessError>> = if path == "-" {
+  os::stdin().read_to_end().await?
+} else {
+  match file::read_bytes(path).await {
+    Result::Ok(data) => data,
+    Result::Err(error) => Result::Err(GitError::Invalid {
+      why: "could not open '${path}' for reading: ${error.message()}",
+    })?,
+  }
+}
+
+test "keeps messages in the order they're given" {
+  let order = f(args: string) = in_order(args.split(" ")).join(" ")
+  assert(order("-F a -m b -Fc t --file=d") == "-m \0a -m b -m \0c t -m \0d")
+  assert(order("-m -F -p -Fx t -F") == "-m -F -p -Fx t -F")
+  assert(order("-m a -- -F b") == "-m a -- -F b")
+}

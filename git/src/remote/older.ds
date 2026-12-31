@@ -1,0 +1,200 @@
+// Asking for commits in version 0 of git's protocol, or 1, which is nearly the same. Plenty of servers know version 2, but
+// aren't told that it's wanted: over SSH, only if they're set to take `GIT_PROTOCOL`.
+//
+// We say what we want, and then which commits we have, some at a time. The server says after each lot which of those it
+// has too, until it's ready. Then it sends the pack.
+use file::{ File }
+use root::src::error::{ GitError, fail }
+use root::src::oid::{ Hash, Oid }
+use root::src::remote::advert::{ checked }
+use root::src::remote::haves
+use root::src::remote::haves::{ Haves }
+use root::src::remote::http
+use root::src::remote::incoming
+use root::src::remote::incoming::{ Got, Need, News }
+use root::src::remote::link::{ Link }
+use root::src::remote::pkt
+use root::src::remote::pkt::{ Answer }
+
+// How many commits a server is told of at first, at most, and after how many that it hasn't to give up. (One that remembers
+// starts to answer before it's read them all, and that has to fit in what a pipe holds.)
+let FIRST = 16
+let MOST_AT_ONCE = 16384
+let MOST_REMEMBERED = 256
+let MOST_IN_VAIN = 256
+
+// What the server has to be able to do.
+let NEEDED = ["multi_ack_detailed", "side-band-64k"]
+
+// Has the server send what we need and don't have, and writes the pack to `to`.
+pub f fetch(
+  link: Link,
+  need: Need,
+  haves: Haves,
+  to: File,
+  tell: Option<f(News)>,
+): Task<Result<Got, GitError>> {
+  let wants = wanting(link, need, tell is Option::Some)?
+  let answers_depth = need.depth.length() > 0
+  let shallow = if link.remembers() {
+    let answer = link.ask(wants).await?
+    if answers_depth {
+      with_shallow(answer, need.shallow, link.hash).await?.shallow
+    } else {
+      need.shallow
+    }
+  } else {
+    need.shallow
+  }
+  let most = if link.remembers() { MOST_REMEMBERED } else { MOST_AT_ONCE }
+  let again = if link.remembers() { b"" } else { wants }
+  let start = { haves, common: b"", count: FIRST, in_vain: 0i32, is_ready: false }
+  let told = while !s.is_ready |start| |s| {
+    let next = haves::some(s.haves, s.count).await?
+    let gives_up = next.ids.length() == 0 || s.common.length() > 0 && s.in_vain >= MOST_IN_VAIN
+    if gives_up {
+      { ...s, is_ready: true }
+    } else {
+      let more = for id in next.ids |b""| |out| out + pkt::line("have ${id}")
+      let before = if link.remembers() { b"" } else { s.common }
+      let round = with let answer = link.ask(again + before + more + pkt::FLUSH).await? {
+        let rest = if !link.remembers() && answers_depth {
+          with_shallow(answer, need.shallow, link.hash).await?.rest
+        } else {
+          answer
+        }
+        acknowledged(rest, link.hash).await?
+      }
+      let start = { haves: next.haves, common: s.common }
+      let told = for id in round.shared where !next.haves.common.has(id) |start| |s| {
+        haves: haves::shared_with(s.haves, id),
+        common: s.common + pkt::line("have ${id}"),
+      }
+      {
+        haves: told.haves,
+        common: told.common,
+        count: if s.count * 2 < most { s.count * 2 } else { most },
+        in_vain: if round.shared.length() > 0 { 0 } else { s.in_vain + next.ids.length() },
+        is_ready: round.is_ready,
+      }
+    }
+  }
+  let before = if link.remembers() { b"" } else { told.common }
+  with let answer = link.ask(again + before + pkt::line("done")).await? {
+    let begun = if !link.remembers() && answers_depth {
+      with_shallow(answer, need.shallow, link.hash).await?
+    } else {
+      { shallow, rest: answer }
+    }
+    let rest = after_last(begun.rest, told.common.length() > 0).await?
+    let size = incoming::with_pack(rest, to, tell).await?
+    // Where the server's own history stops, ours does too, unless we have more of it.
+    let all = for id in link.shallow |begun.shallow| |all|
+      if haves.source.store.has(id).await? { all } else { all.set(id, true) }
+    Got { shallow: all, is_empty: size == 0i64 }
+  }
+}
+
+f wanting(link: Link, need: Need, is_shown: boolean): Result<bytes, GitError> {
+  match NEEDED.find(f(one) = !link.can(one)) {
+    Option::Some(one) =>
+      fail(GitError::Unsupported { what: "a server without `${one}` (${link.address})" })?,
+    Option::None => true,
+  }
+  let (relative, depth) = (
+    need.depth.contains("deepen-relative"),
+    for one in need.depth where one != "deepen-relative" { one },
+  )
+  if (depth.length() > 0 || need.shallow.length() > 0) && !link.can("shallow") {
+    fail(GitError::Invalid { why: "Server does not support shallow clients" })?
+  }
+  let own =
+    (for name in ["deepen-since", "deepen-not"] where depth.any(
+      f(one) = one.starts_with(name + " "),
+    ) { name })
+      + (if relative { ["deepen-relative"] } else { [] })
+  match own.find(f(name) = !link.can(name)) {
+    Option::Some(name) => fail(GitError::Invalid {
+      why: "Server does not support --${name.replace("deepen", "shallow")}",
+    })?,
+    Option::None => true,
+  }
+  let hopes =
+    ["thin-pack", "ofs-delta"]
+      + (if is_shown { [] } else { ["no-progress"] })
+      + (if need.tags { ["include-tag"] } else { [] })
+  let all =
+    NEEDED
+      + (for one in hopes where link.can(one) { one })
+      + own
+      + (if link.can("object-format") { ["object-format=${link.hash.name()}"] } else { [] })
+      + (if link.can("agent") { ["agent=${http::AGENT}"] } else { [] })
+  let first = "want ${need.ids[0]} ${all.join(" ")}"
+  let lines =
+    [first]
+      + (for id in need.ids.slice(1) { "want ${id}" })
+      + (for { key } in need.shallow { "shallow ${key}" })
+      + depth
+  (for line in lines |b""| |out| out + pkt::line(line)) + pkt::FLUSH
+}
+
+f with_shallow(
+  answer: Answer,
+  shallow: Map<Oid, boolean>,
+  hash: Hash,
+): Task<Result<{ shallow: Map<Oid, boolean>, rest: Answer }, GitError>> {
+  let read = while !s.is_over |{ shallow, rest: answer, is_over: false }| |s| {
+    let (line, rest) = s.rest.text().await?
+    match line {
+      Option::Some(line) => match incoming::told(s.shallow, checked(line)?, hash) {
+        Option::Some(shallow) => { ...s, rest, shallow },
+        Option::None => Result::Err(pkt::broken(answer, "`${line}` isn't about a commit"))?,
+      },
+      Option::None => { ...s, rest, is_over: true },
+    }
+  }
+  { shallow: read.shallow, rest: read.rest }
+}
+
+// Which of the commits we told it of the server has. `NAK` ends each of its answers.
+f acknowledged(
+  answer: Answer,
+  hash: Hash,
+): Task<Result<{ shared: [Oid], is_ready: boolean }, GitError>> {
+  let shared: [Oid] = []
+  let start = { shared, is_ready: false, rest: answer, is_over: false }
+  let read = while !s.is_over |start| |s| {
+    let (line, rest) = s.rest.text().await?
+    let words = match line { Option::Some(line) => checked(line)?.split(" "), Option::None => [] }
+    if words == ["NAK"] {
+      { ...s, is_over: true }
+    } else {
+      match if words.length() > 1 && words[0] == "ACK" {
+        Oid::parse(words[1], hash)
+      } else {
+        Option::None
+      } {
+        Option::Some(id) => {
+          ...s,
+          rest,
+          shared: s.shared.push(id),
+          is_ready: s.is_ready || words.slice(2) == ["ready"],
+        },
+        Option::None => Result::Err(pkt::broken(answer, "it doesn't say what it has"))?,
+      }
+    }
+  }
+  { shared: read.shared, is_ready: read.is_ready }
+}
+
+// What comes after the last of those: the one that nothing's said after, or `NAK` if it has none of our commits.
+f after_last(answer: Answer, has_some: boolean): Task<Result<Answer, GitError>> {
+  let read = while !s.is_over |{ rest: answer, is_over: false }| |s| {
+    let (line, rest) = s.rest.text().await?
+    let words = match line { Option::Some(line) => checked(line)?.split(" "), Option::None => [] }
+    let is_known = words == ["NAK"] || words.length() > 1 && words[0] == "ACK"
+    if !is_known { Result::Err(pkt::broken(answer, "it doesn't say what it has"))? }
+    { rest, is_over: if words == ["NAK"] { !has_some } else { words.length() == 2 } }
+  }
+  read.rest
+}

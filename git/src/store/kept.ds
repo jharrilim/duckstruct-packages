@@ -1,0 +1,75 @@
+// A file that's read here and there.
+use file
+use file::{ File }
+use root::src::error::{ GitError, io }
+use thread::{ shared, Shared }
+
+// With `keeps`, `all` of it is there to be looked at, and the system reads what is. It mustn't change then, which files that are
+// only ever replaced don't. One that's too large for that stays open from the first time it's read until the program
+// ends. Otherwise it's opened each time, so that there's nothing to close.
+pub struct Kept { path: string, keeps: boolean, open: Shared<[File]>, all: Option<bytes> }
+
+let NONE: [File] = []
+
+// The most there can be of some bytes.
+let MOST = 2147483000i64
+
+// `size` is how long the file is.
+pub f kept(path: string, keeps: boolean, size: i64): Task<Kept> {
+  let nothing: Option<bytes> = Option::None
+  // (What's wrong with it is said once it's read.)
+  let all = if !keeps || size > MOST {
+    nothing
+  } else {
+    match file::map(path).await {
+      Result::Ok(data) => if (data.length() as i64) == size { Option::Some(data) } else { nothing },
+      Result::Err(_) => nothing,
+    }
+  }
+  Kept { path, keeps, open: shared(NONE), all }
+}
+
+impl Kept {
+  // The `count` bytes from `at` on, or fewer at its end.
+  f read_at(self, at: i64, count: i64): Task<Result<bytes, GitError>> = match self.all {
+    Option::Some(data) => {
+      let size = data.length() as i64
+      let from = if at < size { at } else { size }
+      data.slice(from as i32, (if count < size - from { from + count } else { size }) as i32)
+    },
+    Option::None => if self.keeps {
+      io(self.opened().await?.read_at(at as f64, count as f64).await)?
+    } else {
+      with let from = io(file::open(self.path).await)? {
+        io(from.read_at(at as f64, count as f64).await)?
+      }
+    },
+  }
+
+  f opened(self): Task<Result<File, GitError>> = match self.open.read(f(files) = files.first()) {
+    Option::Some(file) => file,
+    Option::None => {
+      let own = io(file::open(self.path).await)?
+      // (Another thread may have been first.)
+      self.open.change(f(files) = if files.length() == 0 {
+        ([own], own)
+      } else {
+        (files, files[0])
+      })
+    },
+  }
+}
+
+test "reads parts of a file" {
+  with let made = file::temp_folder().await? {
+    let path = made.path + "/a"
+    file::write(path, "0123456789").await?
+    for (keeps, size) in [(false, 10i64), (true, 10i64), (true, 9i64)] {
+      let one = kept(path, keeps, size).await
+      assert(one.all is Option::Some == (keeps && size == 10i64))
+      assert(one.read_at(2i64, 3i64).await? == b"234" && one.read_at(8i64, 5i64).await? == b"89")
+      assert(one.read_at(20i64, 5i64).await? == b"")
+    }
+    assert(kept(path + "b", true, 1i64).await.read_at(0i64, 1i64).await is Result::Err)
+  }
+}

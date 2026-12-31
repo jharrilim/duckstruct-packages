@@ -1,0 +1,106 @@
+// `.mailmap`: the names and addresses people are to be shown with, in place of those their commits
+// have. Each line is `New Name <new@address> Old Name <old@address>`, with some of those left out.
+use object::{ Person }
+use text
+
+// By the old address, and by that and the old name.
+pub struct Mailmap { people: Map<bytes, Change> }
+
+struct Change { name: bytes, email: bytes }
+
+pub let NONE = Mailmap { people: [:] }
+
+pub f parse(data: bytes): Mailmap {
+  let people = for line in text::lines(data) |NONE.people| |people| {
+    let (name, email, rest) = one_in(line)
+    let (old_name, old_email, _) = one_in(rest)
+    if line.starts_with(b"#") || email.length() == 0 { people }
+    // With only one address, it's the old one, and only the name is new.
+    else if old_email.length() == 0 { with(people, key(email, b""), Change { name, email: b"" }) }
+    else { with(people, key(old_email, old_name), Change { name, email }) }
+  }
+  Mailmap { people }
+}
+
+// The name and address that `line` starts with, and what's after them.
+f one_in(line: bytes): (bytes, bytes, bytes) {
+  let open = text::find(line, 60u8, 0)
+  let close = if open < 0 { -1 } else { text::find(line, 62u8, open) }
+  if close < 0 {
+    (b"", b"", b"")
+  } else {
+    (
+      text::trimmed(line.slice(0, open)),
+      text::trimmed(line.slice(open + 1, close)),
+      line.slice(close + 1),
+    )
+  }
+}
+
+f with(
+  people: Map<bytes, Change>,
+  key: bytes,
+  change: Change,
+): Map<bytes, Change> = match people.get(key) {
+  Option::Some(old) => people.set(key, Change {
+    name: if change.name.length() == 0 { old.name } else { change.name },
+    email: if change.email.length() == 0 { old.email } else { change.email },
+  }),
+  Option::None => people.set(key, change),
+}
+
+// Upper and lower case are the same in both.
+f key(email: bytes, name: bytes): bytes = lowered(email) + b"\n" + lowered(name)
+
+f lowered(data: bytes): bytes = (for byte in data.to_array() {
+  if byte >= 65u8 && byte <= 90u8 { byte + 32u8 } else { byte }
+}).to_bytes()
+
+impl Mailmap {
+  // `person` as they're to be shown.
+  f of(self, person: Person): Person {
+    let found = match self.people.get(key(person.email, person.name)) {
+      Option::Some(change) => Option::Some(change),
+      Option::None => self.people.get(key(person.email, b"")),
+    }
+    match found {
+      Option::Some(change) => Person {
+        ...person,
+        name: if change.name.length() == 0 { person.name } else { change.name },
+        email: if change.email.length() == 0 { person.email } else { change.email },
+      },
+      Option::None => person,
+    }
+  }
+}
+
+use file
+use fixture
+use object
+use oid::{ Hash }
+
+test "shows people as git does" {
+  with let made = fixture::empty(Hash::Sha1).await? {
+    let map =
+      "# people\nProper Duck <duck@example.com>\n<new@example.com> <OLD@example.com>\n"
+        + "Big Goose <goose@example.com> Little Goose <duck@example.com>\nSwan <swan@example.com> <cygnet@example.com> # x\n"
+        + "  Heron   <heron@example.com>   grey one  <bird@example.com>\nnothing here\nCoot <coot@example.com>\nMoorhen <Coot@example.com>\n"
+    file::write(made.path + "/.mailmap", map).await?
+    let read = parse(map.to_bytes())
+    for one in [
+      "A Duck <duck@example.com>",
+      "a <DUCK@EXAMPLE.COM>",
+      "little goose <duck@example.com>",
+      "X <old@example.com>",
+      "Y <cygnet@example.com>",
+      "Grey One <bird@example.com>",
+      "Bird <bird@example.com>",
+      "Z <coot@example.com>",
+      "Nobody <nobody@example.com>",
+    ] {
+      let person = read.of(object::read_person((one + " 1 +0000").to_bytes()))
+      let ours = person.name + b" <" + person.email + b">\n"
+      assert(ours == made.git(["check-mailmap", one]).await?.to_bytes(), one)
+    }
+  }
+}
