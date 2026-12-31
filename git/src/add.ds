@@ -134,8 +134,7 @@ pub f only(
     let gone = for entry in old where is_meant(entry) && index.stages(entry.path).length() == 0 {
       entry
     }
-    let infos =
-      file::infos(for entry in gone { worktree::place(top, entry.path) }, follow_links=false).await
+    let infos = fs::infos(for entry in gone { worktree::place(top, entry.path) }).await
     let nothing: Map<bytes, [Entry]> = [:]
     let back = for (entry, info) in gone.zip(infos) |nothing| |all| match info {
       Result::Ok(info) => if info.kind is FileKind::Folder && entry.mode != object::SUBMODULE {

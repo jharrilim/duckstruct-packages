@@ -10,6 +10,13 @@ pub f find(data: bytes, byte: u8, at: i32): i32 {
   if end < length { end } else { -1 }
 }
 
+// The number at `at`, with its highest byte first. It's quicker than `read_u32_be`, which matters where there are many.
+pub f u32_at(data: bytes, at: i32): u32 =
+  (data[at] as u32) << 24
+    | (data[at + 1] as u32) << 16
+    | (data[at + 2] as u32) << 8
+    | (data[at + 3] as u32)
+
 // Where the line from `at` ends: at its newline, or the end of `data`.
 pub f line_end(data: bytes, at: i32): i32 {
   let end = find(data, NEWLINE, at)
@@ -56,14 +63,19 @@ pub f decimal(data: bytes): Option<i64> = number_in(data, 10i64)
 
 // A path as git prints it: in quotes, with what isn't plain ASCII escaped, if any of it needs that. With
 // `whole`, only ASCII can need it (as `core.quotePath` set to `false` is for).
-pub f quoted(path: bytes, whole: boolean = false): bytes = if path
-  .to_array()
-  .all(f(byte) = is_plain(byte) || whole && byte >= 128u8) {
+pub f quoted(path: bytes, whole: boolean = false): bytes = if are_plain(path)
+  || whole && path.to_array().all(f(byte) = is_plain(byte) || byte >= 128u8) {
   path
 } else {
   let inside = for byte in path |b""| |out|
     out + (if whole && byte >= 128u8 { [byte].to_bytes() } else { escaped(byte) })
   b"\"" + inside + b"\""
+}
+
+// Whether all of `path` is plain, as nearly every one is.
+pub f are_plain(path: bytes): boolean {
+  let length = path.length()
+  (while i < length && is_plain(path[i]) |0i32| |i| i + 1) == length
 }
 
 f is_plain(byte: u8): boolean = byte >= 32u8 && byte < 127u8 && byte != 34u8 && byte != 92u8

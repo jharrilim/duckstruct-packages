@@ -86,7 +86,7 @@ pub f find(repo: Repo, top: string, head: Option<Oid>, look: Look): Task<Result<
       folded: look.untracked is Untracked::Folders,
       ignored: look.ignored,
     }
-    untracked::find(repo, top, index, own).await?
+    untracked::find(repo, top, index, own, files=worktree::files_of(index.entries, current)).await?
   }
   Status {
     rows: joined(staged, changed),

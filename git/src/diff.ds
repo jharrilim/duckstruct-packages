@@ -3,6 +3,7 @@ use attributes
 use attributes::{ Attributes }
 use error::{ GitError, io }
 use file
+use fs
 use index
 use index::{ Entry, Index }
 use object
@@ -76,6 +77,9 @@ pub f trees(
   within(store, old, new, b"", paths).await?
 }
 
+// What's different in a folder: a file, or what's in one within it.
+enum Found { File { pair: Pair }, Inside { old: Option<Oid>, new: Option<Oid>, path: bytes } }
+
 f within(
   store: Store,
   old: Option<Oid>,
@@ -83,70 +87,87 @@ f within(
   path: bytes,
   paths: Pathspec,
 ): Task<Result<[Pair], GitError>> {
-  let ours = entries_of(store, old).await?
-  let theirs = entries_of(store, new).await?
-  let nothing: [Pair] = []
+  let read = fs::each([old, new], f(id: Option<Oid>) = entries_of(store, id)).await?
+  let (ours, theirs) = (read[0], read[1])
   let zero = store.hash.zero()
-  let only = f(entry: TreeEntry, is_new: boolean): Task<Result<[Pair], GitError>> {
+  let only = f(entry: TreeEntry, is_new: boolean): [Found] {
     let whole = path + entry.name
     if entry.is_folder() {
+      let id = Option::Some(entry.id)
       if !paths.may_have(whole) {
-        nothing
+        []
       } else if is_new {
-        within(store, Option::None, Option::Some(entry.id), whole + b"/", paths).await?
+        [Found::Inside { old: Option::None, new: id, path: whole + b"/" }]
       } else {
-        within(store, Option::Some(entry.id), Option::None, whole + b"/", paths).await?
+        [Found::Inside { old: id, new: Option::None, path: whole + b"/" }]
       }
     } else if !status::matches(paths, whole, entry.mode) {
-      nothing
+      []
     } else {
       let own = File { path: whole, mode: tree::canonical(entry.mode), id: entry.id }
-      [if is_new { pair_of(none(zero, whole), own) } else { pair_of(own, none(zero, whole)) }]
+      let none = none(zero, whole)
+      [Found::File { pair: if is_new { pair_of(none, own) } else { pair_of(own, none) } }]
     }
   }
-  (while s.i < ours.length() || s.j < theirs.length() |{ i: 0i32, j: 0i32, all: nothing }| |s| {
+  let both = f(one: TreeEntry, other: TreeEntry): [Found] {
+    let whole = path + one.name
+    if one.id == other.id && one.mode == other.mode {
+      []
+    } else if one.is_folder() {
+      if paths.may_have(whole) {
+        let (old, new) = (Option::Some(one.id), Option::Some(other.id))
+        [Found::Inside { old, new, path: whole + b"/" }]
+      } else {
+        []
+      }
+    } else {
+      let from = File { path: whole, mode: tree::canonical(one.mode), id: one.id }
+      let to = File { path: whole, mode: tree::canonical(other.mode), id: other.id }
+      if from == to || !status::matches(paths, whole, one.mode) {
+        []
+      } else {
+        [Found::File { pair: pair_of(from, to) }]
+      }
+    }
+  }
+  let nothing: [Found] = []
+  let all = (while s.i < ours.length() || s.j < theirs.length() |{
+    i: 0i32,
+    j: 0i32,
+    all: nothing,
+  }| |s| {
     let first =
       if s.i >= ours.length() { 1i32 }
       else if s.j >= theirs.length() { -1i32 }
       else { order(ours[s.i], theirs[s.j]) }
-    if first < 0 {
-      { ...s, i: s.i + 1, all: s.all + only(ours[s.i], false).await? }
-    } else if first > 0 {
-      { ...s, j: s.j + 1, all: s.all + only(theirs[s.j], true).await? }
-    } else {
-      let (one, other) = (ours[s.i], theirs[s.j])
-      let whole = path + one.name
-      let next = { ...s, i: s.i + 1, j: s.j + 1 }
-      if one.id == other.id && one.mode == other.mode {
-        next
-      } else if one.is_folder() {
-        if paths.may_have(whole) {
-          let inside =
-            within(store, Option::Some(one.id), Option::Some(other.id), whole + b"/", paths).await?
-          { ...next, all: s.all + inside }
-        } else {
-          next
-        }
+    {
+      i: if first <= 0 { s.i + 1 } else { s.i },
+      j: if first >= 0 { s.j + 1 } else { s.j },
+      all: s.all + (if first < 0 {
+        only(ours[s.i], false)
+      } else if first > 0 {
+        only(theirs[s.j], true)
       } else {
-        let from = File { path: whole, mode: tree::canonical(one.mode), id: one.id }
-        let to = File { path: whole, mode: tree::canonical(other.mode), id: other.id }
-        if from == to || !status::matches(paths, whole, one.mode) {
-          next
-        } else {
-          { ...next, all: s.all.push(pair_of(from, to)) }
-        }
-      }
+        both(ours[s.i], theirs[s.j])
+      }),
     }
   }).all
+  // (What's inside all of them is read at once.)
+  let done = fs::each(all, f(found: Found): Task<Result<[Pair], GitError>> = match found {
+    Found::File { pair } => Result::Ok([pair]),
+    Found::Inside { old, new, path } => within(store, old, new, path, paths).await,
+  }).await?
+  done.flatten()
 }
 
 // For a walk that's only about `paths`.
 pub f narrow(store: Store, paths: Pathspec): Narrow = if paths.is_all() {
   Narrow::All
 } else if paths.items.all(f(item) = item.is_plain()) {
+  let finder = tree::finder(store)
   Narrow::Exact {
     at: f(id: Oid): Task<Result<bytes, GitError>> {
-      let found = for item in paths.items { tree::at(store, id, item.path).await? }
+      let found = for item in paths.items { finder.at(id, item.path).await? }
       // (It's as with no tree at all if there's nothing.)
       if found.all(f(entry) = entry is Option::None) {
         b""
@@ -162,6 +183,100 @@ pub f narrow(store: Store, paths: Pathspec): Narrow = if paths.is_all() {
   Narrow::Loose {
     same: f(old: Option<Oid>, new: Oid): Task<Result<boolean, GitError>> =
       trees(store, old, Option::Some(new), paths).await?.length() == 0,
+  }
+}
+
+// For a merge: from each of the trees `olds` to `new`, but only what isn't the same as in any of them. It's `None` if
+// something is new or gone next to one of them, as that may have been moved from where the others are the same.
+//
+// (It's quick, as most folders are the same as in one of them.)
+pub f trees_of_merge(
+  store: Store,
+  olds: [Oid],
+  new: Oid,
+  paths: Pathspec = pathspec::ALL,
+): Task<Result<Option<[[Pair]]>, GitError>> {
+  match (if olds.contains(new) {
+    Option::Some([])
+  } else {
+    changed_from_all(store, olds, new, b"", paths).await?
+  }) {
+    Option::Some(all) => Option::Some(for i in 0..olds.length() { for pairs in all { pairs[i] } }),
+    Option::None => Option::None,
+  }
+}
+
+// Something in the new tree, and what's of that name in each of the old ones that has any.
+struct Changed { befores: [TreeEntry], entry: TreeEntry }
+
+// The same for each file, in the folder `path`.
+f changed_from_all(
+  store: Store,
+  olds: [Oid],
+  new: Oid,
+  path: bytes,
+  paths: Pathspec,
+): Task<Result<Option<[[Pair]]>, GitError>> {
+  let read = fs::each(olds.push(new), f(id: Oid) = entries_of(store, Option::Some(id))).await?
+  let nothing: Map<bytes, TreeEntry> = [:]
+  let by_name = for entries in read {
+    for entry in entries |nothing| |all| all.set(entry.name, entry)
+  }
+  let theirs = by_name.slice(0, olds.length())
+  let own = by_name[olds.length()]
+  let matters = f(entry: TreeEntry): boolean {
+    let whole = path + entry.name
+    if entry.is_folder() {
+      paths.may_have(whole)
+    } else {
+      status::matches(paths, whole, entry.mode)
+    }
+  }
+  let is_gone = read[0].any(
+    f(entry) =
+      !own.has(entry.name) && theirs.all(f(their) = their.has(entry.name)) && matters(entry),
+  )
+  let nothing: [Changed] = []
+  // Each that's different from all of them.
+  let changed = for entry in read[olds.length()] where matters(entry) |nothing| |all| {
+    let befores = (for their in theirs {
+      match their.get(entry.name) { Option::Some(before) => [before], Option::None => [] }
+    }).flatten()
+    let mode = tree::canonical(entry.mode)
+    if befores.any(f(one) = one.id == entry.id && tree::canonical(one.mode) == mode) {
+      all
+    } else {
+      all.push(Changed { befores, entry })
+    }
+  }
+  let is_simple = f(one: Changed): boolean =
+    one.befores.length() == olds.length()
+      && one.befores.all(f(before) = before.is_folder() == one.entry.is_folder())
+  if is_gone || !changed.all(is_simple) {
+    Option::None
+  } else {
+    let each = fs::each(changed, f(one: Changed): Task<Result<Option<[[Pair]]>, GitError>> {
+      let { befores, entry } = one
+      let whole = path + entry.name
+      if entry.is_folder() {
+        let ids = for before in befores { before.id }
+        changed_from_all(store, ids, entry.id, whole + b"/", paths).await?
+      } else {
+        let file = f(one: TreeEntry) = File {
+          path: whole,
+          mode: tree::canonical(one.mode),
+          id: one.id,
+        }
+        Option::Some([for before in befores { pair_of(file(before), file(entry)) }])
+      }
+    }).await?
+    if each.any(f(all) = all is Option::None) {
+      Option::None
+    } else {
+      Option::Some(
+        (for all in each { match all { Option::Some(all) => all, Option::None => [] } }).flatten(),
+      )
+    }
   }
 }
 

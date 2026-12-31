@@ -203,6 +203,21 @@ impl Graph {
   }
 }
 
+// The most that there's room for.
+let HIGHEST = 0x3fffffff
+
+impl Graph {
+  // How far the commit at `at` is from the first one, which is at 1. It's 0 if that isn't known: old versions of git left
+  // it out.
+  f distance(self, at: i32): Result<i64, GitError> {
+    let layer = layer_of(self, at)?
+    let width = self.hash.width()
+    let start = layer.links + (at - layer.first) * (width + 16)
+    let distance = (layer.data.read_u32_be(start + width + 8) >> 2) as i64
+    if distance == (HIGHEST as i64) { 0i64 } else { distance }
+  }
+}
+
 f place_in(number: u32): Result<i32, GitError> {
   if number >= NOBODY { damaged("a commit graph", "a parent is past its end")? }
   number as i32
@@ -321,12 +336,10 @@ pub struct Commit { id: Oid, links: Links }
 
 struct Ranks { ranks: [i32], times: [i64] }
 
-// The most that there's room for.
-let HIGHEST = 0x3fffffff
-
 f ranked(all: [Commit], parents: [[i32]]): Ranks {
   let start = Ranks { ranks: for _ in all { 0 }, times: for _ in all { 0i64 } }
-  for at in 0..all.length() |start| |done| {
+  // (Those that come last are mostly before the others.)
+  for at in (0..all.length()).reverse() |start| |done| {
     // Down to those whose parents are all done, and back up.
     let walked = while s.due.length() > 0 |{
       due: if done.ranks[at] == 0 { [at] } else { [] },

@@ -25,7 +25,13 @@ pub struct Refs {
 pub enum Target { Id(Oid), Name(string) }
 
 // A ref that leads to an object. `peeled` is what a tag's object is of, if that's known already.
-pub struct Ref { name: string, id: Oid, peeled: Option<Oid> = Option::None, leads_to: string = "" }
+pub struct Ref {
+  name: string,
+  id: Oid,
+  peeled: Option<Oid> = Option::None,
+  is_plain: boolean = false, // whether it's known to be no tag's
+  leads_to: string = "",
+}
 
 // `packed-refs`, as it was read, and what says whether it's been changed since. If it says that it's `sorted`, one
 // ref is found in it without reading them all.
@@ -71,7 +77,7 @@ impl Refs {
 
   // Every ref whose name starts with `prefix`, by name.
   f list(self, prefix: string = "refs/"): Task<Result<Listed, GitError>> {
-    let packed = packed_of(self).await?
+    let packed = packed_with(self, prefix).await?
     let names = files_in(self, folder_of(prefix), 0).await?
     let start = Listed { refs: [], broken: [] }
     let loose = for name in names where name.starts_with(prefix) |start| |all| match self.resolve(
@@ -89,9 +95,7 @@ impl Refs {
     }
     // One in a file counts, not what it was when it was packed.
     let own = names.to_set()
-    let others = for one in packed.refs where one.name.starts_with(prefix) && !own.has(one.name) {
-      one
-    }
+    let others = for one in packed where one.name.starts_with(prefix) && !own.has(one.name) { one }
     Listed { ...loose, refs: (loose.refs + others).sort_by(f(one) = one.name) }
   }
 
@@ -99,7 +103,7 @@ impl Refs {
   f has_any(self, prefix: string): Task<Result<boolean, GitError>> {
     let packed = packed_data(self).await?
     let is_packed = if packed.sorted {
-      match name_at(packed.data, place_in(packed.data, prefix)) {
+      match name_at(packed.data, place_in(packed.data, prefix.to_bytes())) {
         Option::Some(name) => name.starts_with(prefix.to_bytes()),
         Option::None => false,
       }
@@ -617,10 +621,10 @@ f packed_one(refs: Refs, name: string): Task<Result<Option<Oid>, GitError>> {
       Option::None => Option::None,
     },
     Option::None => if packed.sorted {
-      let at = place_in(packed.data, name)
+      let at = place_in(packed.data, name.to_bytes())
       if name_at(packed.data, at) == Option::Some(name.to_bytes()) {
         let line = packed.data.slice(at, text::line_end(packed.data, at))
-        match read_packed(line, refs.hash)?.first() {
+        match read_packed(line, refs.hash, false)?.first() {
           Option::Some(one) => Option::Some(one.id),
           Option::None => Option::None,
         }
@@ -635,8 +639,7 @@ f packed_one(refs: Refs, name: string): Task<Result<Option<Oid>, GitError>> {
 }
 
 // Where the line of the first ref is, in `data`, which is sorted, that isn't before `name`.
-f place_in(data: bytes, name: string): i32 {
-  let name = name.to_bytes()
+f place_in(data: bytes, name: bytes): i32 {
   let found = while s.low < s.high |{ low: past_notes(data), high: data.length() }| |s| {
     // (What a tag is of is on a line of its own, after the tag's.)
     let line = line_start(data, s.low, s.low + (s.high - s.low) / 2)
@@ -680,13 +683,30 @@ f name_at(data: bytes, at: i32): Option<bytes> {
   if space < 0 { Option::None } else { Option::Some(text::trimmed(line.slice(space + 1))) }
 }
 
+// What's in `packed-refs` whose name starts with `prefix`, and there may be more.
+f packed_with(refs: Refs, prefix: string): Task<Result<[Ref], GitError>> {
+  let { data, sorted, all } = packed_data(refs).await?
+  let start = prefix.to_bytes()
+  let last = start.length() - 1
+  if last < 0 || prefix == "refs/" || all.length() > 0 || !sorted {
+    packed_of(refs).await?.refs
+  } else {
+    // The first that's after all of those would be this.
+    let after = start.slice(0, last) + [start[last] + 1u8].to_bytes()
+    let part = data.slice(place_in(data, start), place_in(data, after))
+    read_packed(part, refs.hash, is_fully_peeled(data))?
+  }
+}
+
 // All that's in `packed-refs`.
 f packed_of(refs: Refs): Task<Result<All, GitError>> {
   let packed = packed_data(refs).await?
   match packed.all.first() {
     Option::Some(all) => all,
     Option::None => {
-      let refs_in = (read_packed(packed.data, refs.hash)?).sort_by(f(one) = one.name)
+      let refs_in = (read_packed(packed.data, refs.hash, is_fully_peeled(packed.data))?).sort_by(
+        f(one) = one.name,
+      )
       let all = All {
         refs: refs_in,
         places: for one in refs_in |[:]| |places, at| places.set(one.name, at),
@@ -726,8 +746,15 @@ f packed_data(refs: Refs): Task<Result<Packed, GitError>> {
   }
 }
 
-// Each line is an id and a name. After a tag's there's another, `^` and the id of what it's of.
-f read_packed(data: bytes, hash: Hash): Result<[Ref], GitError> {
+// Whether it says for every tag what that's of.
+f is_fully_peeled(data: bytes): boolean {
+  let first = data.slice(0, text::line_end(data, 0))
+  first.starts_with(b"# ") && first.contains(b" fully-peeled")
+}
+
+// Each line is an id and a name. After a tag's there's another, `^` and the id of what it's of: if `is_plain`, any that
+// have none aren't tags.
+f read_packed(data: bytes, hash: Hash, is_plain: boolean): Result<[Ref], GitError> {
   let digits = hash.width() * 2
   let none: [Ref] = []
   for line in text::lines(data) |none| |all| {
@@ -736,14 +763,18 @@ f read_packed(data: bytes, hash: Hash): Result<[Ref], GitError> {
     } else {
       let is_peeled = line.starts_with(b"^")
       let line = if is_peeled { line.slice(1) } else { line }
-      let id = match Oid::parse(line.slice(0, digits).to_text_lossy(), hash) {
+      let id = match Oid::read(line.slice(0, digits), hash) {
         Option::Some(id) => id,
         Option::None =>
           Result::Err(GitError::Damaged { what: "packed-refs", why: "a line has no id" })?,
       }
       if is_peeled {
         if all.length() == 0 { damaged("packed-refs", "it starts with what a tag is of")? }
-        all.update(all.length() - 1, f(one) = Ref { ...one, peeled: Option::Some(id) })
+        all.update(all.length() - 1, f(one) = Ref {
+          ...one,
+          peeled: Option::Some(id),
+          is_plain: false,
+        })
       } else {
         let name = match text::trimmed(line.slice(digits)).to_text() {
           Result::Ok(value) => value,
@@ -751,7 +782,7 @@ f read_packed(data: bytes, hash: Hash): Result<[Ref], GitError> {
             Result::Err(GitError::Unsupported { what: "a ref whose name isn't UTF-8" })?,
         }
         if !is_valid(name) { damaged("packed-refs", "`${name}` can't be a ref")? }
-        all.push(Ref { name, id })
+        all.push(Ref { name, id, is_plain })
       }
     }
   }
@@ -763,8 +794,8 @@ pub struct Logged { from: Oid, to: Oid, by: Person, why: bytes }
 f logged(line: bytes, hash: Hash, path: string): Result<Logged, GitError> {
   let digits = hash.width() * 2
   let ids = (
-    Oid::parse(line.slice(0, digits).to_text_lossy(), hash),
-    Oid::parse(line.slice(digits + 1, digits * 2 + 1).to_text_lossy(), hash),
+    Oid::read(line.slice(0, digits), hash),
+    Oid::read(line.slice(digits + 1, digits * 2 + 1), hash),
   )
   let rest = line.slice(digits * 2 + 2)
   let tab = text::find(rest, 9u8, 0)
@@ -780,18 +811,28 @@ f logged(line: bytes, hash: Hash, path: string): Result<Logged, GitError> {
   }
 }
 
+let SLASH = 47u8
+let DOT = 46u8
+
 // Whether git allows a ref to be called this. (A name is also where its file is, so this keeps to
 // the repository's own folder.)
 pub f is_valid(name: string): boolean {
-  let parts = name.split("/")
-  let is_whole = parts.length() > 1 || is_special(name)
-  is_whole
-    && name != "@"
-    && !name.ends_with(".")
-    && !name.contains("..")
-    && !name.contains("@{")
-    && parts.all(f(part) = part != "" && !part.starts_with(".") && !part.ends_with(".lock"))
-    && name.to_bytes().to_array().all(is_allowed)
+  // (There may be thousands, so this goes through a name once.)
+  let end = for byte in name.to_bytes() |{ last: SLASH, good: true }| |s| {
+    last: byte,
+    good: s.good
+      && is_allowed(byte)
+      && !(
+        byte == SLASH && s.last == SLASH
+          || byte == DOT && (s.last == DOT || s.last == SLASH)
+          || byte == 123u8 && s.last == 64u8 // `@{`
+      ),
+  }
+  end.good
+    && end.last != SLASH
+    && end.last != DOT
+    && !(name.contains(".lock") && name.split("/").any(f(part) = part.ends_with(".lock")))
+    && (name.contains("/") || is_special(name))
 }
 
 // `HEAD`, `ORIG_HEAD` and so on, which aren't in `refs`.
@@ -800,8 +841,10 @@ f is_special(name: string): boolean =
     && name.to_bytes().to_array().all(f(byte) = byte >= 65u8 && byte <= 90u8 || byte == 95u8)
 
 // Not a control character, a space, or one of `~^:?*[\`.
-f is_allowed(byte: u8): boolean =
-  byte > 32u8 && byte != 127u8 && !b"~^:?*[\\".contains([byte].to_bytes())
+f is_allowed(byte: u8): boolean = byte > 32u8
+  && byte != 127u8 // and none of `~^:?*[\`
+  && !(byte == 126u8 || byte == 94u8 || byte == 58u8 || byte == 63u8 || byte == 42u8)
+  && !(byte == 91u8 || byte == 92u8)
 
 use fixture
 
@@ -823,7 +866,18 @@ test "lists refs as git does, packed or not" {
         let expected = made.git(["for-each-ref", "--format=%(objectname) %(refname)"]).await?
         let listed = refs.list().await?
         assert(shown(listed) == expected && listed.broken == [])
-        assert(refs.list("refs/tags/").await?.refs.length() == (if step == 2 { 1 } else { 2 }))
+        for prefix in [
+          "refs/tags/",
+          "refs/heads/",
+          "refs/heads/m",
+          "refs/none/",
+          "refs/remotes/origin/",
+        ] {
+          // (Only a part of what's packed is read then.)
+          let some = open(made.path + "/.git", hash).list(prefix).await?
+          let all = for one in listed.refs where one.name.starts_with(prefix) { one }
+          assert(shown(some) == shown(Listed { refs: all, broken: [] }), prefix)
+        }
         for one in listed.refs {
           assert(refs.resolve(one.name).await? is Option::Some)
         }
@@ -936,6 +990,10 @@ test "knows which names git allows" {
       "refs/a\tb",
       "refs/a\u{7f}",
       "refs/heads/a.b/c.",
+      "refs/a./b",
+      "refs/a.locks",
+      "refs/a]",
+      "refs/{a}",
     ] {
       let allowed = made.git(["check-ref-format", name]).await is Result::Ok
       assert(is_valid(name) == allowed, name)

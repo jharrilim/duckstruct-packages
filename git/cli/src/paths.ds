@@ -16,8 +16,14 @@ pub f relative(path: bytes, from: bytes): bytes = if from.length() == 0 {
 }
 
 // The same, as a line of output shows it: quoted if it has odd characters, unless they're to be left alone.
-pub f shown(repo: Repo, path: bytes, from: string): bytes =
-  text::quoted(relative(path, from.to_bytes()), whole=!repo.config.is_on("core.quotepath", true))
+pub f shown(repo: Repo, path: bytes, from: string): bytes {
+  let path = relative(path, from.to_bytes())
+  if text::are_plain(path) {
+    path
+  } else {
+    text::quoted(path, whole=!repo.config.is_on("core.quotepath", true))
+  }
+}
 
 // The top of the working tree. It's an error if there's none, or we're in `.git`.
 pub f top(repo: Repo): Result<string, GitError> = match repo.work_tree {

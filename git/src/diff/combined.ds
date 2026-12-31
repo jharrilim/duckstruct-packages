@@ -400,3 +400,57 @@ f shown(
     }
   }).out
 }
+
+use root::src::fixture
+use root::src::oid::{ Hash, Oid }
+use root::src::store
+
+test "finds the same whether or not it looks at what's the same as in one parent" {
+  with let made = fixture::empty(Hash::Sha1).await? {
+    // Each has these files, with what's in them.
+    let commit = f(name: string, from: string, files: [(string, string)]): string {
+      let start = "commit refs/heads/${name}\ncommitter A Goose <goose@example.com> 1700000000 +0000\ndata 0\n"
+      (for (path, text) in files |start + from + "deleteall\n"| |all|
+        all + "M 100644 inline ${path}\ndata ${text.length()}\n${text}\n")
+        + "\n"
+    }
+    let still = [("a/same", "1"), ("b/same", "1"), ("b/c/same", "1")]
+    let with_these = f(a: string, c: string, d: string) =
+      still + [("a/x", a), ("b/c/x", c), ("d/x", d)]
+    let of_two = "from refs/heads/one\nmerge refs/heads/two\n"
+    // How each merge ended up, and whether only files that were there before are different from both.
+    let merges = [
+      ("clean", with_these("2", "2", "3"), true),
+      ("other", with_these("2", "4", "4"), true),
+      ("added", with_these("2", "4", "3") + [("b/c/new", "4")], false),
+      ("gone", still + [("a/x", "2"), ("d/x", "3")], false),
+      ("gone-in-one", with_these("2", "2", "4") + [("two", "1")], true),
+      ("turned", still + [("a/x", "2"), ("b/c/x/y", "4"), ("d/x", "3")], false),
+    ]
+    let input =
+      commit("base", "", with_these("1", "1", "1"))
+        + commit("one", "from refs/heads/base\n", with_these("2", "2", "1") + [("one", "1")])
+        + commit("two", "from refs/heads/base\n", with_these("1", "3", "3") + [("two", "1")])
+        + (for (name, files, _) in merges { commit(name, of_two, files) }).join("")
+    made.git(["fast-import", "--quiet"], input=(input + "done\n").to_bytes()).await?
+    let store = store::open(made.path + "/.git/objects", Hash::Sha1).await?
+    let tree = f(name: string) =
+      match Oid::parse(made.git(["rev-parse", "${name}^{tree}"]).await?.trim(), Hash::Sha1) {
+        Option::Some(id) => id,
+        Option::None => Hash::Sha1.zero(),
+      }
+    let olds = [tree("one").await?, tree("two").await?]
+    for (name, _, is_simple) in merges {
+      let new = tree(name).await?
+      let each = for old in olds {
+        diff::trees(store, Option::Some(old), Option::Some(new)).await?
+      }
+      let quick = diff::trees_of_merge(store, olds, new).await?
+      assert(quick is Option::Some == is_simple, name)
+      match quick {
+        Option::Some(quick) => assert(joined(quick) == joined(each), name),
+        Option::None => {},
+      }
+    }
+  }
+}

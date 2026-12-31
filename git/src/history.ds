@@ -14,13 +14,15 @@ pub struct Choice {
   fewest_parents: i32 = 0,
   most_parents: i32 = -1,
   reverse: boolean = false, // the last first, of those that would have been given
-  matches: Option<f(Oid): Task<Result<boolean, GitError>>> = Option::None, // what else they have to be
+  matches: Option<f(Step): Task<Result<boolean, GitError>>> = Option::None, // what else they have to be
 }
 
 pub struct History {
   walk: Walk,
   choice: Choice, // with what's left of `most` and `skip`
   size: i32 = 16, // how many steps to ask for next
+  gone: i32 = 0, // how many it went through so far
+  given: i32 = 0, // and how many of those fit
   is_done: boolean = false,
 }
 
@@ -82,11 +84,21 @@ f next(history: History): Task<Result<Part, GitError>> {
       count
     }
     let most = if choice.most < 0 { -1 } else { choice.most - (end - first) }
+    let (gone, given) = (history.gone + part.steps.length(), history.given + count)
+    let twice = if history.size < LARGEST { history.size * 2 } else { LARGEST }
+    // (No more than are likely to be needed, and a few.)
+    let likely = if most < 0 || given == 0 {
+      twice as f64
+    } else {
+      ((most + choice.skip - first) as f64) * (gone as f64) / (given as f64) * 1.1 + 16.0
+    }
     Part {
       history: History {
         walk: part.walk,
         choice: Choice { ...choice, skip: choice.skip - first, most },
-        size: if history.size < LARGEST { history.size * 2 } else { LARGEST },
+        size: if likely < (twice as f64) { likely as i32 } else { twice },
+        gone,
+        given,
         is_done: most == 0 || part.steps.length() < size,
       },
       steps: fitting.slice(first, end),
@@ -100,7 +112,7 @@ pub f fits(step: Step, choice: Choice): Task<Result<boolean, GitError>> {
   if count < choice.fewest_parents || choice.most_parents >= 0 && count > choice.most_parents {
     false
   } else {
-    match choice.matches { Option::Some(matches) => matches(step.id).await?, Option::None => true }
+    match choice.matches { Option::Some(matches) => matches(step).await?, Option::None => true }
   }
 }
 

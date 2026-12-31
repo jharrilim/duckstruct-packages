@@ -16,7 +16,7 @@ use head
 use index
 use index::{ Entry, Index }
 use object
-use object::{ Kind, Links, TreeEntry }
+use object::{ Kind, Links }
 use oid::{ Hash, Oid }
 use queue
 use queue::{ Queue }
@@ -26,6 +26,7 @@ use repository::{ Repo }
 use status
 use text
 use tree
+use tree::{ Finder }
 use walk
 use walk::{ Source, Step }
 use worktree
@@ -79,7 +80,7 @@ struct State {
   waiting: Queue<Step>,
   files: Map<Oid, [File]>, // of the commits that are waiting
   found: [Piece],
-  known: Map<bytes,Option<TreeEntry>>, // what's in the folders that were looked in: see `at`
+  finder: Finder,
 }
 
 // A commit, and the file there that the one at hand was, if there was one.
@@ -152,7 +153,7 @@ pub f run(
   let held = for (start, end) in asked where end > start {
     Held { at: start, count: end - start, from: start }
   }
-  let none = State { waiting: Queue {}, files: [:], found: [], known: [:] }
+  let none = State { waiting: Queue {}, files: [:], found: [], finder: tree::finder(repo.store) }
   let start = match unsaved {
     Option::Some(unsaved) => {
       let links = Links { tree: repo.hash.zero(), parents: unsaved.parents, time: LATEST }
@@ -229,9 +230,8 @@ f settled(
   }
   let steps = for id in ids { walk::step_at(order.source, id).await? }
   let nothing: [Parent] = []
-  let named = for step in steps |{ s, all: nothing }| |r| {
-    let looked = at(repo, r.s, step.links.tree, file.path).await?
-    let old = match looked.entry {
+  let named = for step in steps |nothing| |all| {
+    let old = match s.finder.at(step.links.tree, file.path).await? {
       Option::Some(entry) => if entry.mode & TYPE == file.mode & TYPE {
         Option::Some(File { path: file.path, mode: entry.mode, id: entry.id })
       } else {
@@ -239,14 +239,13 @@ f settled(
       },
       Option::None => Option::None,
     }
-    { s: looked.s, all: r.all.push(Parent { step, file: old }) }
+    all.push(Parent { step, file: old })
   }
-  let s = named.s
-  match unchanged(named.all, file) {
+  match unchanged(named, file) {
     Option::Some((step, old)) => given(s, step, File { ...old, held: file.held, text: file.text }),
     Option::None => {
       // Where it isn't there by its name, it may have been moved.
-      let parents = for parent in named.all {
+      let parents = for parent in named {
         if parent.file is Option::Some {
           parent
         } else {
@@ -281,37 +280,6 @@ f settled(
         },
       }
     },
-  }
-}
-
-// What's at `path` in the tree `id`, by what's known of the folders in it if that's enough.
-f at(
-  repo: Repo,
-  s: State,
-  id: Oid,
-  path: bytes,
-): Task<Result<{ s: State, entry: Option<TreeEntry> }, GitError>> {
-  let slash = text::find(path, 47u8, 0)
-  if slash < 0 {
-    { s, entry: tree::at(repo.store, id, path).await? }
-  } else {
-    match tree::at(repo.store, id, path.slice(0, slash)).await? {
-      Option::None => { s, entry: Option::None },
-      Option::Some(folder) => {
-        let key = folder.id.raw + path
-        match s.known.get(key) {
-          Option::Some(entry) => { s, entry },
-          Option::None => {
-            let entry = if folder.is_folder() {
-              tree::at(repo.store, folder.id, path.slice(slash + 1)).await?
-            } else {
-              Option::None
-            }
-            { s: State { ...s, known: s.known.set(key, entry) }, entry }
-          },
-        }
-      },
-    }
   }
 }
 

@@ -3,6 +3,7 @@ use args::{ Usage }
 use file
 use flags::{ FlagError, Flags, Parsed }
 use git::basic
+use git::basic::{ Pattern }
 use git::date
 use git::diff
 use git::error::{ GitError, fail, io }
@@ -16,9 +17,8 @@ use git::pathspec
 use git::pathspec::{ Pathspec }
 use git::repository::{ Repo }
 use git::revision
-use git::walk::{ Order, Point, Route }
+use git::walk::{ Order, Point, Route, Step }
 use os
-use regex::{ Regex }
 
 pub let HOW = "Use '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'"
 
@@ -236,18 +236,14 @@ pub f points_of(repo: Repo, word: string): Task<Result<[Point], GitError | Usage
 f matches(
   repo: Repo,
   given: Parsed,
-): Result<Option<f(Oid): Task<Result<boolean, GitError>>>, GitError> {
+): Result<Option<f(Step): Task<Result<boolean, GitError>>>, GitError> {
   let any_case = given.on("regexp-ignore-case")
-  let all = f(name: string): Result<[Regex], GitError> = for text in given.all(name) {
-    let own = if given.on("fixed-strings") {
-      literal(text)
-    } else if given.on("extended-regexp") || given.on("perl-regexp") {
-      text
-    } else {
-      basic::extended(text)
-    }
-    match Regex::compile((if any_case { "(?i)" } else { "" }) + own) {
-      Result::Ok(regex) => regex,
+  let fixed = given.on("fixed-strings")
+  let is_extended = given.on("extended-regexp") || given.on("perl-regexp")
+  let all = f(name: string): Result<[Pattern], GitError> = for text in given.all(name) {
+    let own = if fixed || is_extended { text } else { basic::extended(text) }
+    match basic::pattern(own, fixed, any_case) {
+      Result::Ok(pattern) => pattern,
       Result::Err(error) => Result::Err(GitError::Invalid { why: "${text}: ${error.message()}" })?,
     }
   }
@@ -255,14 +251,18 @@ f matches(
   if authors.length() + committers.length() + words.length() == 0 {
     Option::None
   } else {
-    let is_by = f(patterns: [Regex], person: Person): boolean {
-      let line = (person.name + b" <" + person.email + b">").to_text_lossy()
-      patterns.length() == 0 || patterns.any(f(pattern) = pattern.is_match(line))
+    let is_by = f(patterns: [Pattern], person: Person): boolean {
+      let line = person.name + b" <" + person.email + b">"
+      patterns.length() == 0 || patterns.any(f(pattern) = pattern.is_in(line))
     }
-    Option::Some(f(id: Oid): Task<Result<boolean, GitError>> {
-      let commit = object::read_commit(repo.store.read_kind(id, Kind::Commit).await?, repo.hash)?
-      let lines = commit.message.to_text_lossy().split("\n")
-      let has = f(pattern: Regex) = lines.any(f(line) = pattern.is_match(line))
+    Option::Some(f(step: Step): Task<Result<boolean, GitError>> {
+      let data = if step.data.length() > 0 {
+        step.data
+      } else {
+        repo.store.read_kind(step.id, Kind::Commit).await?
+      }
+      let commit = object::read_commit(data, repo.hash)?
+      let has = f(pattern: Pattern) = pattern.is_in(commit.message)
       let has_words = if words.length() == 0 {
         true
       } else {
@@ -273,11 +273,6 @@ f matches(
     })
   }
 }
-
-// A pattern that matches only `text`.
-f literal(text: string): string = (for char in text.chars() {
-  if "\\.+*?()|[]{}^$".contains(char) { "\\" + char } else { char }
-}).join("")
 
 struct Named { point: Point, name: string }
 

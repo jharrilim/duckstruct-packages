@@ -318,37 +318,21 @@ pub f names(repo: Repo, whole: boolean = false): Task<Result<Names, GitError>> {
   let refs = for one in repo.refs.list().await?.refs where !left_out.any(
     f(pattern) = covers(pattern, one.name),
   ) { one }
-  let start: Map<Oid, [Name]> = [:]
-  let all = for one in refs |start| |of| {
-    let kind = kind_of(one.name)
-    if kind == NameKind::Other {
-      of
-    } else {
-      let text = if whole { one.name } else { short_name(one.name) }
-      let step = while !s.done |{ of, id: one.id, done: false }| |s| {
-        let named = with_name(s.of, s.id, Name {
-          text,
-          kind: if s.id == one.id { kind } else { NameKind::Tag },
-        })
-        match repo.store.about(s.id).await? {
-          Option::Some(about) => if about.kind != object::Kind::Tag {
-            { of: named, id: s.id, done: true }
-          } else {
-            {
-              of: named,
-              id: object::read_tag(
-                repo.store.read_kind(s.id, object::Kind::Tag).await?,
-                repo.hash,
-              )?.target,
-              done: false,
-            }
-          },
-          Option::None => { of: s.of, id: s.id, done: true },
-        }
-      }
-      step.of
+  let nothing: [(Oid, Name)] = []
+  let pairs = for one in refs where kind_of(one.name) != NameKind::Other |nothing| |pairs| {
+    let text = if whole { one.name } else { short_name(one.name) }
+    let name = Name { text, kind: kind_of(one.name) }
+    match one.peeled {
+      Option::Some(id) => pairs.push((one.id, name)).push((id, Name { text, kind: NameKind::Tag })),
+      Option::None => if one.is_plain {
+        pairs.push((one.id, name))
+      } else {
+        with_tags(repo, pairs, one.id, name).await?
+      },
     }
   }
+  let start: Map<Oid, [Name]> = [:]
+  let all = for (id, name) in pairs |start| |of| with_name(of, id, name)
   let head = if left_out.any(f(pattern) = covers(pattern, "HEAD")) {
     Option::None
   } else {
@@ -378,6 +362,33 @@ pub f names(repo: Repo, whole: boolean = false): Task<Result<Names, GitError>> {
   let of = for { key } in repo.shallow |named.of| |of|
     with_name(of, key, Name { text: "grafted", kind: NameKind::Grafted })
   Names { ...named, of }
+}
+
+// `pairs`, and `name` for the object `id`, and for what that's of if it's a tag.
+f with_tags(
+  repo: Repo,
+  pairs: [(Oid, Name)],
+  id: Oid,
+  name: Name,
+): Task<Result<[(Oid, Name)], GitError>> {
+  let { store, hash } = repo
+  (while s.at is Option::Some |{ pairs, at: Option::Some(id), name }| |s| match s.at {
+    Option::Some(id) => match store.about(id).await? {
+      Option::Some(about) => {
+        pairs: s.pairs.push((id, s.name)),
+        at: if about.kind == object::Kind::Tag {
+          Option::Some(
+            object::read_tag(store.read_kind(id, object::Kind::Tag).await?, hash)?.target,
+          )
+        } else {
+          Option::None
+        },
+        name: Name { ...name, kind: NameKind::Tag },
+      },
+      Option::None => { ...s, at: Option::None },
+    },
+    Option::None => s,
+  }).pairs
 }
 
 // Whether `pattern` is one for the ref `name`: `refs/tags`, `tags/` and `tags/v*` all are for `refs/tags/v1`.

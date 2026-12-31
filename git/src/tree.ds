@@ -8,6 +8,7 @@ use oid::{ Hash, Oid }
 use pathspec::{ Pathspec }
 use store::{ Store }
 use text
+use thread::{ shared, Shared }
 
 pub struct Found { path: bytes, entry: TreeEntry }
 
@@ -30,6 +31,40 @@ pub f at(store: Store, id: Oid, path: bytes): Task<Result<Option<TreeEntry>, Git
         at(store, entry.id, path.slice(slash + 1)).await?
       },
       Option::None => Option::None,
+    }
+  }
+}
+
+// Finds what's at the same paths in one tree after another. What it has found in a folder it keeps, as most folders stay as
+// they are from one commit to the next.
+pub struct Finder { store: Store, known: Shared<Map<bytes, [TreeEntry]>> }
+
+let NOTHING_KNOWN: Map<bytes, [TreeEntry]> = [:]
+
+pub f finder(store: Store): Finder = Finder { store, known: shared(NOTHING_KNOWN) }
+
+impl Finder {
+  // The same as `at` gives.
+  f at(self, id: Oid, path: bytes): Task<Result<Option<TreeEntry>, GitError>> {
+    let slash = text::find(path, 47u8, 0)
+    if slash < 1 || slash + 1 == path.length() {
+      at(self.store, id, path).await?
+    } else {
+      match at(self.store, id, path.slice(0, slash + 1)).await? {
+        Option::Some(folder) => {
+          let key = folder.id.raw + path.slice(slash)
+          match self.known.get().get(key) {
+            Option::Some(entries) => entries.first(),
+            Option::None => {
+              let entry = self.at(folder.id, path.slice(slash + 1)).await?
+              let entries = match entry { Option::Some(entry) => [entry], Option::None => [] }
+              self.known.change(f(all) = (all.set(key, entries), true))
+              entry
+            },
+          }
+        },
+        Option::None => Option::None,
+      }
     }
   }
 }
@@ -308,11 +343,28 @@ test "finds what's at a path, and lists what git does" {
     }
     let expected = made.git(["ls-tree", "-r", "-t", "-z", "HEAD"]).await?
     assert((for line in shown |b""| |text| text + line) == expected.to_bytes())
-    for one in all { assert(at(store, id, one.path).await? == Option::Some(one.entry)) }
-    for path in [b"none", b"src/none", b"README/x", b"README/", b"/src", b"src//deep"] {
-      assert(at(store, id, path).await? == Option::None)
+    let finder = finder(store)
+    let find = f(path: bytes): Task<Result<Option<TreeEntry>, GitError>> {
+      let found = at(store, id, path).await?
+      // (What it has found before, too.)
+      for _ in 0..2 { assert(finder.at(id, path).await? == found, path.to_text_lossy()) }
+      found
     }
-    assert(at(store, id, b"src/deep/").await? == at(store, id, b"src/deep").await?)
+    for one in all { assert(find(one.path).await? == Option::Some(one.entry)) }
+    for path in [
+      b"none",
+      b"src/none",
+      b"README/x",
+      b"README/",
+      b"/src",
+      b"src//deep",
+      b"src/deep/none",
+    ] {
+      assert(find(path).await? == Option::None)
+    }
+    assert(
+      find(b"src/deep/").await? == find(b"src/deep").await? && find(b"").await? is Option::Some,
+    )
   }
 }
 

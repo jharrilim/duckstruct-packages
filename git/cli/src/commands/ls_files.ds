@@ -77,7 +77,8 @@ pub f run(
     Option::None => 0,
   }
   let zero = given.on("zero")
-  let has_tags = given.on("tags") || given.on("assumed")
+  let marks_assumed = given.on("assumed")
+  let has_tags = given.on("tags") || marks_assumed
   let line = f(out: Out, tag: string, entry: Option<Entry>, path: bytes) {
     let head = match entry {
       Option::Some(entry) => if stage {
@@ -89,15 +90,14 @@ pub f run(
       Option::None => "",
     }
     let is_assumed =
-      given.on("assumed")
-        && match entry { Option::Some(entry) => entry.assumed, Option::None => false }
+      marks_assumed && match entry { Option::Some(entry) => entry.assumed, Option::None => false }
     let tag = if !has_tags { "" } else if is_assumed { tag.to_lowercase() + " " } else { tag + " " }
     let name = if zero {
       paths::relative(path, from.to_bytes()) + b"\0"
     } else {
       paths::shown(repo, path, from) + b"\n"
     }
-    out.put((tag + head).to_bytes() + name)?
+    out.put(if has_tags || stage { (tag + head).to_bytes() + name } else { name })?
   }
 
   let look = Look {

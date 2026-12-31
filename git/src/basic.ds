@@ -1,4 +1,5 @@
-// Patterns as `grep` reads them without `-E`.
+// Patterns: as `grep` reads them without `-E`, and looking for them.
+use regex::{ Regex, RegexError }
 
 // A pattern of that kind, where `\+` stands for others and `+` for itself, as one in which it's the other way round.
 pub f extended(text: string): string {
@@ -18,6 +19,50 @@ pub f extended(text: string): string {
     }
   }
   done.out + (if done.escaped { "\\\\" } else { "" })
+}
+
+// What to look for in a line. Most are just a word, which is found much quicker than anything a regex may be.
+pub enum Pattern { Word { text: bytes }, Any { regex: Regex } }
+
+// The pattern `text`, as `Regex` takes it, or only that text itself if `fixed`. With `any_case`, big and small letters are
+// the same.
+pub f pattern(text: string, fixed: boolean, any_case: boolean): Result<Pattern, RegexError> {
+  let is_odd = f(char: string) = "\\.+*?()|[]{}^$".contains(char)
+  let chars = text.chars()
+  if !any_case && text != "" && !text.contains("\n") && (fixed || !chars.any(is_odd)) {
+    Pattern::Word { text: text.to_bytes() }
+  } else {
+    let own = if fixed {
+      (for char in chars { if is_odd(char) { "\\" + char } else { char } }).join("")
+    } else {
+      text
+    }
+    Pattern::Any { regex: Regex::compile((if any_case { "(?i)" } else { "" }) + own)? }
+  }
+}
+
+impl Pattern {
+  // Whether it's in one of the lines of `text`.
+  f is_in(self, text: bytes): boolean = match self {
+    Pattern::Word { text: word } => text.contains(word),
+    Pattern::Any { regex } => {
+      text.to_text_lossy().split("\n").any(f(line) = regex.is_match(line))
+    },
+  }
+}
+
+test "finds words and other patterns in lines" {
+  let text = b"one (1)\nTwo\nthr\xe9e"
+  let has = f(word: string, fixed: boolean, any_case: boolean): boolean =
+    match pattern(word, fixed, any_case) {
+      Result::Ok(pattern) => pattern.is_in(text),
+      Result::Err(_) => false,
+    }
+  assert(has("Two", false, false) && !has("two", false, false) && has("two", false, true))
+  assert(has("two", true, true) && has("(1)", true, false) && has("(1)", true, true))
+  assert(has("^T.o$", false, false) && !has("^T.o$", true, false) && !has("e.T", false, false))
+  assert(has("", false, false) && has("thr", false, false))
+  assert(pattern("(", false, false) is Result::Err)
 }
 
 test "turns what's escaped into what isn't" {

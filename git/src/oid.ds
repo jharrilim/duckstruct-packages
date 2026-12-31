@@ -1,7 +1,6 @@
 // The ids of objects: each is a hash of what the object holds. A repository uses SHA-1 or SHA-256
 // for all of its ids.
 use crypto::{ sha1, sha256, Hasher }
-use hex
 
 pub enum Hash { Sha1, Sha256 }
 
@@ -50,28 +49,22 @@ f digit(byte: u8): u8 =
 
 impl Oid {
   // The one written as `text`, all of whose digits have to be there.
-  f parse(text: string, hash: Hash): Option<Oid> = if text.length() != hash.width() * 2 {
-    Option::None
-  } else {
-    match hex::decode(text) {
-      Result::Ok(raw) => Option::Some(Oid { raw }),
-      Result::Err(_) => Option::None,
-    }
-  }
+  f parse(text: string, hash: Hash): Option<Oid> = Oid::read(text.to_bytes(), hash)
 
   // The same, from bytes.
-  f read(digits: bytes, hash: Hash): Option<Oid> {
-    let width = hash.width()
-    let nothing: [u8] = []
-    let done = if digits.length() != width * 2 {
-      { raw: nothing, wrong: true }
-    } else {
-      for i in 0..width |{ raw: nothing, wrong: false }| |s| {
-        let (high, low) = (digit(digits[2 * i]), digit(digits[2 * i + 1]))
-        { raw: s.raw.push(high << 4 | low & 15u8), wrong: s.wrong || high > 15u8 || low > 15u8 }
-      }
+  f read(digits: bytes, hash: Hash): Option<Oid> = if digits.length() != hash.width() * 2 {
+    Option::None
+  } else {
+    let bytes = for i in 0..hash.width() {
+      digit(digits[2 * i]) << 4 | digit(digits[2 * i + 1]) & 15u8
     }
-    if done.wrong { Option::None } else { Option::Some(Oid { raw: done.raw.to_bytes() }) }
+    let raw = bytes.to_bytes()
+    // (This is quicker than to look at each digit. Few are written with capitals.)
+    if raw.to_hex().to_bytes() == digits || digits.to_array().all(f(byte) = digit(byte) <= 15u8) {
+      Option::Some(Oid { raw })
+    } else {
+      Option::None
+    }
   }
 
   f hex(self): string = self.raw.to_hex()

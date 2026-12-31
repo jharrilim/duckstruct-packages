@@ -328,7 +328,25 @@ pub f write(
       Option::Some(repo.store.links(parent).await?.tree)
     }
     let olds = if olds.length() == 0 { [Option::None] } else { olds }
-    let each = for old in olds { diff::trees(repo.store, old, tree, showing.paths).await? }
+    let is_simple =
+      is_merge
+        && olds.length() > 1
+        && !(wanted.graph || wanted.sum || wanted.numbers || wanted.summary)
+        && wanted.filter == ""
+        && wanted.pick is Option::None
+    let quick = if is_simple {
+      let ids =
+        (for old in olds { match old { Option::Some(id) => [id], Option::None => [] } }).flatten()
+      diff::trees_of_merge(repo.store, ids, commit.tree, showing.paths).await?
+    } else {
+      Option::None
+    }
+    let each = match quick {
+      Option::Some(each) => each,
+      Option::None => {
+        for old in olds { diff::trees(repo.store, old, tree, showing.paths).await? }
+      },
+    }
     let folders = diff::folders_of(each.flatten())
     let attributes = if shown.attributes == attributes::NONE {
       attributes::read(repo, top, index::EMPTY, folders).await?

@@ -115,7 +115,8 @@ impl Setup {
       let top = io(os::absolute(if self.work_tree == "" { "." } else { self.work_tree }))?
       repository::at(self.repository, Option::Some(top), user).await?
     }
-    let whole = repository::with_settings(repo, self.settings).await?
+    let set = repository::with_settings(repo, self.settings).await?
+    let whole = Repo { ...set, store: set.store.keeping() }
     if self.index == "" { whole } else { Repo { ...whole, index: io(os::absolute(self.index))? } }
   }
 }

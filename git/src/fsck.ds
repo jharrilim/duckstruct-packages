@@ -23,11 +23,11 @@ use repository::{ Repo }
 use revision
 
 use store::entries
+use store::kept
 use store::loose
 use store::pack
 use store::pack::{ Pack }
 use store::packs
-use store::table
 use store::whole_pack
 use store::whole_pack::{ Made, Work }
 use store::write_index
@@ -344,7 +344,7 @@ f ends_as_it_should(one: Packed, hash: Hash): Task<Result<boolean, GitError>> {
   let width = hash.width() as i64
   let last = f(path: string, before: i64): Task<Result<bytes, GitError>> {
     let size = io(file::info(path).await)?.size as i64
-    table::read_at(path, size - before * width, width).await?
+    kept::kept(path, false).read_at(size - before * width, width).await?
   }
   last(one.path + ".pack", 1i64).await? == last(one.path + ".idx", 2i64).await?
 }
@@ -860,7 +860,7 @@ f from_index(
   tell: f(Line),
 ): Task<Result<Walk, GitError>> {
   let { hash } = repo
-  let index = index::open(path, hash).await?
+  let index = index::open(path, hash, summed=true).await?
   let start = if path == repo.index { "" } else { repo.shown(path) }
   let walk = for entry in index.entries where entry.mode != object::SUBMODULE |walk| |walk| {
     let walk = with_one(walk, entry.id)

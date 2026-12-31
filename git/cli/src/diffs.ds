@@ -1,5 +1,6 @@
 // How differences are shown: the flags that `diff`, `log` and `show` share, and what they print.
 use flags::{ Flags, Parsed }
+use git::basic
 use git::config
 use git::config::{ Config }
 use git::diff
@@ -24,7 +25,6 @@ use git::status::{ Change }
 use git::text
 use os
 use out::{ Out }
-use regex::{ Regex }
 use term
 
 pub f with_flags(flags: Flags): Flags = flags
@@ -525,8 +525,8 @@ f picked(
       match pick {
         Pick::Text { text } => times(ours, text) != times(theirs, text),
         Pick::Lines { pattern } => {
-          let regex = match Regex::compile(pattern) {
-            Result::Ok(regex) => regex,
+          let pattern = match basic::pattern(pattern, false, false) {
+            Result::Ok(pattern) => pattern,
             Result::Err(error) => Result::Err(GitError::Invalid {
               why: "invalid regex: ${error.message()}",
             })?,
@@ -536,7 +536,7 @@ f picked(
           (manner.as_text || !is_binary) && patch::hunks(ours, theirs, patch::Look {
             ...manner.look,
             context: 0,
-          }).any(f(hunk) = hunk.lines.any(f(line) = regex.is_match(line.text.to_text_lossy())))
+          }).any(f(hunk) = hunk.lines.any(f(line) = pattern.is_in(line.text)))
         },
       }
     }

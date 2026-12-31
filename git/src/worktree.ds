@@ -18,6 +18,7 @@ use refs
 use refs::{ Ref }
 use repository
 use repository::{ Repo }
+use text
 use time
 
 // What there is where an entry's file should be.
@@ -58,6 +59,10 @@ pub f place(top: string, path: bytes): bytes =
 // The folder that `path` is in: "", or one that ends in `/`.
 pub f folder_of(path: bytes): bytes = path.slice(0, path.length() - pattern::name_of(path).length())
 
+// Whether `path` is right in `folder`, which is "" or ends in `/`.
+pub f is_right_in(path: bytes, folder: bytes): boolean =
+  path.starts_with(folder) && text::find(path, 47u8, folder.length()) < 0
+
 // What there is for each of `entries`, which are some of the index's, or all, in order.
 pub f compare(
   repo: Repo,
@@ -97,22 +102,34 @@ pub f compare(
   }).all
 }
 
+// The paths of those of `entries` that are files or links now, by `current`.
+pub f files_of(entries: [Entry], current: [Current]): [bytes] = for (
+  i,
+  entry,
+) in entries.enumerate() where !entry.assumed
+  && !entry.skipped
+  && current[i].mode > 0
+  && current[i].mode != object::SUBMODULE { entry.path }
+
 // What's at each of `paths`, unless that's nothing, or it's reached through a link.
 pub f infos_of(top: string, paths: [bytes]): Task<[Option<Info>]> {
   let none: Map<bytes, boolean> = [:]
-  let parents = for path in paths |none| |all| {
+  // (Most are in the same folder as the one before.)
+  let parents = (for path in paths |{ all: none, last: b"" }| |s| if is_right_in(path, s.last) {
+    s
+  } else {
     let folder = folder_of(path)
-    if folder.length() == 0 || all.has(folder) {
-      all
+    let { all } = s
+    if all.has(folder) {
+      { all, last: folder }
     } else {
-      for outer in index::folders_of(path) |all| |all| all.set(outer + b"/", true)
+      let all = for outer in index::folders_of(path) |all| |all| all.set(outer + b"/", true)
+      { all, last: folder }
     }
-  }
+  }).all
   let folders = parents.keys().sort()
-  let their = file::infos(
-    for folder in folders { place(top, folder.slice(0, folder.length() - 1)) },
-    follow_links=false,
-  ).await
+  let their =
+    fs::infos(for folder in folders { place(top, folder.slice(0, folder.length() - 1)) }).await
   let real: Map<bytes, boolean> = [b"": true]
   let real = for i in 0..folders.length() |real| |all| {
     let outer = folder_of(folders[i].slice(0, folders[i].length() - 1))
@@ -122,17 +139,18 @@ pub f infos_of(top: string, paths: [bytes]): Task<[Option<Info>]> {
     }
     if is_real { all.set(folders[i], true) } else { all }
   }
-  let infos = file::infos(for path in paths { place(top, path) }, follow_links=false).await
-  for i in 0..paths.length() {
-    match infos[i] {
-      Result::Ok(info) => if real.has(folder_of(paths[i])) {
-        Option::Some(info)
-      } else {
-        Option::None
-      },
-      Result::Err(_) => Option::None,
+  let infos = fs::infos(for path in paths { place(top, path) }).await
+  let nothing: [Option<Info>] = []
+  (for i in 0..paths.length() |{ all: nothing, last: b"", is_real: true }| |s| {
+    let is_same = is_right_in(paths[i], s.last)
+    let folder = if is_same { s.last } else { folder_of(paths[i]) }
+    let is_real = if is_same { s.is_real } else { real.has(folder) }
+    let own = match infos[i] {
+      Result::Ok(info) where is_real => Option::Some(info),
+      _ => Option::None,
     }
-  }
+    { all: s.all.push(own), last: folder, is_real }
+  }).all
 }
 
 // The mode that a file has in the index: `old` is what it had, or 0.

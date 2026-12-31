@@ -7,6 +7,8 @@ use root::src::oid::{ Oid }
 use root::src::refs::{ Ref }
 use root::src::repository::{ Repo }
 use root::src::revision
+use root::src::stack
+use root::src::stack::{ Stack }
 use root::src::walk
 
 // Those that any of `patterns` fits, if there are some, and that are as each of the others says, if that has any.
@@ -72,37 +74,70 @@ f is_tag_of(repo: Repo, id: Oid, ids: [Oid]): Task<Result<boolean, GitError>> =
     Option::None => false,
   }
 
-// Which of `tips` lead to any of `ids`. No commit is looked at more than once.
+// A commit whose parents are being looked at: those before `at` don't lead there.
+struct Under { id: Oid, parents: [Oid], at: i32 }
+
+// Which of `tips` lead to any of `ids`. Each commit is looked at once.
 f leading_to(repo: Repo, tips: [Oid], ids: [Oid]): Task<Result<Map<Oid, boolean>, GitError>> {
-  let source = revision::source_of(repo)
   let nothing: Map<Oid, boolean> = [:]
   if ids.length() == 0 {
     nothing
   } else {
+    let source = revision::source_of(repo)
+    let nearest = nearest_of(repo, ids).await?
+    let under = f(id: Oid): Task<Result<Under, GitError>> {
+      let parents = if is_past(repo, id, nearest).await? {
+        []
+      } else {
+        walk::step_at(source, id).await?.links.parents
+      }
+      Under { id, parents, at: 0 }
+    }
     let known = for id in ids |nothing| |known| known.set(id, true)
-    // `todo` has those that depend on what comes after them.
-    let known = for tip in tips |known| |known| {
-      let done = while s.todo.length() > 0 |{ todo: [tip], known }| |s| {
-        let id = s.todo[s.todo.length() - 1]
-        let rest = s.todo.slice(0, s.todo.length() - 1)
-        if s.known.has(id) {
-          { ...s, todo: rest }
+    let known = for tip in tips |known| |known| if known.has(tip) {
+      known
+    } else {
+      let none: Stack<Under> = Stack {}
+      let start = { stack: stack::with(none, under(tip).await?), known }
+      (while s.stack.count > 0 |start| |s| {
+        let { id, parents, at } = s.stack.items[s.stack.count - 1]
+        let rest = stack::without_last(s.stack)
+        if at == parents.length() {
+          { stack: rest, known: s.known.set(id, false) }
         } else {
-          let { parents } = walk::step_at(source, id).await?.links
-          let leads = parents.any(f(one) = s.known.get(one) == Option::Some(true))
-          let next = if leads { [] } else { for one in parents where !s.known.has(one) { one } }
-          if next.length() == 0 {
-            { todo: rest, known: s.known.set(id, leads) }
-          } else {
-            { ...s, todo: s.todo + next }
+          match s.known.get(parents[at]) {
+            Option::Some(true) => { stack: rest, known: s.known.set(id, true) },
+            Option::Some(false) => {
+              stack: stack::with(rest, Under { id, parents, at: at + 1 }),
+              known: s.known,
+            },
+            Option::None => {
+              stack: stack::with(s.stack, under(parents[at]).await?),
+              known: s.known,
+            },
           }
         }
-      }
-      done.known
+      }).known
     }
     for tip in tips where known.get(tip) == Option::Some(true) |nothing| |all| all.set(tip, true)
   }
 }
+
+// Whether a commit graph says that nothing at `nearest` or further from the first commit comes before `id`.
+f is_past(repo: Repo, id: Oid, nearest: i64): Task<Result<boolean, GitError>> =
+  match repo.store.distance(id).await? {
+    Option::Some(own) => own > 0i64 && own <= nearest,
+    Option::None => false,
+  }
+
+let FURTHER = 0x7fffffffffffffffi64
+
+// The least that a commit graph says for any of `ids`. Those that aren't in it are after all that are.
+f nearest_of(repo: Repo, ids: [Oid]): Task<Result<i64, GitError>> =
+  for id in ids |FURTHER| |least| match repo.store.distance(id).await? {
+    Option::Some(own) => if own < least { own } else { least },
+    Option::None => least,
+  }
 
 // Which of `tips` any of `ids` leads to.
 f in_history(repo: Repo, tips: [Oid], ids: [Oid]): Task<Result<Map<Oid, boolean>, GitError>> {
@@ -112,13 +147,20 @@ f in_history(repo: Repo, tips: [Oid], ids: [Oid]): Task<Result<Map<Oid, boolean>
     nothing
   } else {
     let left = tips.to_set()
+    let nearest = nearest_of(repo, tips).await?
     let seen: Map<Oid, boolean> = for id in ids |nothing| |seen| seen.set(id, true)
     let start = { todo: ids, seen, found: nothing }
     let done = while s.todo.length() > 0 && s.found.length() < left.length() |start| |s| {
       // (One generation after another: what's asked for is mostly near.)
       let found = for id in s.todo where left.has(id) |s.found| |found| found.set(id, true)
       let none: [Oid] = []
-      let next = for id in s.todo |{ todo: none, seen: s.seen }| |n| {
+      let next = for id in s.todo |{ todo: none, seen: s.seen }| |n| if is_past(
+        repo,
+        id,
+        nearest,
+      ).await? {
+        n
+      } else {
         let { parents } = walk::step_at(source, id).await?.links
         for one in parents where !n.seen.has(one) |n| |n| {
           todo: n.todo.push(one),
@@ -131,6 +173,7 @@ f in_history(repo: Repo, tips: [Oid], ids: [Oid]): Task<Result<Map<Oid, boolean>
   }
 }
 
+use file
 use root::src::config
 use root::src::fixture
 use root::src::oid::{ Hash }
@@ -138,9 +181,20 @@ use root::src::repository
 
 test "picks the refs that git does" {
   with let made = fixture::branched(Hash::Sha1).await? {
-    let repo = repository::find(made.path, config::NONE).await?
-    let { refs } = repo.refs.list().await?
-    for name in ["main", "main~2", "feat/one", "v1.10", "behind"] {
+    let first = repository::find(made.path, config::NONE).await?
+    let { refs } = first.refs.list().await?
+    let names = ["main", "main~2", "feat/one", "v1.10", "behind"]
+    // With no commit graph, one of all commits, and one that hasn't the last.
+    for (step, name) in for step in 0..3 |[]| |all| all + for name in names { (step, name) } {
+      let graph = made.path + "/.git/objects/info/commit-graph"
+      let _ = file::remove(graph).await
+      if step == 1 { made.git(["commit-graph", "write", "--reachable"]).await? }
+      if step == 2 {
+        let id = made.git(["rev-parse", "main~2"]).await?
+        made.git(["commit-graph", "write", "--stdin-commits"], input=id.to_bytes()).await?
+      }
+      assert(file::exists(graph).await == (step > 0))
+      let repo = repository::find(made.path, config::NONE).await?
       let id = revision::resolve_commit(repo, name).await?
       let tag = revision::resolve(repo, name).await?
       for (flag, pick) in [

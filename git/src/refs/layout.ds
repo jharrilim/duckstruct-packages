@@ -723,7 +723,9 @@ pub f sorted(
       one.item.one.name < other.item.one.name
     }
   }
-  for one in in_order(all, comes_first) { one.item }
+  // (Mostly, they are already.)
+  let is_done = (0..all.length()).all(f(i) = i == 0 || !comes_first(all[i], all[i - 1]))
+  if is_done { items } else { for one in in_order(all, comes_first) { one.item } }
 }
 
 f compared(one: bytes, other: bytes, key: Key, any_case: boolean): i32 {

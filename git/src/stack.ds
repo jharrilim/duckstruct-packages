@@ -1,0 +1,32 @@
+// Things to come back to: the one that was added last comes first.
+//
+// Only the first `count` of `items` are waiting. The rest are left for reuse, so that neither adding one nor taking one away
+// copies the others: there can be as many as there are commits.
+pub struct Stack<T> { items: [T] = [], count: i32 = 0 }
+
+pub f with<T>(stack: Stack<T>, item: T): Stack<T> {
+  let at = stack.count
+  let items = if at < stack.items.length() {
+    stack.items.set(at, item)
+  } else {
+    stack.items.push(item)
+  }
+  Stack { items, count: at + 1 }
+}
+
+pub f with_all<T>(stack: Stack<T>, items: [T]): Stack<T> =
+  for item in items |stack| |stack| with(stack, item)
+
+// `stack`, which isn't empty, without its last: that's `stack.items[stack.count - 1]`.
+pub f without_last<T>(stack: Stack<T>): Stack<T> = Stack { ...stack, count: stack.count - 1 }
+
+test "gives the last first" {
+  let none: Stack<i32> = Stack {}
+  let left = with(without_last(with_all(none, [1, 2, 3])), 4)
+  let none: [i32] = []
+  let all = (while s.left.count > 0 |{ left, all: none }| |s| {
+    all: s.all.push(s.left.items[s.left.count - 1]),
+    left: without_last(s.left),
+  }).all
+  assert(all == [4, 2, 1])
+}

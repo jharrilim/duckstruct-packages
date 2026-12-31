@@ -455,8 +455,7 @@ f blocks(top: string, paths: [bytes]): Task<Map<bytes, Block>> {
   } else {
     for folder in index::folders_of(path) |all| |all| all.set(folder, true)
   }).keys().sort()
-  let infos =
-    file::infos(for folder in folders { worktree::place(top, folder) }, follow_links=false).await
+  let infos = fs::infos(for folder in folders { worktree::place(top, folder) }).await
   let start: Map<bytes, Block> = [:]
   for i in 0..folders.length() |start| |all| match all.get(outer(folders[i])) {
     Option::Some(block) => all.set(folders[i], block),
@@ -742,7 +741,7 @@ f written(
     let target = repo.store.read_kind(entry.id, Kind::Blob).await?
     io(file::make_link(target, place(entry.path)).await)?
   }
-  let infos = file::infos(for entry in entries { place(entry.path) }, follow_links=false).await
+  let infos = fs::infos(for entry in entries { place(entry.path) }).await
   for i in 0..entries.length() { Entry { ...entries[i], seen: index::seen(io(infos[i])?) } }
 }
 

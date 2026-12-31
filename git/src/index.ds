@@ -404,13 +404,15 @@ pub f merged(one: [Entry], other: [Entry]): [Entry] {
 }
 
 // The index in the file `path`. It's an empty one if there's no such file.
-pub f open(path: string, hash: Hash): Task<Result<Index, GitError>> {
+// With `summed`, the hash at its end has to be right: it takes as long as all the rest, so that's only for `fsck`, as with
+// git.
+pub f open(path: string, hash: Hash, summed: boolean = false): Task<Result<Index, GitError>> {
   // (The time comes first: if the file is replaced between the two, more is checked than need be.)
   let info = io_if_there(file::info(path).await)?
   let data = io_if_there(file::read_bytes(path).await)?
   match (info, data) {
     (Option::Some(info), Option::Some(data)) => Index {
-      ...read(data, hash, path)?,
+      ...read(data, hash, path, summed=summed)?,
       written: info.modified_ns,
     },
     _ => EMPTY,
@@ -424,7 +426,12 @@ let ASSUMED = 0x8000
 let SKIPPED = 0x4000
 let INTENDED = 0x2000
 
-pub f read(data: bytes, hash: Hash, what: string): Result<Index, GitError> {
+pub f read(
+  data: bytes,
+  hash: Hash,
+  what: string,
+  summed: boolean = false,
+): Result<Index, GitError> {
   let end = data.length() - hash.width()
   if end < 12 || data.slice(0, 4) != b"DIRC" { damaged(what, "it isn't an index")? }
   let version = data.read_u32_be(4)
@@ -433,7 +440,7 @@ pub f read(data: bytes, hash: Hash, what: string): Result<Index, GitError> {
   }
   // (With `index.skipHash`, there's none.)
   let sum = data.slice(end)
-  if sum != hash.zero().raw && hash.of(data.slice(0, end)) != sum {
+  if summed && sum != hash.zero().raw && hash.of(data.slice(0, end)) != sum {
     damaged(what, "it isn't what was written: its hash is another")?
   }
   let count = data.read_u32_be(8)
@@ -472,7 +479,7 @@ f entry_at(
 ): Result<(Entry, i32), GitError> {
   let flags_at = at + 40 + hash.width()
   if flags_at + 4 > end { damaged(what, "it ends partway through an entry")? }
-  let n = data.read_u32s_be(at, 10)
+  let n = f(i: i32): u32 = text::u32_at(data, at + 4 * i)
   let flags = data.read_u16_be(flags_at) as i32
   let is_extended = flags & EXTENDED != 0
   if is_extended && version < 3 { damaged(what, "an entry has flags that its version hasn't")? }
@@ -498,17 +505,17 @@ f entry_at(
   if path.length() == 0 || next > end { damaged(what, "an entry has no path, or doesn't end")? }
   let entry = Entry {
     path,
-    mode: n[6] as i32,
+    mode: n(6) as i32,
     id: Oid { raw: data.slice(at + 40, flags_at) },
     stage: (flags >> 12) & 3,
     seen: Seen {
-      changed: (n[0], n[1]),
-      modified: (n[2], n[3]),
-      device: n[4],
-      inode: n[5],
-      user: n[7],
-      group: n[8],
-      size: n[9],
+      changed: (n(0), n(1)),
+      modified: (n(2), n(3)),
+      device: n(4),
+      inode: n(5),
+      user: n(7),
+      group: n(8),
+      size: n(9),
     },
     assumed: flags & ASSUMED != 0,
     skipped: more & SKIPPED != 0,
@@ -681,7 +688,7 @@ test "a damaged index is an error" {
     for at in 0..sum {
       for bit in [1u8, 128u8] {
         let changed = data.slice(0, at) + [data[at] ^ bit].to_bytes() + data.slice(at + 1, sum)
-        assert(read(changed + data.slice(sum), Hash::Sha1, "it") is Result::Err)
+        assert(read(changed + data.slice(sum), Hash::Sha1, "it", summed=true) is Result::Err)
         // Even one whose hash is right gives an error or some entries, and never stops the program.
         let _ = read(changed + Hash::Sha1.of(changed), Hash::Sha1, "it")
       }

@@ -164,13 +164,13 @@ pub f run(
   )?
   let named = given.rest()
   if !order.all && named.length() == 0 {
-    let (clashes, _) = worktree::change(repo, top, f(index: Index) {
+    let (clashes, tree) = worktree::change(repo, top, f(index: Index) {
       let current = worktree::compare(repo, top, index, index.entries).await?
-      let now = with_trees(repo, worktree::refreshed(index, current)).await
-      (now, (index.conflicts(), true))
+      let (now, tree) = with_trees(repo, worktree::refreshed(index, current)).await
+      (now, (index.conflicts(), tree))
     }).await?
     if order.shows.length() == 0 { refuse(repo, clashes)? }
-    make(setup, repo, repo.index, Option::None, head, under, order, given, who).await?
+    make(setup, repo, repo.index, tree, Option::None, head, under, order, given, who).await?
   } else {
     fs::locked(repo.index, f(lock: Lock) {
       let from = time::now()
@@ -180,10 +180,10 @@ pub f run(
         let after =
           add::find(repo, top, before, add::Look { paths, others: false, any: true }).await?.index
         if order.shows.length() == 0 { refuse(repo, after.conflicts())? }
-        let after = with_trees(repo, after).await
+        let (after, tree) = with_trees(repo, after).await
         lock.fill(worktree::written(repo, top, before, after, from).await?).await?
         let own = repo.index + ".lock"
-        make(setup, repo, own, Option::Some(lock), head, under, order, given, who).await?
+        make(setup, repo, own, tree, Option::Some(lock), head, under, order, given, who).await?
       } else {
         let what = match under { Under::Merge => "merge", Under::Pick => "cherry-pick", _ => "" }
         if what != "" {
@@ -208,8 +208,9 @@ pub f run(
           fs::ours(own)
           let data = worktree::written(repo, top, index::EMPTY, part.index, from).await?
           io(file::write_bytes(own, data).await)?
-          let done =
-            make(setup, repo, own, Option::Some(lock), head, under, order, given, who).await
+          let lock = Option::Some(lock)
+          let none = Option::None
+          let done = make(setup, repo, own, none, lock, head, under, order, given, who).await
           let _ = file::remove(own).await
           fs::not_ours(own)
           done?
@@ -219,13 +220,19 @@ pub f run(
   }
 }
 
-// `index` with the trees that the commit is to have, so that nobody has to make those again. If they can't be made yet,
-// it stays as it is.
-f with_trees(repo: Repo, index: Index): Task<Index> =
+// `index` with the trees that the commit is to have, so that nobody has to make those again, and the one it's all in. If
+// they can't be made yet, it stays as it is.
+f with_trees(repo: Repo, index: Index): Task<(Index, Option<Oid>)> =
   match tree::write_index(repo.store, index).await {
-    Result::Ok(done) => done.index,
-    Result::Err(_) => index,
+    Result::Ok({ index, id }) => (index, Option::Some(id)),
+    Result::Err(_) => (index, Option::None),
   }
+
+// What says whether a file has been changed since. There's none if that can't be said.
+f stamp_of(path: string): Task<Option<(i64, u64, number)>> = match file::info(path).await {
+  Result::Ok(info) => Option::Some((info.modified_ns, info.inode, info.size)),
+  Result::Err(_) => Option::None,
+}
 
 // It's an error if there are conflicts.
 f refuse(repo: Repo, clashes: [bytes]): Result<boolean, GitError | ProcessError> =
@@ -385,12 +392,13 @@ f order_of(
   }
 }
 
-// Makes the commit of what's in the index file `file`. If it's not the repository's own, `lock` has what that's to be
-// after. It gives what we are to end with.
+// Makes the commit of what's in the index file `file`, whose tree is `known` unless a hook changes that. If it's not the
+// repository's own, `lock` has what that's to be after. It gives what we are to end with.
 f make(
   setup: Setup,
   repo: Repo,
   file: string,
+  known: Option<Oid>,
   lock: Option<Lock>,
   head: Head,
   under: Under,
@@ -403,8 +411,7 @@ f make(
   let before = revision::find(repo, "${old}^{tree}").await?
   let is_first = before is Option::None
   let telling = Telling { for_commit: true, before: old, is_first }
-  let tree_now = f(): Task<Result<Oid, GitError>> =
-    tree::write_index(repo.store, index::open(file, repo.hash).await?).await?.id
+  let stamp = stamp_of(file).await
   let nothing = tree::write(repo.store, []).await?
   let differs = f(tree: Oid): boolean = match before {
     Option::Some(before) => before != tree,
@@ -462,7 +469,11 @@ f make(
       let text = if order.signs { message::signed(text, who, comment=mark) } else { text }
       let comment = if comment == "" { free_comment(text)? } else { comment }
       let is_merge = order.amends && commit_of(repo, "HEAD").await?.parents.length() > 1
-      let tree = tree_now().await?
+      // (What's changed in the index after this, by another hook or while the message is written, isn't in the commit.)
+      let tree = match known {
+        Option::Some(id) where stamp is Option::Some && stamp_of(file).await == stamp => id,
+        _ => tree::write_index(repo.store, index::open(file, repo.hash).await?).await?.id,
+      }
       let path = repo.folder + "/COMMIT_EDITMSG"
       let more = if order.is_edited && order.has_status {
         below(setup, repo, order, given, telling, under, comment, author, committer).await?
@@ -533,7 +544,6 @@ f make(
               os::eprint("Aborting commit; you did not edit the message.")
               1
             } else {
-              let tree = tree_now().await?
               let (parents, extra, why) = parents_of(repo, order, head, under, setup.acts).await?
               let id = commit::write(repo.store, New {
                 tree,
@@ -1094,6 +1104,17 @@ test "runs hooks, which can stop it or change the message" {
     assert(run(setup, ["-q", "--amend", "--no-edit"]).await? == 0)
     let now = made.git(["rev-parse", "HEAD"]).await?.trim()
     assert(file::read(made.path + "/rewritten").await? == "${head.trim()} ${now}\n")
+    // What's added before a commit is in it, and what's added later is only in the index.
+    let adding = ["pre-commit", "prepare-commit-msg", "commit-msg"]
+    for (i, name) in adding.enumerate() {
+      for other in adding { hook(other, "exit 0").await? }
+      hook(name, "git add late${i}").await?
+      file::write("${made.path}/late${i}", "").await?
+      assert(run(setup, ["-q", "--allow-empty", "-m", "Late"]).await? == 0)
+      assert(made.git(["ls-files", "late${i}"]).await? != "", name)
+      let is_in = made.git(["ls-tree", "HEAD", "late${i}"]).await? != ""
+      assert(is_in == (name == "pre-commit"), name)
+    }
   }
 }
 

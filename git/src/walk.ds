@@ -5,6 +5,8 @@ use object::{ Kind, Links }
 use oid::{ Hash, Oid }
 use queue
 use queue::{ Queue }
+use stack
+use stack::{ Stack }
 use store
 use store::{ Store }
 
@@ -341,14 +343,15 @@ f met_unwanted(source: Source, s: Limiting, id: Oid): Task<Result<Limiting, GitE
 
 // `s` with `ids` unwanted, and all that's known to come before them.
 f mark(s: Limiting, ids: [Oid]): Limiting {
-  let marked = while m.left.length() > 0 |{ left: ids, unwanted: s.unwanted }| |m| {
-    let id = m.left[m.left.length() - 1]
-    let left = m.left.slice(0, m.left.length() - 1)
+  let left = Stack { items: ids, count: ids.length() }
+  let marked = while m.left.count > 0 |{ left, unwanted: s.unwanted }| |m| {
+    let id = m.left.items[m.left.count - 1]
+    let left = stack::without_last(m.left)
     if m.unwanted.has(id) {
       { left, unwanted: m.unwanted }
     } else {
       let parents = match s.known.get(id) { Option::Some(parents) => parents, Option::None => [] }
-      { left: left + parents, unwanted: m.unwanted.set(id, true) }
+      { left: stack::with_all(left, parents), unwanted: m.unwanted.set(id, true) }
     }
   }
   Limiting { ...s, unwanted: marked.unwanted }
@@ -379,7 +382,7 @@ f first_wanted(s: Limiting): Option<Oid> {
   match found { Option::Some(one) => Option::Some(one.item.id), Option::None => Option::None }
 }
 
-struct Sorting { children: [i32], stack: [i32], waiting: Queue<i32>, sorted: [Step] }
+struct Sorting { children: [i32], stack: Stack<i32>, waiting: Queue<i32>, sorted: [Step] }
 
 // `steps`, with none before all of those it's a parent of. If `dated`, the latest that can be is
 // next each time. Otherwise it's a parent of the last one, if that can be.
@@ -393,7 +396,11 @@ f in_order(steps: [Step], dated: boolean): [Step] {
   let tips = for at in 0..steps.length() where children[at] == 0 { at }
   let start = Sorting {
     children,
-    stack: if dated { [] } else { tips.reverse() },
+    stack: if dated {
+      Stack {}
+    } else {
+      Stack { items: tips.reverse(), count: tips.length() }
+    },
     waiting: if dated {
       for at in tips |Queue {}| |all| queue::with(all, steps[at].links.time, at)
     } else {
@@ -401,28 +408,34 @@ f in_order(steps: [Step], dated: boolean): [Step] {
     },
     sorted: [],
   }
-  let done = while s.stack.length() > 0 || s.waiting.count > 0 |start| |s| {
-    let last = s.stack.length() - 1
-    let step = steps[if dated { s.waiting.items[0].item } else { s.stack[last] }]
-    let taken = if dated {
-      Sorting { ...s, waiting: queue::without_first(s.waiting) }
-    } else {
-      Sorting { ...s, stack: s.stack.slice(0, last) }
+  // (Each of these is put to in place, as nothing else has it any more by then. There can be very many commits.)
+  let done = while s.stack.count > 0 || s.waiting.count > 0 |start| |s| {
+    let step = steps[if dated { s.waiting.items[0].item } else { s.stack.items[s.stack.count - 1] }]
+    let { children, stack, waiting, sorted } = s
+    let taken = Sorting {
+      children,
+      stack: if dated { stack } else { stack::without_last(stack) },
+      waiting: if dated { queue::without_first(waiting) } else { waiting },
+      sorted: sorted.push(step),
     }
-    let on = for id in step.links.parents |taken| |s| match places.get(id) {
+    for id in step.links.parents |taken| |s| match places.get(id) {
       Option::Some(at) => {
-        let counted = Sorting { ...s, children: s.children.set(at, s.children[at] - 1) }
-        if s.children[at] != 1 {
-          counted
-        } else if dated {
-          Sorting { ...counted, waiting: queue::with(s.waiting, steps[at].links.time, at) }
-        } else {
-          Sorting { ...counted, stack: s.stack.push(at) }
+        let { children, stack, waiting, sorted } = s
+        let left = children[at] - 1
+        let is_next = left == 0
+        Sorting {
+          children: children.set(at, left),
+          stack: if is_next && !dated { stack::with(stack, at) } else { stack },
+          waiting: if is_next && dated {
+            queue::with(waiting, steps[at].links.time, at)
+          } else {
+            waiting
+          },
+          sorted,
         }
       },
       Option::None => s,
     }
-    Sorting { ...on, sorted: on.sorted.push(step) }
   }
   done.sorted
 }

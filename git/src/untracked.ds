@@ -54,7 +54,14 @@ struct Walk {
 
 struct State { most: i32, found: Others }
 
-pub f find(repo: Repo, top: string, index: Index, look: Look): Task<Result<Others, GitError>> {
+// `files` are some that are known to be there, and in the index: there's no need to look at them again.
+pub f find(
+  repo: Repo,
+  top: string,
+  index: Index,
+  look: Look,
+  files: [bytes] = [],
+): Task<Result<Others, GitError>> {
   let walk = Walk {
     repo,
     top,
@@ -62,7 +69,7 @@ pub f find(repo: Repo, top: string, index: Index, look: Look): Task<Result<Other
     look,
     any_case: repo.config.is_on("core.ignorecase", false),
     within: look.paths.common(),
-    known: listed(top, index, look).await?,
+    known: listed(top, index, look, files).await?,
   }
   let rules = if look.standard { ignore::standard(repo).await? } else { [] }
   let start = Others { files: [], ignored: [], closed: [] }
@@ -91,22 +98,29 @@ f listed(
   top: string,
   index: Index,
   look: Look,
+  files: [bytes],
 ): Task<Result<Map<bytes,Result<[Listed], FileError>>, GitError>> {
   let within = look.paths.common()
   let start: { all: Map<bytes, boolean>, last: bytes } = { all: [b"": true], last: b"" }
   let folders = for entry in index.entries |start| |s| {
-    let own = worktree::folder_of(entry.path)
-    if own == s.last {
+    if worktree::is_right_in(entry.path, s.last) {
       s
     } else {
-      let all = for folder in index::folders_of(entry.path) |s.all| |all|
-        all.set(folder + b"/", true)
-      { all, last: own }
+      let { all } = s
+      let all = for folder in index::folders_of(entry.path) |all| |all| all.set(folder + b"/", true)
+      { all, last: worktree::folder_of(entry.path) }
     }
   }
   let wanted = for folder in folders.all.keys() where folder.length() >= within.length()
     && (folder.length() == 0 || look.paths.may_have(without_slash(folder))) { folder }
-  let found = fs::lists(for folder in wanted { "${top}/".to_bytes() + folder }).await?
+  // (The rules in a `.gitignore` are needed even if it's known.)
+  let known = (for path in files where !path.ends_with(b".gitignore") {
+    "${top}/".to_bytes() + path
+  }).to_set()
+  let found = fs::lists(
+    for folder in wanted { "${top}/".to_bytes() + folder },
+    skips=f(path) = known.has(path),
+  ).await?
   let none: Map<bytes,Result<[Listed], FileError>> = [:]
   for i in 0..wanted.length() |none| |all| all.set(wanted[i], found[i])
 }
