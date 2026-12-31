@@ -344,7 +344,7 @@ f ends_as_it_should(one: Packed, hash: Hash): Task<Result<boolean, GitError>> {
   let width = hash.width() as i64
   let last = f(path: string, before: i64): Task<Result<bytes, GitError>> {
     let size = io(file::info(path).await)?.size as i64
-    kept::kept(path, false).read_at(size - before * width, width).await?
+    kept::kept(path, false, size).await.read_at(size - before * width, width).await?
   }
   last(one.path + ".pack", 1i64).await? == last(one.path + ".idx", 2i64).await?
 }

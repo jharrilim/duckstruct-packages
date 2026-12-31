@@ -3,7 +3,7 @@ use attributes
 use attributes::{ Attributes }
 use convert
 use convert::{ Added }
-use error::{ GitError, fail, io, need }
+use error::{ GitError, fail, io }
 use file
 use file::{ FileKind, Info }
 use fs
@@ -71,34 +71,33 @@ pub f compare(
   entries: [Entry],
 ): Task<Result<[Current], GitError>> {
   let trust = trust(repo)
-  let infos = infos_of(top, for entry in entries { entry.path }).await
-  let quick = for i in 0..entries.length() { at_a_glance(trust, index, entries[i], infos[i]) }
+  let glance = f(i: i32, info: Option<Info>): Option<Current> =
+    at_a_glance(trust, index, entries[i], info)
+  let quick = each_info(top, for entry in entries { entry.path }, glance).await
   // What's left are the files that have to be read.
-  let folders: Map<bytes, boolean> = [:]
-  let folders = for i in 0..entries.length() where (quick[i] is Option::None) |folders| |all|
-    all.set(folder_of(entries[i].path), true)
-  let attributes = if folders.length() == 0 {
-    attributes::NONE
+  let unsure = for i in 0..entries.length() where quick[i] is Option::None { entries[i] }
+  let read = if unsure.length() == 0 {
+    NONE_YET
   } else {
-    attributes::read(repo, top, index, folders.keys()).await?
+    let folders: Map<bytes, boolean> = [:]
+    let folders = for entry in unsure |folders| |all| all.set(folder_of(entry.path), true)
+    let attributes = attributes::read(repo, top, index, folders.keys()).await?
+    let infos = infos_of(top, for entry in unsure { entry.path }).await
+    let slow = for i in 0..unsure.length() { { entry: unsure[i], info: infos[i] } }
+    fs::each(
+      slow,
+      f(
+        one: { entry: Entry, info: Option<Info> },
+      ): Task<Result<Current, GitError>> = match one.info {
+        Option::Some(info) => read_one(repo, top, trust, index, attributes, one.entry, info).await?,
+        Option::None => GONE,
+      },
+    ).await?
   }
-  let slow = for i in 0..entries.length() where quick[i] is Option::None
-    && infos[i] is Option::Some {
-    { entry: entries[i], info: infos[i] }
-  }
-  let read = fs::each(
-    slow,
-    f(one: { entry: Entry, info: Option<Info> }) =
-      read_one(repo, top, trust, index, attributes, one.entry, one.info),
-  ).await?
   let start = { all: NONE_YET, at: 0i32 }
-  (for i in 0..entries.length() |start| |s| match quick[i] {
+  (for one in quick |start| |s| match one {
     Option::Some(current) => { ...s, all: s.all.push(current) },
-    Option::None => if infos[i] is Option::Some {
-      { all: s.all.push(read[s.at]), at: s.at + 1 }
-    } else {
-      { ...s, all: s.all.push(GONE) }
-    },
+    Option::None => { all: s.all.push(read[s.at]), at: s.at + 1 },
   }).all
 }
 
@@ -112,7 +111,11 @@ pub f files_of(entries: [Entry], current: [Current]): [bytes] = for (
   && current[i].mode != object::SUBMODULE { entry.path }
 
 // What's at each of `paths`, unless that's nothing, or it's reached through a link.
-pub f infos_of(top: string, paths: [bytes]): Task<[Option<Info>]> {
+pub f infos_of(top: string, paths: [bytes]): Task<[Option<Info>]> =
+  each_info(top, paths, f(_: i32, info: Option<Info>) = info).await
+
+// What `make` makes of each of these, with where it is in `paths`.
+f each_info<T>(top: string, paths: [bytes], make: f(i32, Option<Info>): T): Task<[T]> {
   let none: Map<bytes, boolean> = [:]
   // (Most are in the same folder as the one before.)
   let parents = (for path in paths |{ all: none, last: b"" }| |s| if is_right_in(path, s.last) {
@@ -128,8 +131,9 @@ pub f infos_of(top: string, paths: [bytes]): Task<[Option<Info>]> {
     }
   }).all
   let folders = parents.keys().sort()
+  let start = place(top, b"")
   let their =
-    fs::infos(for folder in folders { place(top, folder.slice(0, folder.length() - 1)) }).await
+    fs::infos(for folder in folders { start + folder.slice(0, folder.length() - 1) }).await
   let real: Map<bytes, boolean> = [b"": true]
   let real = for i in 0..folders.length() |real| |all| {
     let outer = folder_of(folders[i].slice(0, folders[i].length() - 1))
@@ -139,17 +143,24 @@ pub f infos_of(top: string, paths: [bytes]): Task<[Option<Info>]> {
     }
     if is_real { all.set(folders[i], true) } else { all }
   }
-  let infos = fs::infos(for path in paths { place(top, path) }).await
-  let nothing: [Option<Info>] = []
-  (for i in 0..paths.length() |{ all: nothing, last: b"", is_real: true }| |s| {
-    let is_same = is_right_in(paths[i], s.last)
-    let folder = if is_same { s.last } else { folder_of(paths[i]) }
-    let is_real = if is_same { s.is_real } else { real.has(folder) }
-    let own = match infos[i] {
-      Result::Ok(info) where is_real => Option::Some(info),
-      _ => Option::None,
+  // (In lots, as one is looked for while there's time to go through another. Each is enough for several threads.)
+  let looks = for some in paths.chunks(4096) {
+    file::infos(for path in some { start + path }, follow_links=false)
+  }
+  let nothing: [T] = []
+  (for look in looks |{ all: nothing, last: b"", is_real: true }| |s| {
+    let infos = look.await
+    for info in infos |s| |s| {
+      let i = s.all.length()
+      let is_same = is_right_in(paths[i], s.last)
+      let folder = if is_same { s.last } else { folder_of(paths[i]) }
+      let is_real = if is_same { s.is_real } else { real.has(folder) }
+      let own = match info {
+        Result::Ok(info) where is_real => Option::Some(info),
+        _ => Option::None,
+      }
+      { all: s.all.push(make(i, own)), last: folder, is_real }
     }
-    { all: s.all.push(own), last: folder, is_real }
   }).all
 }
 
@@ -228,9 +239,8 @@ f read_one(
   index: Index,
   attributes: Attributes,
   entry: Entry,
-  there: Option<Info>,
+  info: Info,
 ): Task<Result<Current, GitError>> {
-  let info = need(there, GitError::NotFound { what: "`${entry.path.to_text_lossy()}`" })?
   let mode = mode_of(trust, info, entry.mode)
   if mode == object::SUBMODULE {
     let id = submodule_head(top, entry.path, repo.hash).await?
@@ -325,7 +335,9 @@ pub f is_stale(
   is_stale || current[i].seen is Option::Some || index.is_too_new(index.entries[i])
 
 // The index with what `compare` found out: what files are like now, for those that are as it says.
-pub f refreshed(index: Index, current: [Current]): Index {
+pub f refreshed(index: Index, current: [Current]): Index = if !is_stale(index, current) {
+  index
+} else {
   let entries = for i in 0..index.entries.length() {
     let entry = index.entries[i]
     match current[i].seen {

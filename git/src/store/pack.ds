@@ -52,7 +52,7 @@ let MAGIC = b"\xfftOc\x00\x00\x00\x02"
 
 f read_index(path: string, hash: Hash, keeps: boolean): Task<Result<PackIndex, GitError>> {
   let size = io(file::info(path).await)?.size as i64
-  let file = kept::kept(path, keeps)
+  let file = kept::kept(path, keeps, size).await
   let start = file.read_at(0i64, 1032i64).await?
   let version = if start.starts_with(MAGIC) { 2 } else { 1 }
   let head = if version == 2 { 8 } else { 0 }

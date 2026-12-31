@@ -56,6 +56,17 @@ pub f open(folder: string, hash: Hash): Refs = Refs { folder, hash, packed: shar
 // to a ref that isn't there.
 pub struct Listed { refs: [Ref], broken: [string], empty: [string] = [] }
 
+// The log of a ref, as its file has it. What a line says is only looked at once that's asked for.
+pub struct Log { lines: [bytes], hash: Hash, path: string }
+
+impl Log {
+  f length(self): i32 = self.lines.length()
+
+  // What was logged last is at 0.
+  f at(self, at: i32): Result<Logged, GitError> =
+    logged(self.lines[self.lines.length() - 1 - at], self.hash, self.path)?
+}
+
 impl Refs {
   // What the ref `name` holds. `name` is all of it, such as `refs/heads/main`.
   f read(self, name: string): Task<Result<Option<Target>, GitError>> = if !is_valid(name) {
@@ -115,17 +126,20 @@ impl Refs {
 
   // What the ref `name` has been, the newest first. There's none if that isn't being kept.
   f log(self, name: string): Task<Result<[Logged], GitError>> {
+    let log = self.lines_of(name).await?
+    for at in 0..log.length() { log.at(at)? }
+  }
+
+  // The same, for when only some of it's needed.
+  f lines_of(self, name: string): Task<Result<Log, GitError>> {
     let path = "${self.folder}/logs/${name}"
     let read = if is_valid(name) {
       io_if_there(file::read_bytes(path).await)?
     } else {
       Option::None
     }
-    match read {
-      Option::Some(data) =>
-        (for line in text::lines(data) { logged(line, self.hash, path)? }).reverse(),
-      Option::None => [],
-    }
+    let lines = match read { Option::Some(data) => text::lines(data), Option::None => [] }
+    Log { lines, hash: self.hash, path }
   }
 }
 

@@ -6,7 +6,7 @@ use git::format
 use git::format::{ Manner, Move }
 use git::history
 use git::object::{ Kind }
-use git::refs::{ Logged, Target }
+use git::refs::{ Log, Logged, Target }
 use git::repository::{ Repo }
 use git::revision
 use git::walk
@@ -17,9 +17,16 @@ use root::src::asked::{ Request }
 use root::src::commits
 use root::src::commits::{ Showing, Shown }
 
-// What a ref has been, and how much of it has been shown. Unless it was asked for by a number, its changes may be named by
+// What a ref has been, how much of it has been shown, and the next one, unless that was all. Unless it was asked for by a number, its changes may be named by
 // when they were.
-struct Moves { name: string, log: [Logged], at: i32, is_dated: boolean, is_numbered: boolean }
+struct Moves {
+  name: string,
+  log: Log,
+  at: i32,
+  next: Option<Logged> = Option::None,
+  is_dated: boolean,
+  is_numbered: boolean,
+}
 
 f bad<T>(why: string): Result<T, GitError> = Result::Err(GitError::Invalid { why })
 
@@ -64,15 +71,15 @@ f moves(repo: Repo, name: string): Task<Result<Option<Moves>, GitError>> {
       _ => "HEAD",
     }
   }
-  let none: [Logged] = []
-  let found = for start in ["", "refs/", "refs/heads/"] |none| |log|
-    if log.length() > 0 { log } else { repo.refs.log(start + own).await? }
+  let first = repo.refs.lines_of(own).await?
+  let found = for start in ["refs/", "refs/heads/"] |first| |log|
+    if log.length() > 0 { log } else { repo.refs.lines_of(start + own).await? }
   // (A branch goes by the name it was given, and anything else by its whole one.)
   let (own, log) = if found.length() > 0 {
     (own, found)
   } else {
     match revision::log_of(repo, own).await? {
-      Option::Some(name) => (name, repo.refs.log(name).await?),
+      Option::Some(name) => (name, repo.refs.lines_of(name).await?),
       Option::None => (own, found),
     }
   }
@@ -81,10 +88,7 @@ f moves(repo: Repo, name: string): Task<Result<Option<Moves>, GitError>> {
     Option::Some(number) => number as i32,
     Option::None => {
       let time = date::parse(inside, date::now())?
-      match log.position(f(one) = one.by.time <= time) {
-        Option::Some(at) => at,
-        Option::None => log.length(),
-      }
+      while at < log.length() && log.at(at)?.by.time > time |0i32| |at| at + 1
     },
   }
   if at < log.length() {
@@ -97,11 +101,12 @@ f moves(repo: Repo, name: string): Task<Result<Option<Moves>, GitError>> {
   }
 }
 
-// Goes on to the next one that led to a commit.
-f settled(repo: Repo, moves: Moves): Task<Result<Moves, GitError>> {
-  let at = while at < moves.log.length() && !is_commit(repo, moves.log[at]).await? |moves.at| |at|
+// Goes on to the first one from `at` that led to a commit.
+f settled(repo: Repo, moves: Moves, at: i32): Task<Result<Moves, GitError>> {
+  let at = while at < moves.log.length() && !is_commit(repo, moves.log.at(at)?).await? |at| |at|
     at + 1
-  Moves { ...moves, at }
+  let next = if at < moves.log.length() { Option::Some(moves.log.at(at)?) } else { Option::None }
+  Moves { ...moves, at, next }
 }
 
 f is_commit(repo: Repo, one: Logged): Task<Result<boolean, GitError>> =
@@ -124,20 +129,21 @@ pub f write(
   }
   let nothing: [Moves] = []
   let all = for one in found |nothing| |all| match one {
-    Option::Some(one) => all.push(settled(repo, one).await?),
+    Option::Some(one) => all.push(settled(repo, one, one.at).await?),
     Option::None => all,
   }
   let choice = request.choice
   let source = Source { ...revision::source_of(repo), keeps: true }
-  let done = while s.shown.count < s.end && s.all.any(f(one) = one.at < one.log.length()) |{
+  let done = while s.shown.count < s.end && s.all.any(f(one) = one.next is Option::Some) |{
     all,
     shown: start,
     skipped: 0i32,
     end: if choice.most < 0 { 2147483647i32 } else { choice.most },
   }| |s| {
     // The latest of them all.
-    let time = f(one: Moves): i64 = one.log[one.at].by.time
-    let next = for i in 0..s.all.length() |-1i32| |best| if s.all[i].at >= s.all[i].log.length() {
+    let time = f(one: Moves): i64 =
+      match one.next { Option::Some(next) => next.by.time, Option::None => 0i64 }
+    let next = for i in 0..s.all.length() |-1i32| |best| if s.all[i].next is Option::None {
       best
     } else if best < 0 || time(s.all[i]) > time(s.all[best]) {
       i
@@ -145,9 +151,9 @@ pub f write(
       best
     }
     let own = s.all[next]
-    let one = own.log[own.at]
+    let one = own.log.at(own.at)?
     let step = walk::narrowed_at(source, request.route, one.to).await?
-    let all = s.all.set(next, settled(repo, Moves { ...own, at: own.at + 1 }).await?)
+    let all = s.all.set(next, settled(repo, own, own.at + 1).await?)
     let is_since = match request.route.since {
       Option::Some(time) => one.by.time >= time,
       Option::None => true,

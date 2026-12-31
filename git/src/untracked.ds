@@ -1,9 +1,8 @@
 // What's in the working tree but not in the index.
 use error::{ GitError }
 use file
-use file::{ FileKind }
+use file::{ FileKind, Listed }
 use fs
-use fs::{ Listed }
 use ignore
 use ignore::{ Rule }
 use index
@@ -69,7 +68,7 @@ pub f find(
     look,
     any_case: repo.config.is_on("core.ignorecase", false),
     within: look.paths.common(),
-    known: listed(top, index, look, files).await?,
+    known: listed(top, index, look, files).await,
   }
   let rules = if look.standard { ignore::standard(repo).await? } else { [] }
   let start = Others { files: [], ignored: [], closed: [] }
@@ -99,7 +98,7 @@ f listed(
   index: Index,
   look: Look,
   files: [bytes],
-): Task<Result<Map<bytes,Result<[Listed], FileError>>, GitError>> {
+): Task<Map<bytes,Result<[Listed], FileError>>> {
   let within = look.paths.common()
   let start: { all: Map<bytes, boolean>, last: bytes } = { all: [b"": true], last: b"" }
   let folders = for entry in index.entries |start| |s| {
@@ -114,15 +113,14 @@ f listed(
   let wanted = for folder in folders.all.keys() where folder.length() >= within.length()
     && (folder.length() == 0 || look.paths.may_have(without_slash(folder))) { folder }
   // (The rules in a `.gitignore` are needed even if it's known.)
-  let known = (for path in files where !path.ends_with(b".gitignore") {
-    "${top}/".to_bytes() + path
-  }).to_set()
-  let found = fs::lists(
-    for folder in wanted { "${top}/".to_bytes() + folder },
-    skips=f(path) = known.has(path),
-  ).await?
+  let known = (for path in files where !path.ends_with(b".gitignore") { path }).to_set()
+  let start = worktree::place(top, b"")
+  let found = file::entries(for folder in wanted { start + folder }).await
   let none: Map<bytes,Result<[Listed], FileError>> = [:]
-  for i in 0..wanted.length() |none| |all| all.set(wanted[i], found[i])
+  for (folder, listed) in wanted.zip(found) |none| |all| all.set(folder, match listed {
+    Result::Ok(all) => Result::Ok(for one in all where !known.has(folder + one.name) { one }),
+    Result::Err(error) => Result::Err(error),
+  })
 }
 
 pub f without_slash(path: bytes): bytes =
@@ -162,7 +160,7 @@ f folder(
   } else {
     match walk.known.get(base) {
       Option::Some(listed) => listed,
-      Option::None => (fs::lists([whole]).await?)[0],
+      Option::None => (file::entries([whole]).await)[0],
     }
   }
   match listed {

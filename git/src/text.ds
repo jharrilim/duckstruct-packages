@@ -10,13 +10,6 @@ pub f find(data: bytes, byte: u8, at: i32): i32 {
   if end < length { end } else { -1 }
 }
 
-// The number at `at`, with its highest byte first. It's quicker than `read_u32_be`, which matters where there are many.
-pub f u32_at(data: bytes, at: i32): u32 =
-  (data[at] as u32) << 24
-    | (data[at + 1] as u32) << 16
-    | (data[at + 2] as u32) << 8
-    | (data[at + 3] as u32)
-
 // Where the line from `at` ends: at its newline, or the end of `data`.
 pub f line_end(data: bytes, at: i32): i32 {
   let end = find(data, NEWLINE, at)

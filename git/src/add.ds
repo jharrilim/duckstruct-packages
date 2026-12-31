@@ -43,24 +43,36 @@ pub struct Added {
 // What becomes of `index`. The objects it needs are kept, unless we're only asking.
 pub f find(repo: Repo, top: string, index: Index, look: Look): Task<Result<Added, GitError>> {
   within_reach(top, index, look.paths).await?
-  let others = if look.others {
-    untracked::find(repo, top, index, untracked::Look {
-      paths: look.paths,
-      folded: false,
-      ignored: if look.forced { Ignored::Hidden } else { Ignored::Named },
-      standard: !look.forced,
-    }).await?
-  } else {
-    Others { files: [], ignored: [], closed: [] }
-  }
-  if !look.any { all_there(top, index, look.paths, others.files).await? }
-
   let entries = for entry in index.entries where status::matches(
     look.paths,
     entry.path,
     entry.mode,
   ) { entry }
-  let current = worktree::compare(repo, top, index, entries).await?
+  // (If it can't be told, what's wrong with the paths is said first.)
+  let compared = worktree::compare(repo, top, index, entries).await
+  let there = match compared {
+    Result::Ok(current) => worktree::files_of(entries, current),
+    Result::Err(_) => [],
+  }
+  let others = if look.others {
+    untracked::find(
+      repo,
+      top,
+      index,
+      untracked::Look {
+        paths: look.paths,
+        folded: false,
+        ignored: if look.forced { Ignored::Hidden } else { Ignored::Named },
+        standard: !look.forced,
+      },
+      files=there,
+    ).await?
+  } else {
+    Others { files: [], ignored: [], closed: [] }
+  }
+  if !look.any { all_there(top, index, look.paths, others.files).await? }
+
+  let current = compared?
   let none: [bytes] = []
   let start = { gone: none, changed: none }
   let known = for i in 0..entries.length() |start| |s| {

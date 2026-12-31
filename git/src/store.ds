@@ -260,7 +260,7 @@ f graph_of(store: Store): Task<Result<[Graph], GitError>> {
   } else if now.looked {
     now.all
   } else {
-    let all = match graph::open(store.folders, store.hash).await? {
+    let all = match graph::open(store.folders, store.hash, keeps=store.keeps).await? {
       Option::Some(graph) => [graph],
       Option::None => [],
     }
@@ -576,8 +576,13 @@ test "finds the packs another program made meanwhile, and what's borrowed" {
 }
 
 // All of `ids`, asked for in every way there is.
-f read_all(folder: string, ids: [Oid], hash: Hash): Task<Result<[Object], GitError>> {
-  let store = open(folder, hash).await?
+f read_all(
+  folder: string,
+  ids: [Oid],
+  hash: Hash,
+  keeps: boolean = false,
+): Task<Result<[Object], GitError>> {
+  let store = Store { ...open(folder, hash).await?, keeps }
   store.matching("").await?
   for id in ids {
     store.about(id).await?
@@ -619,9 +624,11 @@ test "a damaged pack gives an error, or what was there" {
         let cut = for at in 0..good.length() where at % 29 == 0 { good.slice(0, at) }
         for bad in flipped + cut {
           file::write_bytes(path, bad).await?
-          match read_all(folder, ids, hash).await {
-            Result::Ok(objects) => assert(objects == right),
-            Result::Err(_) => {},
+          for keeps in [false, true] {
+            match read_all(folder, ids, hash, keeps=keeps).await {
+              Result::Ok(objects) => assert(objects == right),
+              Result::Err(_) => {},
+            }
           }
         }
         file::write_bytes(path, good).await?

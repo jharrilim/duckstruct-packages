@@ -30,13 +30,17 @@ struct Layer {
 }
 
 // The graph in the first of the `objects` folders that has one. One that's damaged is as if it weren't there: it's only
-// there to be quick.
-pub f open(folders: [string], hash: Hash): Task<Result<Option<Graph>, GitError>> {
+// there to be quick. With `keeps`, only what's looked at of it is read: see `Kept`.
+pub f open(
+  folders: [string],
+  hash: Hash,
+  keeps: boolean = false,
+): Task<Result<Option<Graph>, GitError>> {
   let none: Option<Graph> = Option::None
   for folder in folders |none| |found| if found is Option::Some {
     found
   } else {
-    match in_folder(folder, hash).await {
+    match in_folder(folder, hash, keeps=keeps).await {
       Result::Ok(found) => found,
       Result::Err(GitError::Damaged) => none,
       Result::Err(error) => Result::Err(error)?,
@@ -44,9 +48,13 @@ pub f open(folders: [string], hash: Hash): Task<Result<Option<Graph>, GitError>>
   }
 }
 
-pub f in_folder(objects: string, hash: Hash): Task<Result<Option<Graph>, GitError>> {
+pub f in_folder(
+  objects: string,
+  hash: Hash,
+  keeps: boolean = false,
+): Task<Result<Option<Graph>, GitError>> {
   let start = Graph { hash, layers: [] }
-  match with_layer(start, objects + "/info/commit-graph").await? {
+  match with_layer(start, objects + "/info/commit-graph", keeps).await? {
     Option::Some(graph) => Option::Some(graph),
     Option::None => {
       let folder = objects + "/info/commit-graphs"
@@ -59,7 +67,7 @@ pub f in_folder(objects: string, hash: Hash): Task<Result<Option<Graph>, GitErro
               why: "a line isn't an id",
             })?,
           }
-          match with_layer(graph, "${folder}/graph-${id}.graph").await? {
+          match with_layer(graph, "${folder}/graph-${id}.graph", keeps).await? {
             Option::Some(graph) => graph,
             Option::None => Result::Err(GitError::Damaged {
               what: folder + "/commit-graph-chain",
@@ -74,8 +82,8 @@ pub f in_folder(objects: string, hash: Hash): Task<Result<Option<Graph>, GitErro
 }
 
 // `graph` with the file `path` after those it has, if there's such a file.
-f with_layer(graph: Graph, path: string): Task<Result<Option<Graph>, GitError>> =
-  match io_if_there(file::read_bytes(path).await)? {
+f with_layer(graph: Graph, path: string, keeps: boolean): Task<Result<Option<Graph>, GitError>> =
+  match io_if_there((if keeps { file::map(path) } else { file::read_bytes(path) }).await)? {
     Option::Some(data) => {
       let first = match graph.layers.last() {
         Option::Some(layer) => layer.first + layer.count,

@@ -128,7 +128,8 @@ f shown(
         others: Others { files: [], ignored: [], closed: [] },
         index: worktree::refreshed(index, current),
         from,
-        fresher: worktree::is_stale(index, current),
+        // (Git leaves the ones that are too new to be told for `status`.)
+        fresher: current.any(f(one) = one.seen is Option::Some),
       }).await
     }
     if sides.length() == 1 {

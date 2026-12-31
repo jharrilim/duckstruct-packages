@@ -79,6 +79,11 @@ pub f run(
   let zero = given.on("zero")
   let marks_assumed = given.on("assumed")
   let has_tags = given.on("tags") || marks_assumed
+  let name = f(path: bytes): bytes = if zero {
+    paths::relative(path, from.to_bytes()) + b"\0"
+  } else {
+    paths::shown(repo, path, from) + b"\n"
+  }
   let line = f(out: Out, tag: string, entry: Option<Entry>, path: bytes) {
     let head = match entry {
       Option::Some(entry) => if stage {
@@ -92,12 +97,7 @@ pub f run(
     let is_assumed =
       marks_assumed && match entry { Option::Some(entry) => entry.assumed, Option::None => false }
     let tag = if !has_tags { "" } else if is_assumed { tag.to_lowercase() + " " } else { tag + " " }
-    let name = if zero {
-      paths::relative(path, from.to_bytes()) + b"\0"
-    } else {
-      paths::shown(repo, path, from) + b"\n"
-    }
-    out.put(if has_tags || stage { (tag + head).to_bytes() + name } else { name })?
+    out.put(if has_tags || stage { (tag + head).to_bytes() + name(path) } else { name(path) })?
   }
 
   let look = Look {
@@ -140,7 +140,15 @@ pub f run(
     []
   }
   let once = given.on("deduplicate") && !has_tags && !stage
-  let done = for i in 0..chosen.length() |{ out: start, last: b"" }| |s| {
+  // (With nothing to say of any but its name, there's no need to think about each.)
+  let is_plain = cached && !has_tags && !stage && !once && !deleted && !modified
+  let start = if !is_plain {
+    start
+  } else {
+    for some in chosen.chunks(1000) |start| |out|
+      out.put((for entry in some { name(entry.path) }).join(b""))?
+  }
+  let done = for i in 0..chosen.length() where !is_plain |{ out: start, last: b"" }| |s| {
     let entry = chosen[i]
     let its = if cached || stage && (!unmerged || entry.stage > 0) {
       [if entry.stage > 0 { "M" } else if entry.skipped { "S" } else { "H" }]

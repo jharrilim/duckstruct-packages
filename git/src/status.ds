@@ -214,7 +214,14 @@ pub f changed(
   look: Look,
 ): Task<Result<[Row], GitError>> {
   let none: [Row] = []
-  let rows = for i in 0..index.entries.length() where is_asked(index.entries[i]) |none| |rows| {
+  // (Most are as they were. In a submodule there may be more to say.)
+  let may_differ = f(i: i32): boolean =
+    !current[i].same
+      || index.entries[i].stage > 0
+      || index.entries[i].intended
+      || index.entries[i].mode == object::SUBMODULE
+  let rows = for i in 0..index.entries.length() where may_differ(i)
+    && is_asked(index.entries[i]) |none| |rows| {
     let entry = index.entries[i]
     // (Git shows a pipe, or anything else that's odd, as a file.)
     let now = if current[i].mode == worktree::ODD {

@@ -106,9 +106,14 @@ impl Index {
 
   // All that it has for this path: more than one if there's a conflict.
   f stages(self, path: bytes): [Entry] {
-    let from = self.place(path)
-    let to = while i < self.entries.length() && self.entries[i].path == path |from| |i| i + 1
+    let (from, to) = self.place_of(path)
     self.entries.slice(from, to)
+  }
+
+  // Where those start, and where they end.
+  f place_of(self, path: bytes): (i32, i32) {
+    let from = self.place(path)
+    (from, while i < self.entries.length() && self.entries[i].path == path |from| |i| i + 1)
   }
 
   // Whether it has anything in the folder `path`.
@@ -153,13 +158,12 @@ impl Index {
       } else if first > 0 {
         { ...s, j: s.j + 1, all: without(s.all, of[s.j].path) }
       } else {
-        let (one, other) = (self.entries[s.i], of[s.j])
         let is_same =
-          one.id == other.id
-            && one.mode == other.mode
-            && one.stage == other.stage
-            && one.intended == other.intended
-        let all = if is_same { s.all } else { without(s.all, one.path) }
+          self.entries[s.i].id == of[s.j].id
+            && self.entries[s.i].mode == of[s.j].mode
+            && self.entries[s.i].stage == of[s.j].stage
+            && self.entries[s.i].intended == of[s.j].intended
+        let all = if is_same { s.all } else { without(s.all, self.entries[s.i].path) }
         { i: s.i + 1, j: s.j + 1, all }
       }
     }
@@ -199,15 +203,31 @@ impl Index {
     ) |all| |all| all.set(folder, true)
     let files: Map<bytes, boolean> = [:]
     let files = for entry in added |files| |all| all.set(entry.path, true)
-    let stays = f(entry: Entry) =
-      !changes.has(entry.path)
-        && !folders.has(entry.path)
-        && !(files.length() > 0 && folders_of(entry.path).any(f(one) = files.has(one)))
-    let sides = for entry in self.entries where entry.stage > 0 && !stays(entry) { entry }
+    // Where the entries are that give way.
+    let same = for path in paths + folders.keys() { self.place_of(path) }
+    let inside = for path in files.keys() { self.range(path) }
+    let gone = (for part in same + inside where part.0 < part.1 { part }).sort_by(f(part) = part.0)
+    let none: [Entry] = []
+    let start = { part: 0i32, kept: none, sides: none }
+    let done = if gone.length() == 0 {
+      { ...start, kept: self.entries }
+    } else {
+      for i in 0..self.entries.length() |start| |s| {
+        let part = while n < gone.length() && gone[n].1 <= i |s.part| |n| n + 1
+        let entry = self.entries[i]
+        if part == gone.length() || gone[part].0 > i {
+          { ...s, part, kept: s.kept.push(entry) }
+        } else if entry.stage > 0 {
+          { ...s, part, sides: s.sides.push(entry) }
+        } else {
+          { ...s, part }
+        }
+      }
+    }
     Index {
       ...self,
-      entries: merged(for entry in self.entries where stays(entry) { entry }, added),
-      resolved: with_resolved(self.resolved, sides, added),
+      entries: if added.length() == 0 { done.kept } else { merged(done.kept, added) },
+      resolved: with_resolved(self.resolved, done.sides, added),
     }
   }
 }
@@ -479,7 +499,7 @@ f entry_at(
 ): Result<(Entry, i32), GitError> {
   let flags_at = at + 40 + hash.width()
   if flags_at + 4 > end { damaged(what, "it ends partway through an entry")? }
-  let n = f(i: i32): u32 = text::u32_at(data, at + 4 * i)
+  let n = f(i: i32): u32 = data.read_u32_be(at + 4 * i)
   let flags = data.read_u16_be(flags_at) as i32
   let is_extended = flags & EXTENDED != 0
   if is_extended && version < 3 { damaged(what, "an entry has flags that its version hasn't")? }

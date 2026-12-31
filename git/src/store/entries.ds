@@ -97,7 +97,7 @@ pub let FIRST = 12i64
 // See `Kept` for what `keeps` does.
 pub f open(path: string, hash: Hash, keeps: boolean = false): Task<Result<Entries, GitError>> {
   let size = io(file::info(path).await)?.size as i64
-  let file = kept::kept(path, keeps)
+  let file = kept::kept(path, keeps, size).await
   let start = file.read_at(0i64, 12i64).await?
   if start.length() < 12 || start.slice(0, 4) != b"PACK" { damaged(path, "it isn't a pack")? }
   let version = start.read_u32_be(4)
@@ -286,7 +286,13 @@ impl Entries {
 
   // Bytes of the pack that have the `count` from `at` on in them (or fewer, at its end), and where in
   // them those start.
-  f part(self, at: i64, count: i64): Task<Result<(bytes, i32), GitError>> {
+  f part(self, at: i64, count: i64): Task<Result<(bytes, i32), GitError>> = match self.file.all {
+    Option::Some(data) => (data, at as i32),
+    Option::None => self.window(at, count).await?,
+  }
+
+  // The same, from the parts of it that are read.
+  f window(self, at: i64, count: i64): Task<Result<(bytes, i32), GitError>> {
     let end = if at + count > self.size { self.size } else { at + count }
     let window = at / WINDOW
     match self.windows.read(f(windows) = seen(windows, at, end)) {

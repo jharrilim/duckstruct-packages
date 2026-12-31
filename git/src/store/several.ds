@@ -45,7 +45,7 @@ pub f read(
   hash: Hash,
   keeps: boolean = false,
 ): Task<Result<Several, GitError>> {
-  let file = kept::kept(path, keeps)
+  let file = kept::kept(path, keeps, size).await
   let head = file.read_at(0i64, 12i64).await?
   if head.length() < 12 || head.slice(0, 4) != b"MIDX" {
     damaged(path, "it isn't an index of several packs")?

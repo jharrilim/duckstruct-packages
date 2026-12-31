@@ -1,7 +1,7 @@
 // Writing files so that nobody ever sees half of one, and so that two programs don't change one at once.
 use error::{ GitError, io, io_if_there }
 use file
-use file::{ FileKind, Info, OpenMode }
+use file::{ FileKind, Info, Listed, OpenMode }
 use path
 use random
 use thread::{ shared, Shared }
@@ -17,52 +17,11 @@ pub f each<T, R>(all: [T], work: f(T): Task<Result<R, GitError>>): Task<Result<[
   done.flatten()
 }
 
-// What's at each of `paths`, which may be links. (In lots, as each is put together while the one before is looked for, and
-// one long list takes longer to put together.)
+// What's at each of `paths`, which may be links. (In lots, as each is put together while the one before is looked for. Each
+// is enough for several threads to look.)
 pub f infos(paths: [bytes]): Task<[Result<Info, FileError>]> {
-  let tasks = for some in paths.chunks(1000) { file::infos(some, follow_links=false) }
+  let tasks = for some in paths.chunks(4096) { file::infos(some, follow_links=false) }
   tasks.await.flatten()
-}
-
-// Something in a folder.
-pub struct Listed { name: bytes, kind: FileKind }
-
-// What's in each of `folders`, but for those whose path `skips` is true of.
-pub f lists(
-  folders: [bytes],
-  skips: f(bytes): boolean = f(path) = false,
-): Task<Result<[Result<[Listed], FileError>], GitError>> {
-  let names = each(folders, f(path: bytes): Task<Result<Result<[bytes], FileError>, GitError>> {
-    let start = if path.ends_with(b"/") { path } else { path + b"/" }
-    Result::Ok(match file::list_bytes(path).await {
-      Result::Ok(names) => Result::Ok(for name in names where !skips(start + name) { name }),
-      Result::Err(error) => Result::Err(error),
-    })
-  }).await?
-  let none: [bytes] = []
-  let paths = (for i in 0..folders.length() {
-    let start = if folders[i].ends_with(b"/") { folders[i] } else { folders[i] + b"/" }
-    match names[i] {
-      Result::Ok(names) => for name in names { start + name },
-      Result::Err(_) => none,
-    }
-  }).flatten()
-  let infos = infos(paths).await
-  let start: { at: i32, all: [Result<[Listed], FileError>] } = { at: 0, all: [] }
-  (for its in names |start| |s| match its {
-    Result::Ok(names) => {
-      // (One that's gone since isn't there.)
-      let found = for i in 0..names.length() where infos[s.at + i] is Result::Ok {
-        let kind = match infos[s.at + i] {
-          Result::Ok(info) => info.kind,
-          Result::Err(_) => FileKind::Other,
-        }
-        Listed { name: names[i], kind }
-      }
-      { at: s.at + names.length(), all: s.all.push(Result::Ok(found)) }
-    },
-    Result::Err(error) => { ...s, all: s.all.push(Result::Err(error)) },
-  }).all
 }
 
 // Writes `data` to a new file and moves it to `to`, in place of what's there. The file has `mode`,
