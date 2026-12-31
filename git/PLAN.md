@@ -280,7 +280,7 @@ Ids and both hashes, loose objects, packs with an index, deltas, refs, config, r
 | `log`, the same | 0.69 | 3.81 |
 | `log --oneline`, the same | 0.58 | 5.48 |
 
-The last three take more than the 3 times as long that milestone 7 allows.
+The last three took more than the 3 times as long that milestone 7 allows, which mended that.
 
 ### 2. The index and the working tree
 
@@ -302,7 +302,7 @@ Reading and writing the index, `.gitignore`, trees from the index, and checking 
 | `checkout` of 20,000 files, on disk | 0.21 | 0.69 |
 | `checkout` that changes 3 of them | 0.12 | 0.21 |
 
-`status` takes more than milestone 7 allows. `add` takes longer on disk as it waits for each file to be there
+`status` took more than milestone 7 allows: since that, it takes 1.4 times as long as git's. `add` takes longer on disk as it waits for each file to be there
 for good, so that a power cut can't lose what's been added.
 
 ### 3. Fetch, and run `ds` on it
@@ -360,9 +360,9 @@ These are for a repository of 90,000 commits and 18,000 files.
 | `log -p -200` | 0.02 | 0.10 |
 | `branch`, `tag`, `reflog`, `remote -v` | 0.003 | 0.02 |
 
-All of these take more than milestone 7 allows, though none takes long. A few causes are known. The ones that only show
-something spend their time starting up. `status` asks for what's in each folder one after another, and `commit`
-reads the index three times, as a hook may have changed it.
+All of these took more than milestone 7 allows, though none takes long. The ones that only show something spent their time
+starting up. `status` asked for what's in each folder one after another, and `commit` read the index three times, as a hook
+may have changed it.
 
 ### 5. Push, and SSH
 
@@ -418,9 +418,10 @@ A repository of 90,000 commits, with 18,000 files checked out:
 | `cherry-pick` of one | 0.02 | 0.28 |
 | `stash`, and `stash pop` | 0.14 | 0.83 |
 
-Each commit takes 0.23 s: it looks at every file that's checked out, and reads every folder of the commit before it and
-the one after, where git only looks at what has changed. Milestone 7 is to mend that. Merging alone, as `merge-tree` does,
-takes 2.5 to 4 times as long as git's.
+Each commit took 0.23 s: it looked at every file that's checked out, and read every folder of the commit before it and the
+one after, where git only looks at what has changed. Milestone 7 mended that: in the same repository, a `rebase` of 10
+commits takes 0.45 s now, next to git's 0.23, and `stash` and `stash pop` take as long as git's. Merging alone, as
+`merge-tree` does, took 2.5 to 4 times as long as git's.
 
 ### 7. Large repositories
 
@@ -429,15 +430,51 @@ takes 2.5 to 4 times as long as git's.
   already.)
 - **Done when:** on a repository with over 100,000 commits, each everyday command takes at most 3 times
   as long as git's.
-- **So far:** all of these commands are there, and commit graphs and shared indexes are read. In QEMU's repository, with
-  146,000 commits and 11,800 files, 33 of 52 everyday commands took at most 3 times as long as git's when all of them were
-  last timed. That was before the last changes, which made some of the others quicker.
-- **Left to do:**
-  - `status`, `diff`, `add -A`, `commit`, `restore .`, `log -p` and `log -- <folder>` still take 3 to 6 times as long. Much
-    of that is waiting: Duckstruct has one thread for all calls on files, which takes each in turn. That's to be mended
-    there.
-  - Timing everything again, with tables here as for the other milestones, and running the random comparisons with git
-    once more.
+- **Done.** In QEMU's repository, with 146,000 commits and 11,800 files, each of 52 everyday commands takes at most 3 times
+  as long as git's, and most take less than 2. That's as it was cloned. So it is with a commit graph, as `gc` writes one,
+  which makes both quicker.
+- For what's left of the time, git's own ways were the way: packs, their indexes and commit graphs are looked at where they
+  are, without reading them first (`file::map`), and files and folders are looked up on several threads. The rest was not
+  doing things twice: an index that hasn't changed isn't made again, and a log's lines are only taken apart once they're
+  reached.
+- The random comparisons with git were run once more, with all of this: 34,000 commands of all the milestones. In 45
+  something differed, 22 of them `blame --incremental`. None is from these changes: the same commands differed in the same
+  way with the version before.
+- 4,400 more were run in repositories with commit graphs, which these comparisons never had. `reflog`, `log -g` and
+  `stash list` failed there, which is mended.
+
+The median times in QEMU's repository:
+
+| Time, in ms | git 2.43 | `dgit` |
+|---|---|---|
+| `status` | 19 | 32 |
+| `diff`, 3 changed files | 11 | 24 |
+| `add -A`, the same | 24 | 46 |
+| `commit -a`, the same | 24 | 53 |
+| `restore .`, the same | 32 | 54 |
+| `stash`, and `stash pop` | 88, 33 | 76, 46 |
+| `switch`, to a branch from 2,000 commits before | 1,233 | 1,425 |
+| `reset --hard HEAD~` | 120 | 92 |
+| `merge` | 59 | 72 |
+| `rebase` of 10 commits | 844 | 905 |
+| `cherry-pick` of one, and of 10 | 25, 143 | 34, 399 |
+| `log -10` | 3 | 4 |
+| `log -p -100` | 78 | 121 |
+| `log -20 -- hw/arm` | 11 | 16 |
+| `log`, all of it | 3,436 | 4,211 |
+| `rev-list --count HEAD` | 1,368 | 2,422 |
+| `diff HEAD~50` | 357 | 701 |
+| `branch --contains HEAD~5000` | 765 | 167 |
+| `rev-list --count HEAD`, with a commit graph | 224 | 529 |
+| `branch --contains HEAD~5000`, with one | 14 | 29 |
+| `reflog -10` | 6 | 7 |
+| `branch`, `tag`, `remote -v` | 2 | 3 |
+
+What's left:
+
+- Going through every object of a whole history, as `rev-list --objects HEAD` does, and the first push of a repository,
+  takes 4 times as long as with git, in one of 90,000 commits.
+- A pack of more than 2 GB is read in pieces, as `bytes` can't be longer than that.
 
 ## Testing
 
