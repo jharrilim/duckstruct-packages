@@ -9,7 +9,7 @@ everyday commands take at most 3 times as long as git's, and most less than 2: [
 the times. Where it does better than git, and how, is in [IDEAS.md](IDEAS.md).
 
 It's for native programs, so it needs a `ds` built with LLVM. It has to be from Duckstruct's `main` branch, with
-`compress`'s `start_of`.
+[duckstruct#345](https://github.com/jharrilim/duckstruct/pull/345) or later.
 
 ## Add it
 
