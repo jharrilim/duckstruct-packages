@@ -4,7 +4,6 @@ use object
 use object::{ Kind, TreeEntry }
 use oid::{ Hash, Oid }
 use store::{ Store }
-use text
 use walk::{ Step }
 
 // An object, and where it was found: its path in the tree, or the name it was asked for by.
@@ -16,7 +15,7 @@ pub struct Asked { id: Oid, name: bytes, wanted: boolean }
 struct Listing {
   seen: Map<Oid, boolean>,
   all: [Listed],
-  last: Map<bytes, Folder> = [:], // the tree that was looked in last, for each path
+  last: Map<bytes, Folder>, // the tree that was looked in last, for each path
 }
 
 // A tree, and where its entries start: after the last one, too.
@@ -45,7 +44,7 @@ pub f list(
     },
     Option::None => seen,
   }
-  let start = Listing { seen, all: [] }
+  let start = Listing { seen, all: [], last: [:] }
   let named = for one in asked where one.wanted |start| |s| {
     let kind = match store.about(one.id).await? {
       Option::Some(about) => about.kind,
@@ -76,7 +75,7 @@ f without(
 f with(s: Listing, id: Oid, path: bytes): Listing = if s.seen.has(id) {
   s
 } else {
-  Listing { seen: s.seen.set(id, true), all: s.all.push(Listed { id, path }) }
+  Listing { ...s, seen: s.seen.set(id, true), all: s.all.push(Listed { id, path }) }
 }
 
 // `s` with the tree `id`, shown as `name`, and what's in it, whose paths start with `path`.
@@ -91,7 +90,14 @@ f with_tree(
 } else {
   let data = store.read_kind(id, Kind::Tree).await?
   let (entries, folder) = new_in(s.last.get_or(path, EMPTY), data, store.hash)?
-  let done = for entry in entries where entry.mode != object::SUBMODULE |with(s, id, name)| |s| {
+  // (Nearly all have been seen, so a path is only put together for one that hasn't.)
+  let done = for entry in entries where entry.mode != object::SUBMODULE |with(
+    s,
+    id,
+    name,
+  )| |s| if s.seen.has(entry.id) {
+    s
+  } else {
     let own = path + entry.name
     if entry.is_folder() {
       with_tree(store, s, entry.id, own, own + b"/").await?
@@ -121,11 +127,8 @@ f new_in(old: Folder, data: bytes, hash: Hash): Result<([TreeEntry], Folder), Gi
     if size - starts[middle] <= end { (low, middle) } else { (middle + 1, high) }
   }
   let more = new_size - size
-  let entries = object::read_tree(data.slice(from, starts[after] + more), hash)?
-  // (Each ends as many bytes after its first zero as an id has. Its mode may start with a zero, in old trees.)
-  let middle = for _ in entries |starts.slice(0, before + 1)| |all| {
-    all.push(text::find(data, 0u8, all[all.length() - 1]) + 1 + hash.width())
-  }
+  let (entries, ends) = object::entries_from(data, from, starts[after] + more, hash)?
+  let middle = starts.slice(0, before + 1) + ends
   let all = for at in after + 1..starts.length() |middle| |all| all.push(starts[at] + more)
   (entries, Folder { data, starts: all })
 }
@@ -156,6 +159,13 @@ f steps(most: i32, is_same: f(i32, i32): boolean): i32 = (while s.step > 0 |{
 }).at
 
 use fixture::{ Dice }
+
+test "remembers the tree that was at a path" {
+  let id = f(text: string): Oid = Oid { raw: Hash::Sha1.of(text.to_bytes()) }
+  let start = Listing { seen: [:], all: [], last: [b"src/": EMPTY] }
+  let s = with(with(start, id("a"), b"a"), id("b"), b"b")
+  assert(s.last.has(b"src/") && s.all.length() == 2)
+}
 
 test "finds what's new in a tree" {
   let hash = Hash::Sha1
