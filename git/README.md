@@ -6,10 +6,10 @@ program built on it, `dgit`. They're written in Duckstruct, and never run the `g
 They do a day's work on a repository with SHA-1 or SHA-256 ids: cloning, fetching and pushing over HTTPS and SSH,
 branches, commits, diffs and history, merging and rebasing, and looking after a repository. In one with 146,000 commits,
 everyday commands take at most 3 times as long as git's, and most less than 2: [the plan](PLAN.md#7-large-repositories) has
-the times.
+the times. Where it does better than git, and how, is in [IDEAS.md](IDEAS.md).
 
 It's for native programs, so it needs a `ds` built with LLVM. It has to be from Duckstruct's `main` branch, with
-[duckstruct#336](https://github.com/jharrilim/duckstruct/pull/336) or later.
+`compress`'s `start_of`.
 
 ## Add it
 
