@@ -25,6 +25,8 @@ pub struct Store {
   alone: Shared<Map<string, [Oid]>>,
   // Commits and trees that were read from files of their own, or written there, as many are asked for again soon.
   recent: Shared<Recent>,
+  // What commits lead to that have been read, as a walk often comes back to them.
+  linked: Shared<Map<Oid, Links>>,
   graph: Shared<Drawn>,
   has_graph: boolean = true, // whether to go by a commit graph, if there's one
   has_several: boolean = true, // and by an index that several packs share
@@ -34,6 +36,10 @@ pub struct Store {
 struct Recent { objects: Map<Oid, Object>, size: i32 }
 
 let NOTHING_RECENT: Map<Oid, Object> = [:]
+let NOTHING_LINKED: Map<Oid, Links> = [:]
+
+// That starts anew once it has this many, which take some 180 MB.
+let MOST_LINKED = 1000000
 
 // It starts anew once it has this many bytes, and hasn't any object that's larger than this.
 let MOST_RECENT = 4000000
@@ -63,6 +69,7 @@ f made_of(folders: [string], hash: Hash): Store = Store {
   packs: shared(Packs { looked: false, all: [], sharing: [] }),
   alone: shared(NONE_YET),
   recent: shared(Recent { objects: NOTHING_RECENT, size: 0 }),
+  linked: shared(NOTHING_LINKED),
   graph: shared(Drawn { looked: false, all: [] }),
 }
 
@@ -147,9 +154,21 @@ impl Store {
   }
 
   // What the commit `id` leads to.
-  f links(self, id: Oid): Task<Result<Links, GitError>> = match self.drawn(id).await? {
+  f links(self, id: Oid): Task<Result<Links, GitError>> = match self.linked.read(
+    f(all) = all.get(id),
+  ) {
     Option::Some(links) => links,
-    Option::None => object::read_links(self.read_kind(id, Kind::Commit).await?, self.hash)?,
+    Option::None => match self.drawn(id).await? {
+      Option::Some(links) => links,
+      Option::None => {
+        let links = object::read_links(commit_links(self, id).await?, self.hash)?
+        self.linked.change(f(all) {
+          let left = if all.length() >= MOST_LINKED { NOTHING_LINKED } else { all }
+          (left.set(id, links), true)
+        })
+        links
+      },
+    },
   }
 
   // The same, if the commit graph has it.
@@ -293,6 +312,21 @@ f read_once(
 ) {
   Option::Some(object) => Option::Some(object),
   Option::None => read_anew(store, id).await?,
+}
+
+// As much of the commit `id` as has all that it leads to. (Whatever's wrong is found by reading it as any other.)
+f commit_links(store: Store, id: Oid): Task<Result<bytes, GitError>> {
+  let links = match place_of(store, id).await {
+    Result::Ok(Option::Some(Place::Packed { pack, at })) => match pack.commit_links(at).await {
+      Result::Ok(links) => links,
+      Result::Err(_) => Option::None,
+    },
+    _ => Option::None,
+  }
+  match links {
+    Option::Some(data) => data,
+    Option::None => store.read_kind(id, Kind::Commit).await?,
+  }
 }
 
 f read_anew(store: Store, id: Oid): Task<Result<Option<Object>, GitError>> =

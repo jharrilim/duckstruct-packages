@@ -243,12 +243,16 @@ f followed(step: Step, route: Route): [Oid] =
 
 // The commit `id`, and what it leads to.
 pub f step_at(source: Source, id: Oid): Task<Result<Step, GitError>> {
-  let (links, data) = match source.store.drawn(id).await? {
-    Option::Some(links) => (links, b""),
-    Option::None => {
-      let data = source.store.read_kind(id, Kind::Commit).await?
-      (object::read_links(data, source.store.hash)?, data)
-    },
+  let (links, data) = if !source.keeps {
+    (source.store.links(id).await?, b"")
+  } else {
+    match source.store.drawn(id).await? {
+      Option::Some(links) => (links, b""),
+      Option::None => {
+        let data = source.store.read_kind(id, Kind::Commit).await?
+        (object::read_links(data, source.store.hash)?, data)
+      },
+    }
   }
   Step {
     id,

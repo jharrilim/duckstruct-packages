@@ -278,6 +278,16 @@ impl Entries {
   // What the entry holds.
   f data(self, entry: Entry): Task<Result<bytes, GitError>> = self.held(entry).await?.read.data
 
+  // The first `count` bytes of what the entry holds, if they're to be had without the rest. Those after them aren't
+  // looked at, so nothing is said if they're damaged.
+  f start(self, entry: Entry, count: i64): Task<Result<Option<bytes>, GitError>> {
+    let (data, at) = self.part(entry.data, most_packed(count)).await?
+    match Zlib::start_of(data, count, at as i64) {
+      Result::Ok(start) => Option::Some(start),
+      Result::Err(_) => Option::None,
+    }
+  }
+
   // The same, compressed as it is.
   f packed(self, entry: Entry): Task<Result<bytes, GitError>> {
     let { data, start, read } = self.held(entry).await?

@@ -470,10 +470,12 @@ The median times in QEMU's repository:
 | `reflog -10` | 6 | 7 |
 | `branch`, `tag`, `remote -v` | 2 | 3 |
 
+Where `dgit` does something that git doesn't, [IDEAS.md](IDEAS.md) says what, and what it's worth.
+
 What's left:
 
-- Going through every object of a whole history, as `rev-list --objects HEAD` does, takes 4 times as long as with git, in a
-  repository of 90,000 commits.
+- Going through every object of a whole history, as `rev-list --objects HEAD` does, took 4 times as long as with git.
+  It's about 2 times now.
 - A pack of more than 2 GB is read in pieces, as `bytes` can't be longer than that.
 
 ## Testing

@@ -9,7 +9,7 @@
 use compress::{ crc32 }
 use file
 use root::src::error::{ GitError, damaged, io, need }
-use root::src::object::{ Kind, Object }
+use root::src::object::{ Kind, Object, has_links }
 use root::src::oid::{ Hash, Oid }
 use root::src::store::delta
 use root::src::store::entries
@@ -34,6 +34,9 @@ struct PackIndex { version: i32, table: Table, far: i64 }
 struct Made { objects: Map<i64, Object>, size: i64 }
 
 let MOST_MADE = 67108864i64
+
+// How much of a commit is unpacked to see what it leads to.
+let LINKS_LONG = 512i64
 
 // Git makes no chain of deltas longer than 4095. One that's this long goes round in a circle.
 let LONGEST_CHAIN = 10000
@@ -194,6 +197,27 @@ impl Pack {
       let object = Object { kind: base.kind, data: delta::apply(base.data, step.delta)? }
       keep(self, step.at, object)
       object
+    }
+  }
+
+  // As much of the commit at `place` as has all that it leads to: without its message, if that's long enough to matter. It's
+  // `None` if there's no commit.
+  f commit_links(self, place: i64): Task<Result<Option<bytes>, GitError>> {
+    let entry = self.entries.entry(place).await?
+    let start = if entry.kind == Option::Some(Kind::Commit)
+      && entry.size > LINKS_LONG * 3i64 / 2i64 {
+      self.entries.start(entry, LINKS_LONG).await?
+    } else {
+      Option::None
+    }
+    match start {
+      Option::Some(data) where has_links(data) => Option::Some(data),
+      _ => if entry.kind == Option::Some(Kind::Commit) {
+        Option::Some(self.entries.data(entry).await?)
+      } else {
+        let object = self.read(place).await?
+        if object.kind == Kind::Commit { Option::Some(object.data) } else { Option::None }
+      },
     }
   }
 
