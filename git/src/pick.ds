@@ -150,7 +150,7 @@ f reverting(repo: Repo, one: Picked, words: Words): Task<Result<bytes, GitError>
   let name = f(id: Oid): Task<Result<bytes, GitError>> = if words.is_short {
     let commit = object::read_commit(repo.store.read_kind(id, Kind::Commit).await?, repo.hash)?
     let short = repo.short(id).await?
-    let day = date::shown(commit.author, date::Look { style: date::Style::Short }, 0i64)?
+    let day = date::shown(commit.author(), date::Look { style: date::Style::Short }, 0i64)?
     "${short} (".to_bytes() + commit.subject() + ", ${day})".to_bytes()
   } else {
     id.hex().to_bytes()

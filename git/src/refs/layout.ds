@@ -536,9 +536,9 @@ f of_object(scene: Scene, field: Field, read: Read): Task<Result<bytes, GitError
 
 f who(name: string, read: Read): Option<Person> = match (read.commit, read.tag) {
   (Option::Some(commit), _) => if name.starts_with("author") {
-    Option::Some(commit.author)
+    Option::Some(commit.author())
   } else if name.starts_with("committer") || name.starts_with("creator") {
-    Option::Some(commit.committer)
+    Option::Some(commit.committer())
   } else {
     Option::None
   },

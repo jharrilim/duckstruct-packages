@@ -60,7 +60,7 @@ f said_of(repo: Repo, id: Oid): Task<Result<string, GitError>> {
   let what = match object.kind {
     Kind::Commit => {
       let commit = object::read_commit(object.data, repo.hash)?
-      let when = date::shown(commit.committer, date::named("short")?, date::now())?
+      let when = date::shown(commit.committer(), date::named("short")?, date::now())?
       "${commit.first_line().to_text_lossy()}, ${when}"
     },
     Kind::Tree => "tree object",

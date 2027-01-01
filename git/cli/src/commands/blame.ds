@@ -349,8 +349,8 @@ f about_commit(repo: Repo, id: Oid, people: Mailmap): Task<Result<About, GitErro
   let start = while i < message.length() && message[i] == text::NEWLINE |0i32| |i| i + 1
   let summary = message.slice(start, text::line_end(message, start))
   About {
-    author: people.of(commit.author),
-    committer: people.of(commit.committer),
+    author: people.of(commit.author()),
+    committer: people.of(commit.committer()),
     summary: if summary.length() == 0 { "(${id})".to_bytes() } else { summary },
   }
 }

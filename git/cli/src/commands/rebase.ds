@@ -802,9 +802,9 @@ f one(job: Job, steps: [Step]): Task<Result<i32, GitError | FlagError | ProcessE
           Made {
             tree: done.tree,
             parents: match on.commit { Option::Some(id) where !is_first => [id], _ => [] },
-            author: author_of(repo, order, one.commit.author)?,
+            author: author_of(repo, order, one.commit.author())?,
             committer: if order.keeps_dates {
-              let { time, offset, zone } = one.commit.author
+              let { time, offset, zone } = one.commit.author()
               Person { ...committer, time, offset, zone }
             } else {
               committer
@@ -866,7 +866,7 @@ f again(
   say(RETRY.replace("%", steps[0].line.to_text_lossy()))
   io(file::write(job.repo.folder + "/REBASE_HEAD", "${one.id}\n").await)?
   rebase::keep(job.repo, steps).await?
-  rebase::keep_author(job.repo, one.commit.author).await?
+  rebase::keep_author(job.repo, one.commit.author()).await?
   1
 }
 
@@ -876,7 +876,7 @@ f stop(job: Job, one: Picked, is_clean: boolean): Task<Result<boolean, GitError 
   let what = "${one.short}... ${one.title().to_text_lossy()}"
   let own = pick::words_of(repo, Action::Pick, one, Words {}).await?
   rebase::write(repo, "message", own + b"\n").await?
-  rebase::keep_author(repo, one.commit.author).await?
+  rebase::keep_author(repo, one.commit.author()).await?
   rebase::write(repo, "stopped-sha", "${one.id}\n".to_bytes()).await?
   let old = match one.from {
     Option::Some(id) => Option::Some(checkout::tree_of(repo, id).await?),

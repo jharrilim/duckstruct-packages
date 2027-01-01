@@ -240,7 +240,7 @@ f finish(
     }
     let committer = person::find(repo.config, Role::Committer)?
     let author = match order.action {
-      Action::Pick => one.commit.author,
+      Action::Pick => one.commit.author(),
       Action::Revert => person::find(repo.config, Role::Author)?,
     }
     let head = head::find(repo).await?

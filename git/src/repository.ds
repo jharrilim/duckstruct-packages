@@ -15,6 +15,7 @@ use refs::{ Refs, Target }
 use store
 use store::{ Store }
 use text
+use thread::{ shared, Shared }
 
 pub struct Repo {
   folder: string, // `.git`, or the repository itself if it's bare
@@ -26,6 +27,7 @@ pub struct Repo {
   store: Store,
   refs: Refs,
   shallow: Map<Oid, boolean>, // commits whose parents were left out when it was fetched
+  least: Shared<i32>, // what `digits` gives, once that's been worked out: 0 before
 }
 
 impl Repo {
@@ -42,7 +44,16 @@ impl Repo {
   }
 
   // How many digits to show ids with, at least.
-  f digits(self): Task<Result<i32, GitError>> = digits_in(self.config, self.store).await?
+  f digits(self): Task<Result<i32, GitError>> {
+    let known = self.least.get()
+    if known > 0 {
+      known
+    } else {
+      let digits = digits_in(self.config, self.store).await?
+      self.least.set(digits)
+      digits
+    }
+  }
 
   // `id` as it's shown to people, with at least so many digits: with 0, as many as usual.
   f short(self, id: Oid, least: i32 = 0): Task<Result<string, GitError>> =
@@ -198,6 +209,7 @@ f opened(folder: string, work_tree: Option<string>, own: Config): Task<Result<Re
     store,
     refs,
     shallow,
+    least: shared(0i32),
   }
 }
 
@@ -267,7 +279,7 @@ f checked(its: Config): Result<Hash, GitError> {
 // With `settings`, which count over the repository's own.
 pub f with_settings(repo: Repo, settings: Config): Task<Result<Repo, GitError>> {
   let own = with_included(settings, repo.folder, repo.refs).await?
-  Repo { ...repo, config: repo.config.with(own) }
+  Repo { ...repo, config: repo.config.with(own), least: shared(0i32) }
 }
 
 f digits_in(config: Config, store: Store): Task<Result<i32, GitError>> {
@@ -310,7 +322,13 @@ f shallow_in(folder: string, hash: Hash): Task<Result<Map<Oid, boolean>, GitErro
 // The same, read again, for when objects or refs were moved.
 pub f again(repo: Repo): Task<Result<Repo, GitError>> {
   let shallow = shallow_in(repo.folder, repo.hash).await?
-  Repo { ...repo, store: repo.store.again(), refs: refs::open(repo.folder, repo.hash), shallow }
+  Repo {
+    ...repo,
+    store: repo.store.again(),
+    refs: refs::open(repo.folder, repo.hash),
+    shallow,
+    least: shared(0i32),
+  }
 }
 
 // Notes where the repository's history stops: at the commits `shallow`.
