@@ -474,6 +474,9 @@ Where `dgit` does something that git doesn't, [IDEAS.md](IDEAS.md) says what, an
 
 What's left:
 
+- `log --oneline` of 90,000 commits took 2.7 times as long as with git, and now 2.1. Every commit's headers were all taken
+  apart, people and dates too, where only its subject was shown: now that's done for what's asked for. And to shorten an
+  id, those like it were compared as text. Only the ids next to it in the index can start with more of the same digits.
 - Going through every object of a whole history, as `rev-list --objects HEAD` does, took 4 times as long as with git.
   It's about 2 times now.
 - A pack of more than 2 GB is read in pieces, as `bytes` can't be longer than that.

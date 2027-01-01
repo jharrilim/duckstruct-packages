@@ -16,6 +16,7 @@ use store::packs
 use store::packs::{ Own }
 use store::write_pack
 use store::write_pack::{ Search }
+use thread::{ shared }
 use uses
 
 // What happens to objects that nothing leads to, and that were in a pack that goes. Those as old as the time given, in
@@ -126,7 +127,7 @@ pub f run(repo: Repo, order: Order, tell: f(News)): Task<Result<Option<string>, 
     }
     packs::without_doubles(store.again(), false).await?
     if order.whole && (order.lost is Lost::Gone) {
-      repository::trim_shallow(Repo { ...repo, store: store.again() }).await?
+      repository::trim_shallow(Repo { ...repo, store: store.again(), least: shared(0i32) }).await?
     }
   }
   if order.informs { server_info::write(repo).await? }

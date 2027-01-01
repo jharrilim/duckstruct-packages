@@ -308,6 +308,23 @@ impl Table {
     }
   }
 
+  // The most digits that `id` starts with as another id here does. (Those next to it in order share the most.)
+  f shared(self, id: Oid): Task<Result<i32, GitError>> {
+    let part = self.part(id.raw[0] as i32).await?
+    let at = match self.there {
+      Option::Some(_) => self.rank_there(part, id.raw),
+      Option::None => self.rank(part, id.raw),
+    }
+    let is_here = at < part.count && self.id_in(part, at) == id.raw
+    for next in [at - 1, if is_here { at + 1 } else { at }] |0i32| |most| if next < 0
+      || next >= part.count {
+      most
+    } else {
+      let digits = id.shared(part.ids, self.id_at(part, next))
+      if digits > most { digits } else { most }
+    }
+  }
+
   // All the ids, in order, each with what's about it.
   f all(self): Task<Result<[Row], GitError>> {
     let data = self.whole().await?
@@ -382,6 +399,15 @@ test "finds the same however much of it is read" {
           assert(there.find(Oid { raw: ids[i] }).await? == Option::Some(row(i % 65536)))
           let near = Oid { raw: hash.of(ids[i]) }
           assert(table.find(near).await? is Option::None && there.find(near).await? is Option::None)
+          let most = f(digits: i32) = for id in ids where id != ids[i]
+            && count < 1000 |digits| |most| {
+            let same = Oid { raw: ids[i] }.shared(id, 0)
+            if same > most { same } else { most }
+          }
+          if count < 1000 && most(0) >= 2 {
+            assert(table.shared(Oid { raw: ids[i] }).await? == most(0))
+            assert(there.shared(Oid { raw: ids[i] }).await? == most(0))
+          }
           // (A new one each time, so that it's only read in part.)
           let fresh = made()?
           let hex = ids[i].to_hex()

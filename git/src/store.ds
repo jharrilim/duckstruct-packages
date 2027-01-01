@@ -238,17 +238,17 @@ impl Store {
         ids
       },
     }
-    let prefix = hex.slice(0, least)
-    let near = for one in alone + packed_ids(self, prefix, false).await? where one != id
-      && one.hex().starts_with(prefix) {
-      one.hex()
+    let first = shared_in(packs_of(self, false).await?, id).await
+    let packed = if is_gone(first) {
+      shared_in(packs_of(self, true).await?, id).await?
+    } else {
+      first?
     }
-    let digits = for other in near |least| |digits| {
-      let same = while i < hex.length() && other.slice(i, i + 1) == hex.slice(i, i + 1) |digits
-        - 1| |i| i + 1
-      if same + 1 > digits { same + 1 } else { digits }
+    let most = for one in alone where one != id |packed| |most| {
+      let digits = id.shared(one.raw, 0)
+      if digits > most { digits } else { most }
     }
-    hex.slice(0, digits)
+    hex.slice(0, if most < least { least } else { most + 1 })
   }
 
   // How many digits git usually shows ids with: 7, or more if there are many objects in packs.
@@ -426,6 +426,18 @@ f pack_of(sharing: Sharing, number: i32, hash: Hash): Task<Result<Pack, GitError
 f packed_ids(store: Store, prefix: string, again: boolean): Task<Result<[Oid], GitError>> {
   let first = ids_in(packs_of(store, again).await?, prefix).await
   if is_gone(first) { ids_in(packs_of(store, true).await?, prefix).await? } else { first? }
+}
+
+// The most digits that `id` starts with as another id in packs does.
+f shared_in(packs: Packs, id: Oid): Task<Result<i32, GitError>> {
+  let most = for pack in packs.all |0i32| |most| {
+    let digits = pack.index.table.shared(id).await?
+    if digits > most { digits } else { most }
+  }
+  for one in packs.sharing |most| |most| {
+    let digits = one.index.table.shared(id).await?
+    if digits > most { digits } else { most }
+  }
 }
 
 f ids_in(packs: Packs, prefix: string): Task<Result<[Oid], GitError>> {

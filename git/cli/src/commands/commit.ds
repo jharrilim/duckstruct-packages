@@ -657,9 +657,9 @@ f author_of(
   let from = if order.is_new {
     none
   } else if under is Under::Pick {
-    Option::Some(commit_of(repo, "CHERRY_PICK_HEAD").await?.author)
+    Option::Some(commit_of(repo, "CHERRY_PICK_HEAD").await?.author())
   } else {
-    match other { Option::Some(other) => Option::Some(other.author), Option::None => none }
+    match other { Option::Some(other) => Option::Some(other.author()), Option::None => none }
   }
   let never: Option<(i64, i32)> = Option::None
   let given_date = given.get("date")
@@ -949,7 +949,7 @@ pub f summary(
   is_first: boolean,
 ): Task<Result<bytes, GitError>> {
   let commit = object::read_commit(repo.store.read_kind(id, Kind::Commit).await?, repo.hash)?
-  let { author, committer } = commit
+  let (author, committer) = (commit.author(), commit.committer())
   let head = head::find(repo).await?
   let place = if head.branch == "" { "detached HEAD" } else { format::short_name(head.branch) }
   let first = if is_first { " (root-commit)" } else { "" }

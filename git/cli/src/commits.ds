@@ -286,37 +286,38 @@ pub f write(
   let is_merge = commit.parents.length() > 1
   let has_changes =
     (wanted.any() || showing.only_changes) && !(is_merge && showing.merges is Merges::None)
-  let head = f(is_shown: boolean): Task<Result<bytes, GitError>> {
-    let text = format::write(repo, manner, id, commit).await?
-    let end = if wanted.zero { b"\0" } else { b"\n" }
-    let own = format::placed(manner.format, text, shown.is_first, end=end)
-    let is_empty = match manner.format { Format::Custom { is_empty } => is_empty, _ => false }
-    // (There's always one more line for a merge that's shown next to all its parents.)
-    let is_joined =
-      is_merge && (showing.merges is Merges::Dense || showing.merges is Merges::Combined)
-    let dashes = if wanted.patch && wanted.graph { b"---" } else { b"" }
-    if !is_shown || !wanted.any() || is_empty {
-      own
-    } else if is_joined {
-      own + end
-    } else if manner.format is Format::Oneline {
-      own
-    } else {
-      own + dashes + b"\n"
-    }
-  }
+  let end = if wanted.zero { b"\0" } else { b"\n" }
   if !has_changes {
     if showing.only_changes {
       shown
     } else {
+      let text = format::write(repo, manner, id, commit).await?
       Shown {
         ...shown,
-        out: shown.out.put(head(false).await?)?,
+        out: shown.out.put(format::placed(manner.format, text, shown.is_first, end=end))?,
         is_first: false,
         count: shown.count + 1,
       }
     }
   } else {
+    let head = f(is_shown: boolean): Task<Result<bytes, GitError>> {
+      let text = format::write(repo, manner, id, commit).await?
+      let own = format::placed(manner.format, text, shown.is_first, end=end)
+      let is_empty = match manner.format { Format::Custom { is_empty } => is_empty, _ => false }
+      // (There's always one more line for a merge that's shown next to all its parents.)
+      let is_joined =
+        is_merge && (showing.merges is Merges::Dense || showing.merges is Merges::Combined)
+      let dashes = if wanted.patch && wanted.graph { b"---" } else { b"" }
+      if !is_shown || !wanted.any() || is_empty {
+        own
+      } else if is_joined {
+        own + end
+      } else if manner.format is Format::Oneline {
+        own
+      } else {
+        own + dashes + b"\n"
+      }
+    }
     let top = match repo.work_tree { Option::Some(top) => top, Option::None => "" }
     let tree = Option::Some(commit.tree)
     let parents = if repo.shallow.has(id) { [] } else { commit.parents }

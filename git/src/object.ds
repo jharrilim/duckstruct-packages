@@ -208,14 +208,27 @@ f minutes(zone: bytes): i32 {
 
 pub struct Header { name: bytes, value: bytes }
 
-// A commit or a tag starts with headers, each a line, and has a message after an empty line. A
-// header's value goes on over the lines after it that start with a space.
-struct Parts { headers: [Header], message: bytes }
+// A commit or a tag starts with headers, each a line, and has a message after an empty line.
+struct Parts { head: bytes, message: bytes }
 
 f parts(data: bytes): Parts {
+  let end = if data.length() > 0 && data[0] == text::NEWLINE {
+    0
+  } else {
+    data.index_of(b"\n\n") + 1
+  }
+  if end == 0 && !data.starts_with(b"\n") {
+    Parts { head: data, message: b"" }
+  } else {
+    Parts { head: data.slice(0, end), message: data.slice(end + 1) }
+  }
+}
+
+// The headers in `data`. One's value goes on over the lines after it that start with a space.
+f headers_in(data: bytes): [Header] {
   let none: [Header] = []
   let length = data.length()
-  let read = while s.at < length && data[s.at] != text::NEWLINE |{ at: 0i32, headers: none }| |s| {
+  (while s.at < length |{ at: 0i32, headers: none }| |s| {
     let end = text::line_end(data, s.at)
     let line = data.slice(s.at, end)
     let headers = if line[0] == text::SPACE && s.headers.length() > 0 {
@@ -227,8 +240,7 @@ f parts(data: bytes): Parts {
       s.headers.push(Header { name: line.slice(0, split), value: line.slice(split + 1) })
     }
     { at: end + 1, headers }
-  }
-  Parts { headers: read.headers, message: data.slice(read.at + 1) }
+  }).headers
 }
 
 f value_of(headers: [Header], name: bytes): Option<bytes> =
@@ -251,14 +263,54 @@ f id_in(headers: [Header], name: bytes, what: string, hash: Hash): Result<Oid, G
 pub struct Commit {
   tree: Oid,
   parents: [Oid],
-  author: Person,
-  committer: Person,
-  headers: [Header], // all of them, in order: those above too, and any others, such as a signature
+  // The lines of its headers, as they are: what's above too, who made it, and any others, such as a signature. They're
+  // only taken apart when they're asked for, as most of what goes through many commits needs few of them.
+  head: bytes,
   message: bytes,
 }
 
 pub f read_commit(data: bytes, hash: Hash): Result<Commit, GitError> {
-  let { headers, message } = parts(data)
+  let { head, message } = parts(data)
+  match read_ids(head, hash) {
+    Option::Some((tree, parents)) => Commit { tree, parents, head, message },
+    Option::None => read_slowly(head, message, hash)?,
+  }
+}
+
+// The tree and the parents of a commit that has them first, as git writes it.
+f read_ids(head: bytes, hash: Hash): Option<(Oid, [Oid])> {
+  let digits = hash.width() * 2
+  let id_at = f(at: i32, word: bytes): Option<Oid> {
+    let start = at + word.length()
+    let end = start + digits
+    if starts_at(head, at, word) && end < head.length() && head[end] == text::NEWLINE {
+      Oid::read(head.slice(start, end), hash)
+    } else {
+      Option::None
+    }
+  }
+  let none: [Oid] = []
+  match id_at(0, b"tree ") {
+    Option::Some(tree) => {
+      let read = while s.is_good && starts_at(head, s.at, b"parent ") |{
+        at: digits + 6,
+        parents: none,
+        is_good: true,
+      }| |s| match id_at(s.at, b"parent ") {
+        Option::Some(id) => { at: s.at + digits + 8, parents: s.parents.push(id), is_good: true },
+        Option::None => { ...s, is_good: false },
+      }
+      // (A parent further on counts too, and what goes on over several lines is for the slow way.)
+      let is_plain =
+        starts_at(head, read.at, b"author ") && head.slice(read.at).index_of(b"\nparent ") < 0
+      if read.is_good && is_plain { Option::Some((tree, read.parents)) } else { Option::None }
+    },
+    Option::None => Option::None,
+  }
+}
+
+f read_slowly(head: bytes, message: bytes, hash: Hash): Result<Commit, GitError> {
+  let headers = headers_in(head)
   let tree = id_in(headers, b"tree", "a commit", hash)?
   let parents = for h in headers where h.name == b"parent" {
     need(
@@ -266,23 +318,18 @@ pub f read_commit(data: bytes, hash: Hash): Result<Commit, GitError> {
       GitError::Damaged { what: "a commit", why: "its `parent` isn't an id" },
     )?
   }
-  Commit {
-    tree,
-    parents,
-    author: person_in(headers, b"author"),
-    committer: person_in(headers, b"committer"),
-    headers,
-    message,
-  }
-}
-
-f person_in(headers: [Header], name: bytes): Person = match value_of(headers, name) {
-  Option::Some(value) => read_person(value),
-  Option::None => read_person(b""),
+  Commit { tree, parents, head, message }
 }
 
 impl Commit {
-  f header(self, name: bytes): Option<bytes> = value_of(self.headers, name)
+  // All of its headers, in order.
+  f headers(self): [Header] = headers_in(self.head)
+
+  f header(self, name: bytes): Option<bytes> = first_in(self.head, name + b" ")
+
+  f author(self): Person = person_in(self.head, b"author ")
+
+  f committer(self): Person = person_in(self.head, b"committer ")
 
   // The first paragraph of its message, on one line.
   f subject(self): bytes = subject_and_body(self.message).subject
@@ -295,6 +342,25 @@ impl Commit {
 
   // The rest of it.
   f body(self): bytes = subject_and_body(self.message).body
+}
+
+// The value of the first header that starts with `name`, which has the space after it. (Git writes it on one line, but it
+// may go on over others.)
+f first_in(head: bytes, name: bytes): Option<bytes> {
+  let at = if head.starts_with(name) { 0 } else { head.index_of(b"\n" + name) + 1 }
+  let end = text::line_end(head, at)
+  if at == 0 && !head.starts_with(name) {
+    Option::None
+  } else if end + 1 < head.length() && head[end + 1] == text::SPACE {
+    value_of(headers_in(head), name.slice(0, name.length() - 1))
+  } else {
+    Option::Some(head.slice(at + name.length(), end))
+  }
+}
+
+f person_in(head: bytes, name: bytes): Person = match first_in(head, name) {
+  Option::Some(value) => read_person(value),
+  Option::None => read_person(b""),
 }
 
 f subject_and_body(message: bytes): { subject: bytes, body: bytes } {
@@ -399,7 +465,8 @@ f link_at(data: bytes, at: i32, word: bytes, digits: i32, hash: Hash): Result<Oi
 pub struct Tag { target: Oid, kind: Kind, name: bytes, tagger: Option<Person>, message: bytes }
 
 pub f read_tag(data: bytes, hash: Hash): Result<Tag, GitError> {
-  let { headers, message } = parts(data)
+  let { head, message } = parts(data)
+  let headers = headers_in(head)
   let kind = match value_of(headers, b"type") {
     Option::Some(value) => Kind::named(value),
     Option::None => Option::None,
@@ -446,15 +513,57 @@ test "a tree is read back as it was written, in git's order" {
   assert(read_tree(b"10x644 a\0" + id.raw, Hash::Sha1) is Result::Err)
 }
 
+test "reads odd commits as if header by header" {
+  let (tree, parent, by) = (
+    "tree ${ID}\n",
+    "parent ${ID}\n",
+    "author A <a> 1 +0100\ncommitter B <b> 2 +0000\n",
+  )
+  for text in [
+    tree + by + "\nx",
+    tree + parent + by,
+    tree + parent + "author A\n <a> 1 +0100\n\nx\n\ny",
+    tree + by + parent + "\nx",
+    "encoding x\n" + tree + parent + by + "\nx",
+    tree + parent + "committer B <b> 2 +0000\nauthor A <a> 1 +0100\nauthor C <c> 1 +0100\n\n",
+    tree + "author\nauthors x\n\nauthor A <a> 1 +0100\n",
+    tree + parent + "author x",
+    tree,
+    tree + "\n\n\n",
+    tree + parent.slice(0, 20) + "\n\nx",
+    "tree x\n\n",
+    "\nx",
+    "",
+  ] {
+    let data = text.to_bytes()
+    let { head, message } = parts(data)
+    let slow = read_slowly(head, message, Hash::Sha1)
+    assert(read_commit(data, Hash::Sha1) == slow, text)
+    match slow {
+      Result::Ok(commit) => {
+        let named = f(name: bytes) = match value_of(commit.headers(), name) {
+          Option::Some(value) => read_person(value),
+          Option::None => read_person(b""),
+        }
+        assert(
+          commit.author() == named(b"author") && commit.committer() == named(b"committer"),
+          text,
+        )
+      },
+      Result::Err(_) => {},
+    }
+  }
+}
+
 test "reads a commit" {
   let data = "tree ${ID}\nparent ${ID}\nparent ${ID}\nauthor A Duck <duck@example.com> 1700000000 +0530\ncommitter B <> 1700000001 -0330\ngpgsig one\n two\n \n three\n\nThe subject\ngoes on\n\nThe body\n".to_bytes()
   let commit = read_commit(data, Hash::Sha1)?
   assert(commit.tree.hex() == ID && commit.parents.length() == 2)
-  assert(commit.author.name == b"A Duck" && commit.author.email == b"duck@example.com")
+  assert(commit.author().name == b"A Duck" && commit.author().email == b"duck@example.com")
   assert(
-    commit.author.time == 1700000000i64
-      && commit.author.offset == 330
-      && commit.committer.offset == -210,
+    commit.author().time == 1700000000i64
+      && commit.author().offset == 330
+      && commit.committer().offset == -210,
   )
   assert(commit.header(b"gpgsig") == Option::Some(b"one\ntwo\n\nthree"))
   assert(commit.subject() == b"The subject goes on" && commit.body() == b"The body\n")

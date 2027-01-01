@@ -528,7 +528,7 @@ f headers(
   commit: Commit,
 ): Task<Result<bytes, GitError>> = if manner.format == Format::Raw {
   // (`encoding` isn't true any more of one we've changed to UTF-8.)
-  for header in commit.headers where header.name != b"encoding" || !is_latin1(commit) |b""| |all|
+  for header in commit.headers() where header.name != b"encoding" || !is_latin1(commit) |b""| |all|
     all + header.name + b" " + indented_value(header.value) + b"\n"
 } else {
   let parents = if commit.parents.length() < 2 {
@@ -537,7 +537,10 @@ f headers(
     (for id in commit.parents |"Merge:"| |all| "${all} ${short_id(repo, id).await?}").to_bytes()
       + b"\n"
   }
-  let (author, committer) = (manner.people.of(commit.author), manner.people.of(commit.committer))
+  let (author, committer) = (
+    manner.people.of(commit.author()),
+    manner.people.of(commit.committer()),
+  )
   let by = f(person: Person) = person.name + b" <" + person.email + b">\n"
   let when = f(person: Person) = date::shown(person, manner.look, manner.now)
   parents + (match manner.format {
@@ -681,7 +684,7 @@ f field(
       Option::None => b"",
     },
     _ => {
-      let own = if name.starts_with("a") { commit.author } else { commit.committer }
+      let own = if name.starts_with("a") { commit.author() } else { commit.committer() }
       let person = if name.slice(1).to_uppercase() == name.slice(1) {
         manner.people.of(own)
       } else {
@@ -738,18 +741,7 @@ f is_latin1(commit: Commit): boolean = match commit.header(b"encoding") {
 f readable(commit: Commit): Commit = if !is_latin1(commit) {
   commit
 } else {
-  let recoded = f(person: Person) = Person {
-    ...person,
-    name: from_latin1(person.name),
-    email: from_latin1(person.email),
-  }
-  Commit {
-    ...commit,
-    author: recoded(commit.author),
-    committer: recoded(commit.committer),
-    headers: for one in commit.headers { object::Header { ...one, value: from_latin1(one.value) } },
-    message: from_latin1(commit.message),
-  }
+  Commit { ...commit, head: from_latin1(commit.head), message: from_latin1(commit.message) }
 }
 
 f from_latin1(data: bytes): bytes = (for byte in data.to_array() |[]| |all| if byte < 128u8 {

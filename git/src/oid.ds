@@ -60,6 +60,14 @@ impl Oid {
   // Its first digits. See `Store.short` for as many as it takes to be the only one.
   f short(self, digits: i32 = 7): string = self.raw.to_hex().slice(0, digits)
 
+  // How many digits it starts with as the id at `at` in `ids` does.
+  f shared(self, ids: bytes, at: i32): i32 {
+    let raw = self.raw
+    let width = raw.length()
+    let same = while i < width && raw[i] == ids[at + i] |0i32| |i| i + 1
+    if same < width && raw[same] >> 4 == ids[at + same] >> 4 { same * 2 + 1 } else { same * 2 }
+  }
+
   f is_zero(self): boolean = self.raw.to_array().all(f(byte) = byte == 0u8)
 }
 
@@ -78,5 +86,12 @@ test "ids are written in hex" {
   for text in ["", "zz" + text.slice(2), text.slice(1), text.slice(0, 39) + ":"] {
     assert(Oid::read(text.to_bytes(), hash) == Option::None)
   }
+  let other = f(digits: string) {
+    let Option::Some(other) = Oid::parse(digits + text.slice(digits.length()), hash) else {
+      assert(false)
+    }
+    id.shared(b"\xe6" + other.raw, 1)
+  }
+  assert(other("") == 40 && other("f") == 0 && other("e7") == 1 && other("e69df") == 4)
   assert(!id.is_zero() && hash.zero().is_zero() && Hash::Sha256.zero().raw.length() == 32)
 }

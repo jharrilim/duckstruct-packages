@@ -269,7 +269,7 @@ f matches(
         let found = if given.on("all-match") { words.all(has) } else { words.any(has) }
         found != given.on("invert-grep")
       }
-      is_by(authors, commit.author) && is_by(committers, commit.committer) && has_words
+      is_by(authors, commit.author()) && is_by(committers, commit.committer()) && has_words
     })
   }
 }

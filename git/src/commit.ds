@@ -27,7 +27,7 @@ let OWN = [b"tree", b"parent", b"author", b"committer", b"encoding", b"gpgsig", 
 
 // The headers of `commit` that another in its place is to have as well. A signature would be wrong.
 pub f extra_of(commit: Commit): [Header] =
-  for header in commit.headers where !OWN.contains(header.name) { header }
+  for header in commit.headers() where !OWN.contains(header.name) { header }
 
 // Keeps the commit, and gives its id. All it names has to be there.
 pub f write(store: Store, new: New): Task<Result<Oid, GitError>> {

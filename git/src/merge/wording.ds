@@ -280,8 +280,12 @@ f list(repo: Repo, head: Oid, one: Named, look: Look): Task<Result<bytes, GitErr
           let commit = read(step.id).await?
           let is_merge = step.links.parents.length() > 1
           {
-            by: if is_merge { s.by } else { counted(s.by, commit.author.name) },
-            via: if is_merge || s.is_first { counted(s.via, commit.committer.name) } else { s.via },
+            by: if is_merge { s.by } else { counted(s.by, commit.author().name) },
+            via: if is_merge || s.is_first {
+              counted(s.via, commit.committer().name)
+            } else {
+              s.via
+            },
             is_first: s.is_first && is_merge,
           }
         }

@@ -10,6 +10,7 @@ use repository::{ Repo }
 use store::{ Store }
 use store::loose
 use store::packs
+use thread::{ shared }
 use uses
 
 pub struct Order {
@@ -60,8 +61,10 @@ pub f run(repo: Repo, order: Order): Task<Result<Gone, GitError>> {
     packs::without_empty(store).await
   }
   // (With a trial, those would be there still.)
-  let stops =
-    repository::trim_shallow(Repo { ...repo, store: store.again() }, tries=order.tries).await?
+  let stops = repository::trim_shallow(
+    Repo { ...repo, store: store.again(), least: shared(0i32) },
+    tries=order.tries,
+  ).await?
   Gone { objects, doubles, halves, stops }
 }
 
